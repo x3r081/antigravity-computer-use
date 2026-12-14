@@ -11,8 +11,11 @@
     "Inspect the active desktop app and help me automate a repetitive UI task"
   ],
   "author": {
-    "name": "x3r081"
+    "name": "x3r081",
+    "url": "https://github.com/x3r081"
   },
+  "homepage": "https://github.com/x3r081/antigravity-computer-use#readme",
+  "repository": "https://github.com/x3r081/antigravity-computer-use",
   "license": "MIT",
   "keywords": [
     "computer-use",

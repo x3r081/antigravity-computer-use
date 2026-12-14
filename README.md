@@ -94,8 +94,8 @@ Configure guardrails via environment variables in `mcp_config.json` or your shel
 # Install from a local clone
 agy plugin install ./computer-use
 
-# Or install directly from a GitHub repository
-agy plugin install https://github.com/<owner>/<repo>
+# Or install directly from GitHub
+agy plugin install https://github.com/x3r081/antigravity-computer-use
 ```
 
 ### Manual Global Install
