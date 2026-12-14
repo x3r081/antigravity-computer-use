@@ -31,6 +31,8 @@ export class CaptureRegistry {
       imageHeight: Math.round(meta.imageHeight),
       scaleX,
       scaleY,
+      windowHandle: meta.windowHandle ?? null,
+      windowTitle: meta.windowTitle ?? null,
       filePath: meta.filePath ?? null,
     };
 

@@ -392,6 +392,25 @@ async function main() {
       console.log('[PASS] Synthetic click cleanly surfaced non-interactive desktop error diagnostic');
     }
 
+    // Verify manual Stop halts mutating actions immediately with USER_STOPPED, and Resume restores control
+    const stopRes = await client.callTool('overlay', { action: 'stop', message: 'E2E manual stop test' });
+    assert.equal(stopRes.meta.ok, true);
+    assert.equal(stopRes.meta.overlay.userStopped, true);
+    const haltedRes = await client.callTool('click_element', { ref: submitBtn.ref, method: 'auto' });
+    assert.equal(haltedRes.isError, true);
+    assert.equal(haltedRes.meta.error, 'USER_STOPPED');
+    console.log('[PASS] overlay(stop) immediately halted click_element with USER_STOPPED');
+
+    const resumeRes = await client.callTool('overlay', { action: 'resume' });
+    assert.equal(resumeRes.meta.overlay.userStopped, false);
+
+    // Verify UIA-first background click_element(method="auto") invokes CheckBox without needing physical mouse!
+    const bgToggle = await client.callTool('click_element', { ref: checkBox.ref, method: 'auto' });
+    assert.equal(bgToggle.isError, false);
+    assert.equal(bgToggle.meta.method, 'uia_toggle');
+    assert.equal(bgToggle.meta.background, true);
+    console.log('[PASS] click_element(auto) ran background UIA TogglePattern without touching real mouse');
+
     // Verify manage_window move_resize
     const moveRes = await client.callTool('manage_window', { hwnd: win.hwnd, action: 'move_resize', x: 300, y: 200, width: 580, height: 360 });
     assert.equal(moveRes.isError, false, `move_resize failed: ${JSON.stringify(moveRes.meta)}`);

@@ -41,6 +41,84 @@ from PIL import Image, ImageDraw, ImageFont, ImageGrab
 from pynput import keyboard as pynput_kb
 from pynput import mouse as pynput_mouse
 
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+from windows_overlay import OverlayClient
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+def _env_int(name: str, default: int, lo: int, hi: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    try:
+        return max(lo, min(hi, int(raw)))
+    except Exception:
+        return default
+
+OVERLAY_ENABLED = _env_bool("COMPUTER_USE_OVERLAY", True)
+OVERLAY_EXCLUDE_CAPTURE = _env_bool("COMPUTER_USE_OVERLAY_EXCLUDE_CAPTURE", True)
+RESTORE_CURSOR = _env_bool("COMPUTER_USE_RESTORE_CURSOR", True)
+BACKGROUND_FIRST = _env_bool("COMPUTER_USE_BACKGROUND_FIRST", True)
+USER_YIELD_MS = _env_int("COMPUTER_USE_USER_YIELD_MS", 1200, 0, 15000)
+
+OVERLAY = OverlayClient(enabled=OVERLAY_ENABLED, exclude_from_capture=OVERLAY_EXCLUDE_CAPTURE)
+_OVERLAY_STARTED = False
+
+
+def _ensure_overlay():
+    global _OVERLAY_STARTED
+    if not OVERLAY_ENABLED:
+        return
+    if _OVERLAY_STARTED:
+        return
+    # Skip launching visual overlay on non-interactive/headless sandbox desktops
+    # so automated CI/sandbox tests stay fast and clean.
+    try:
+        fg = int(auto.GetForegroundWindow() or 0)
+        cx, cy = auto.GetCursorPos()
+        if not fg and cx == 0 and cy == 0 and not _env_bool("COMPUTER_USE_OVERLAY_FORCE", False):
+            return
+        disp = list_displays()
+        primary = next((d for d in disp["displays"] if d.get("primary")), disp["displays"][0] if disp["displays"] else None)
+        bounds = primary["bounds"] if primary else disp["virtualBounds"]
+        OVERLAY.start(bounds)
+        _OVERLAY_STARTED = True
+    except Exception:
+        pass
+
+
+def _assert_not_user_stopped():
+    if OVERLAY.is_user_stopped():
+        raise RuntimeError(
+            "USER_STOPPED: Automation was manually stopped via the top Stop bar. "
+            "Do not perform further desktop actions until the user clicks Resume or explicitly asks to continue."
+        )
+
+
+def _yield_if_user_moving():
+    if USER_YIELD_MS <= 0 or not _OVERLAY_STARTED:
+        return
+    deadline = time.monotonic() + 2.5
+    yielded = False
+    while OVERLAY.ms_since_user_mouse_move() < USER_YIELD_MS:
+        _assert_not_user_stopped()
+        if not yielded:
+            yielded = True
+            OVERLAY.set_status("Computer Use • Yielding to your mouse...", "yield")
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                "USER_ACTIVE: You are currently moving the mouse. Pausing physical input to avoid interfering with your cursor."
+            )
+        time.sleep(0.1)
+    if yielded:
+        OVERLAY.set_status("Computer Use • Active", "active")
+
 # Enable Per-Monitor DPI awareness so monitor/window/UIA coordinates stay 1:1 physical pixels.
 DPI_MODE = "per_monitor"
 try:
@@ -221,12 +299,19 @@ def list_windows(query: str = "") -> dict:
 
     # Enumerate visible top-level windows via UI Automation root children (cleanly excludes cloaked windows).
     root = auto.GetRootControl()
+    own_pids = {os.getpid()}
+    ov_pid = OVERLAY.overlay_pid()
+    if ov_pid:
+        own_pids.add(ov_pid)
     for child in root.GetChildren():
         try:
             hwnd = int(child.NativeWindowHandle or 0)
             if not hwnd or hwnd in seen:
                 continue
             seen.add(hwnd)
+            pid = int(child.ProcessId or 0)
+            if pid in own_pids:
+                continue
             if not auto.IsWindowVisible(hwnd):
                 continue
             title = (child.Name or auto.GetWindowText(hwnd) or "").strip()
@@ -237,7 +322,6 @@ def list_windows(query: str = "") -> dict:
             if not is_min and (not br or br.width() <= 1 or br.height() <= 1):
                 continue
 
-            pid = int(child.ProcessId or 0)
             proc_name, is_elevated = _process_info(pid)
             if q and q not in title.lower() and q not in proc_name.lower():
                 continue
@@ -465,17 +549,16 @@ def _try_uia_invoke(ctrl, ref_id: str):
 
 
 def click_element(ref_id: str = "", method: str = "auto", button: str = "left", clicks: int = 1, fallback_x: int = 0, fallback_y: int = 0) -> dict:
+    _ensure_overlay()
+    _assert_not_user_stopped()
     ctrl = ELEMENT_CACHE.get(ref_id)
     mode = (method or "auto").lower()
 
-    if ctrl is not None and mode == "invoke":
-        invoked = _try_uia_invoke(ctrl, ref_id)
-        if invoked is not None:
-            return invoked
-
     cx, cy = int(fallback_x), int(fallback_y)
+    el_name = ref_id
     if ctrl is not None:
         try:
+            el_name = (ctrl.Name or ref_id).strip()[:28]
             br = ctrl.BoundingRectangle
             if br and br.width() > 0 and br.height() > 0:
                 cx = int(br.left + br.width() // 2)
@@ -483,8 +566,22 @@ def click_element(ref_id: str = "", method: str = "auto", button: str = "left", 
         except Exception:
             pass
 
+    # Prefer background UI Automation patterns when method="invoke" OR when
+    # method="auto" with BACKGROUND_FIRST enabled (left single-click): acts in
+    # the background WITHOUT touching the user's real mouse cursor or focus!
+    prefer_bg = (mode == "invoke") or (mode == "auto" and BACKGROUND_FIRST and button == "left" and clicks == 1)
+    if ctrl is not None and prefer_bg:
+        invoked = _try_uia_invoke(ctrl, ref_id)
+        if invoked is not None:
+            OVERLAY.set_status(f"Computer Use • Background UIA: {el_name}", "invoke")
+            OVERLAY.show_click_ripple(cx, cy, "invoke", f"Computer Use • UIA: {el_name}")
+            invoked["background"] = True
+            invoked["x"] = cx
+            invoked["y"] = cy
+            return invoked
+
     try:
-        res = click(cx, cy, button=button, clicks=clicks)
+        res = click(cx, cy, button=button, clicks=clicks, action_label=f"Clicking {el_name}")
         res["ref"] = ref_id
         res["method"] = "physical_click"
         return res
@@ -492,31 +589,46 @@ def click_element(ref_id: str = "", method: str = "auto", button: str = "left", 
         if ctrl is not None and mode == "auto" and button == "left" and clicks == 1:
             invoked = _try_uia_invoke(ctrl, ref_id)
             if invoked is not None:
+                OVERLAY.show_click_ripple(cx, cy, "invoke", f"Computer Use • UIA: {el_name}")
+                invoked["background"] = True
                 return invoked
         raise
 
 
 def set_element_value(ref_id: str = "", value: str = "", clear_first: bool = True, press_enter: bool = False, fallback_x: int = 0, fallback_y: int = 0) -> dict:
+    _ensure_overlay()
+    _assert_not_user_stopped()
     ctrl = ELEMENT_CACHE.get(ref_id)
+    cx, cy = int(fallback_x), int(fallback_y)
+    el_name = ref_id
+    if ctrl is not None:
+        try:
+            el_name = (ctrl.Name or ref_id).strip()[:28]
+            br = ctrl.BoundingRectangle
+            if br and br.width() > 0 and br.height() > 0:
+                cx = int(br.left + br.width() // 2)
+                cy = int(br.top + br.height() // 2)
+        except Exception:
+            pass
+
     if ctrl is not None and clear_first and not press_enter:
         try:
             vp = ctrl.GetPattern(auto.PatternId.ValuePattern)
             if vp and not vp.IsReadOnly:
-                try:
-                    ctrl.SetFocus()
-                except Exception:
-                    pass
+                OVERLAY.set_status(f"Computer Use • Setting {el_name}", "invoke")
+                OVERLAY.show_click_ripple(cx, cy, "invoke", f"Computer Use • UIA Set: {el_name}")
                 vp.SetValue(str(value or ""))
                 return {
                     "ok": True,
                     "ref": ref_id,
                     "method": "uia_value_pattern",
+                    "background": True,
                     "length": len(str(value or "")),
                 }
         except Exception:
             pass
 
-    click_element(ref_id=ref_id, method="click", button="left", clicks=1, fallback_x=fallback_x, fallback_y=fallback_y)
+    click_element(ref_id=ref_id, method="click", button="left", clicks=1, fallback_x=cx, fallback_y=cy)
     time.sleep(0.07)
     res = type_text(text=value, clear_first=clear_first, press_enter=press_enter)
     res["ref"] = ref_id
@@ -845,86 +957,155 @@ def _verify_cursor_moved(target_x: int, target_y: int):
 
 
 def move_mouse(x: int, y: int, duration_ms: int = 0) -> dict:
+    _ensure_overlay()
+    _assert_not_user_stopped()
+    _yield_if_user_moving()
     tx, ty = int(x), int(y)
-    if duration_ms and duration_ms > 20:
-        sx, sy = auto.GetCursorPos()
-        steps = max(4, min(60, duration_ms // 15))
-        step_s = max(0.005, (duration_ms / 1000.0) / steps)
-        for i in range(1, steps + 1):
-            t = i / float(steps)
-            MOUSE.position = (round(sx + (tx - sx) * t), round(sy + (ty - sy) * t))
-            time.sleep(step_s)
-    else:
-        MOUSE.position = (tx, ty)
-    time.sleep(0.01)
-    _verify_cursor_moved(tx, ty)
+    OVERLAY.move_ai_cursor(tx, ty, f"Computer Use • Hover ({tx}, {ty})")
+    OVERLAY.mark_agent_input_start()
+    try:
+        if duration_ms and duration_ms > 20:
+            sx, sy = auto.GetCursorPos()
+            steps = max(4, min(60, duration_ms // 15))
+            step_s = max(0.005, (duration_ms / 1000.0) / steps)
+            for i in range(1, steps + 1):
+                _assert_not_user_stopped()
+                t = i / float(steps)
+                MOUSE.position = (round(sx + (tx - sx) * t), round(sy + (ty - sy) * t))
+                time.sleep(step_s)
+        else:
+            MOUSE.position = (tx, ty)
+        time.sleep(0.01)
+        _verify_cursor_moved(tx, ty)
+    finally:
+        OVERLAY.mark_agent_input_end()
     return {"ok": True, "x": tx, "y": ty}
 
 
-def click(x: int, y: int, button: str = "left", clicks: int = 1, modifiers=None) -> dict:
+def click(x: int, y: int, button: str = "left", clicks: int = 1, modifiers=None, action_label: str = "") -> dict:
+    _ensure_overlay()
+    _assert_not_user_stopped()
+    _yield_if_user_moving()
     tx, ty = int(x), int(y)
-    MOUSE.position = (tx, ty)
-    time.sleep(0.015)
-    _verify_cursor_moved(tx, ty)
-
-    mod_keys = [_resolve_key(m) for m in (modifiers or [])]
-    for mk in mod_keys:
-        KEYBOARD.press(mk)
+    orig_x, orig_y = auto.GetCursorPos()
+    rkind = "right" if button == "right" else ("double" if int(clicks or 1) >= 2 else "left")
+    lbl = action_label or f"Computer Use • Click ({tx}, {ty})"
+    OVERLAY.set_status(lbl, "active")
+    OVERLAY.show_click_ripple(tx, ty, rkind, lbl)
+    OVERLAY.mark_agent_input_start()
     try:
-        btn = _pynput_button(button)
-        count = max(1, min(3, int(clicks or 1)))
-        MOUSE.click(btn, count)
+        MOUSE.position = (tx, ty)
+        time.sleep(0.015)
+        _verify_cursor_moved(tx, ty)
+
+        mod_keys = [_resolve_key(m) for m in (modifiers or [])]
+        for mk in mod_keys:
+            KEYBOARD.press(mk)
+        try:
+            btn = _pynput_button(button)
+            count = max(1, min(3, int(clicks or 1)))
+            MOUSE.click(btn, count)
+        finally:
+            for mk in reversed(mod_keys):
+                KEYBOARD.release(mk)
+        if RESTORE_CURSOR:
+            time.sleep(0.015)
+            MOUSE.position = (orig_x, orig_y)
     finally:
-        for mk in reversed(mod_keys):
-            KEYBOARD.release(mk)
-    return {"ok": True, "x": tx, "y": ty, "button": button, "clicks": count}
+        OVERLAY.mark_agent_input_end()
+    return {"ok": True, "x": tx, "y": ty, "button": button, "clicks": count, "cursorRestored": RESTORE_CURSOR}
 
 
 def mouse_button(x: int, y: int, button: str = "left", action: str = "down") -> dict:
+    _ensure_overlay()
+    _assert_not_user_stopped()
+    _yield_if_user_moving()
     tx, ty = int(x), int(y)
-    MOUSE.position = (tx, ty)
-    time.sleep(0.01)
-    _verify_cursor_moved(tx, ty)
-    btn = _pynput_button(button)
-    if str(action).lower() == "down":
-        MOUSE.press(btn)
-    else:
-        MOUSE.release(btn)
+    OVERLAY.move_ai_cursor(tx, ty, f"Computer Use • Mouse {action}")
+    OVERLAY.mark_agent_input_start()
+    try:
+        MOUSE.position = (tx, ty)
+        time.sleep(0.01)
+        _verify_cursor_moved(tx, ty)
+        btn = _pynput_button(button)
+        if str(action).lower() == "down":
+            MOUSE.press(btn)
+        else:
+            MOUSE.release(btn)
+    finally:
+        OVERLAY.mark_agent_input_end()
     return {"ok": True, "x": tx, "y": ty, "button": button, "action": action}
 
 
 def drag(start_x: int, start_y: int, end_x: int, end_y: int, button: str = "left", duration_ms: int = 300, steps: int = 16) -> dict:
+    _ensure_overlay()
+    _assert_not_user_stopped()
+    _yield_if_user_moving()
     sx, sy, ex, ey = int(start_x), int(start_y), int(end_x), int(end_y)
+    orig_x, orig_y = auto.GetCursorPos()
     btn = _pynput_button(button)
-    MOUSE.position = (sx, sy)
-    time.sleep(0.03)
-    _verify_cursor_moved(sx, sy)
-    MOUSE.press(btn)
-    time.sleep(0.035)
-    n = max(2, min(60, int(steps or 16)))
-    step_s = max(0.005, (int(duration_ms or 300) / 1000.0) / n)
-    for i in range(1, n + 1):
-        t = i / float(n)
-        MOUSE.position = (round(sx + (ex - sx) * t), round(sy + (ey - sy) * t))
-        time.sleep(step_s)
-    time.sleep(0.025)
-    MOUSE.release(btn)
+    OVERLAY.show_click_ripple(sx, sy, "left", f"Computer Use • Dragging...")
+    OVERLAY.mark_agent_input_start()
+    try:
+        MOUSE.position = (sx, sy)
+        time.sleep(0.03)
+        _verify_cursor_moved(sx, sy)
+        MOUSE.press(btn)
+        time.sleep(0.035)
+        n = max(2, min(60, int(steps or 16)))
+        step_s = max(0.005, (int(duration_ms or 300) / 1000.0) / n)
+        for i in range(1, n + 1):
+            if OVERLAY.is_user_stopped():
+                MOUSE.release(btn)
+                _assert_not_user_stopped()
+            t = i / float(n)
+            nx, ny = round(sx + (ex - sx) * t), round(sy + (ey - sy) * t)
+            MOUSE.position = (nx, ny)
+            OVERLAY.move_ai_cursor(nx, ny)
+            time.sleep(step_s)
+        time.sleep(0.025)
+        MOUSE.release(btn)
+        OVERLAY.show_click_ripple(ex, ey, "left", "Computer Use • Drag complete")
+        if RESTORE_CURSOR:
+            time.sleep(0.015)
+            MOUSE.position = (orig_x, orig_y)
+    finally:
+        OVERLAY.mark_agent_input_end()
     return {"ok": True, "start": {"x": sx, "y": sy}, "end": {"x": ex, "y": ey}, "button": button}
 
 
 def scroll(x=None, y=None, delta_y: float = 0.0, delta_x: float = 0.0) -> dict:
-    if x is not None and y is not None:
-        move_mouse(int(x), int(y))
-    MOUSE.scroll(round(float(delta_x)), round(float(delta_y)))
+    _ensure_overlay()
+    _assert_not_user_stopped()
+    _yield_if_user_moving()
+    orig_x, orig_y = auto.GetCursorPos()
+    OVERLAY.mark_agent_input_start()
+    try:
+        if x is not None and y is not None:
+            tx, ty = int(x), int(y)
+            OVERLAY.move_ai_cursor(tx, ty, "Computer Use • Scrolling")
+            MOUSE.position = (tx, ty)
+            time.sleep(0.015)
+            _verify_cursor_moved(tx, ty)
+        MOUSE.scroll(round(float(delta_x)), round(float(delta_y)))
+        if RESTORE_CURSOR and x is not None and y is not None:
+            time.sleep(0.015)
+            MOUSE.position = (orig_x, orig_y)
+    finally:
+        OVERLAY.mark_agent_input_end()
     return {"ok": True, "deltaY": delta_y, "deltaX": delta_x}
 
 
 def press_keys(keys, repeat: int = 1) -> dict:
+    _ensure_overlay()
+    _assert_not_user_stopped()
     if not keys:
         raise ValueError("No keys specified.")
+    OVERLAY.set_status(f"Computer Use • Keys: {'+'.join(keys)}", "active")
     resolved = [_resolve_key(k) for k in keys]
     count = max(1, min(50, int(repeat or 1)))
     for r in range(count):
+        _assert_not_user_stopped()
         for k in resolved:
             KEYBOARD.press(k)
             if len(resolved) > 1:
@@ -940,6 +1121,9 @@ def press_keys(keys, repeat: int = 1) -> dict:
 
 
 def type_text(text: str = "", clear_first: bool = False, press_enter: bool = False, delay_ms: int = 0) -> dict:
+    _ensure_overlay()
+    _assert_not_user_stopped()
+    OVERLAY.set_status(f"Computer Use • Typing ({len(str(text or ''))} chars)", "active")
     if clear_first:
         press_keys(["ctrl", "a"], 1)
         time.sleep(0.025)
@@ -950,6 +1134,7 @@ def type_text(text: str = "", clear_first: bool = False, press_enter: bool = Fal
     delay_s = max(0.0, int(delay_ms or 0) / 1000.0)
     normalized = s.replace("\r\n", "\n").replace("\r", "\n")
     for ch in normalized:
+        _assert_not_user_stopped()
         if ch == "\n":
             KEYBOARD.tap(pynput_kb.Key.enter)
         elif ch == "\t":
@@ -998,6 +1183,28 @@ def write_msg(obj):
     sys.stdout.flush()
 
 
+def overlay_control(action: str = "status", message: str = "") -> dict:
+    act = (action or "status").lower()
+    if act == "show":
+        _ensure_overlay()
+        OVERLAY.show()
+        if message:
+            OVERLAY.set_status(message, "active")
+    elif act == "hide":
+        OVERLAY.hide()
+    elif act == "stop":
+        _ensure_overlay()
+        OVERLAY.set_user_stopped(True, message or "Stopped via overlay control")
+    elif act == "resume":
+        _ensure_overlay()
+        OVERLAY.set_user_stopped(False)
+        if message:
+            OVERLAY.set_status(message, "active")
+    elif act != "status":
+        raise ValueError(f"Unsupported overlay action: {action}")
+    return {"ok": True, "overlay": OVERLAY.get_state()}
+
+
 def handle_command(cmd: str, p: dict):
     if cmd == "status":
         disp = list_displays()
@@ -1013,7 +1220,10 @@ def handle_command(cmd: str, p: dict):
             "virtualBounds": disp["virtualBounds"],
             "cursor": cur,
             "foregroundWindow": fg,
+            "overlay": OVERLAY.get_state(),
         }
+    if cmd == "overlay":
+        return overlay_control(p.get("action", "status"), p.get("message", ""))
     if cmd == "list_displays":
         return list_displays()
     if cmd == "get_cursor":
@@ -1023,10 +1233,16 @@ def handle_command(cmd: str, p: dict):
     if cmd == "list_windows":
         return list_windows(p.get("query", ""))
     if cmd == "focus_window":
+        _ensure_overlay()
+        _assert_not_user_stopped()
         return focus_window(p.get("hwnd", ""), p.get("titleContains", ""), p.get("processName", ""))
     if cmd == "manage_window":
+        _ensure_overlay()
+        _assert_not_user_stopped()
         return manage_window(p.get("hwnd", ""), p.get("action", ""), p.get("x"), p.get("y"), p.get("width"), p.get("height"))
     if cmd == "screenshot":
+        _ensure_overlay()
+        OVERLAY.set_status("Computer Use • Capturing screen", "active")
         return capture_screenshot(
             scope=p.get("scope", "screen"),
             display_index=p.get("displayIndex", 0),
@@ -1040,6 +1256,8 @@ def handle_command(cmd: str, p: dict):
             draw_cursor=bool(p.get("drawCursor", True)),
         )
     if cmd == "inspect_ui":
+        _ensure_overlay()
+        OVERLAY.set_status("Computer Use • Inspecting UI", "active")
         return inspect_ui(
             hwnd_str=p.get("hwnd", ""),
             interactive_only=bool(p.get("interactiveOnly", True)),
@@ -1086,30 +1304,36 @@ def handle_command(cmd: str, p: dict):
     if cmd == "clipboard_get":
         return clipboard_get(int(p.get("maxLength", 20000)))
     if cmd == "clipboard_set":
+        _assert_not_user_stopped()
         return clipboard_set(p.get("text", ""))
     if cmd == "launch_app":
+        _ensure_overlay()
+        _assert_not_user_stopped()
         return launch_app(str(p.get("target", "")), p.get("args"))
     raise ValueError(f"Unknown worker command: {cmd}")
 
 
 def main():
     write_msg({"ready": True, "dpiMode": DPI_MODE, "pid": os.getpid()})
-    for raw_line in sys.stdin:
-        line = raw_line.strip()
-        if not line:
-            continue
-        req_id = None
-        try:
-            req = json.loads(line)
-            req_id = req.get("id")
-            cmd = req.get("cmd", "")
-            if cmd == "quit":
-                write_msg({"id": req_id, "ok": True, "result": {"bye": True}})
-                break
-            res = handle_command(cmd, req.get("params") or {})
-            write_msg({"id": req_id, "ok": True, "result": res})
-        except Exception as exc:
-            write_msg({"id": req_id, "ok": False, "error": str(exc)})
+    try:
+        for raw_line in sys.stdin:
+            line = raw_line.strip()
+            if not line:
+                continue
+            req_id = None
+            try:
+                req = json.loads(line)
+                req_id = req.get("id")
+                cmd = req.get("cmd", "")
+                if cmd == "quit":
+                    write_msg({"id": req_id, "ok": True, "result": {"bye": True}})
+                    break
+                res = handle_command(cmd, req.get("params") or {})
+                write_msg({"id": req_id, "ok": True, "result": res})
+            except Exception as exc:
+                write_msg({"id": req_id, "ok": False, "error": str(exc)})
+    finally:
+        OVERLAY.close()
 
 
 if __name__ == "__main__":

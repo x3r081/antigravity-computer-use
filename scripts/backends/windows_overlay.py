@@ -1,0 +1,595 @@
+"""
+Antigravity Computer Use — Visual Overlay for Windows.
+
+Runs Tkinter cleanly on its own process's main thread (zero Tcl threading issues,
+zero interference with COM/UIAutomation) and renders:
+
+  1. Subtle 4-edge glowing border frame around the primary monitor
+     (cyan = active, emerald = background UIA, amber = yielding to user, red = stopped).
+  2. Top-center floating control pill with live status text and a clickable
+     red "Stop" button (toggles to green "Resume").
+  3. Artificial AI mouse pointer (glowing arrow + "AI" pill badge) that glides
+     smoothly to the agent's target without intercepting clicks or stealing focus.
+  4. Animated click ripple ring at every click or UI Automation action.
+
+Decorative windows use WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE |
+WS_EX_TOOLWINDOW | WS_EX_TOPMOST and SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)
+so they never block user input or pollute agent screenshots.
+"""
+
+import ctypes
+import json
+import math
+import os
+import queue
+import subprocess
+import sys
+import threading
+import time
+
+GWL_EXSTYLE = -20
+WS_EX_LAYERED = 0x00080000
+WS_EX_TRANSPARENT = 0x00000020
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_NOACTIVATE = 0x08000000
+WS_EX_TOPMOST = 0x00000008
+WDA_EXCLUDEFROMCAPTURE = 0x00000011
+
+CHROMA_KEY = "#010203"
+
+THEME_ACTIVE = "#38BDF8"   # Sky cyan
+THEME_INVOKE = "#10B981"   # Emerald (background UIA)
+THEME_YIELD = "#F59E0B"    # Amber (yielding to user)
+THEME_STOPPED = "#EF4444"  # Red (stopped by user)
+PILL_BG = "#0F172A"
+PILL_TEXT = "#F8FAFC"
+
+
+# =============================================================================
+# Parent-Side Client (used inside windows_worker.py)
+# =============================================================================
+class OverlayClient:
+    """Spawns and communicates with the isolated Tkinter overlay subprocess."""
+
+    def __init__(self, enabled: bool = True, exclude_from_capture: bool = True):
+        self.enabled = bool(enabled)
+        self.exclude_from_capture = bool(exclude_from_capture)
+        self._proc = None
+        self._reader_thread = None
+        self._lock = threading.Lock()
+        self._visible = False
+        self._user_stopped = False
+        self._stop_reason = None
+        self._mode = "active"
+        self._status_text = "Computer Use • Active"
+        self._ai_pos = (0, 0)
+        self._agent_moving = False
+        self._last_user_move_ts = 0.0
+        self._overlay_pid = 0
+
+    def start(self, monitor_bounds: dict | None = None):
+        if not self.enabled:
+            return
+        if self._proc and self._proc.poll() is None:
+            self.show()
+            return
+        bounds = monitor_bounds or {"x": 0, "y": 0, "width": 1920, "height": 1080}
+        args = [
+            sys.executable,
+            "-u",
+            os.path.abspath(__file__),
+            json.dumps({
+                "bounds": bounds,
+                "excludeFromCapture": self.exclude_from_capture,
+            }),
+        ]
+        creationflags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
+        try:
+            self._proc = subprocess.Popen(
+                args,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                creationflags=creationflags,
+            )
+            self._overlay_pid = self._proc.pid
+            self._visible = True
+            self._reader_thread = threading.Thread(target=self._read_events, daemon=True)
+            self._reader_thread.start()
+        except Exception:
+            self.enabled = False
+
+    def _read_events(self):
+        proc = self._proc
+        if not proc or not proc.stdout:
+            return
+        try:
+            for raw in proc.stdout:
+                line = raw.strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except Exception:
+                    continue
+                etype = ev.get("event")
+                if etype == "stopped":
+                    with self._lock:
+                        self._user_stopped = True
+                        self._mode = "stopped"
+                        self._stop_reason = ev.get("reason") or "Stopped manually via top control bar"
+                        self._status_text = "Computer Use • STOPPED"
+                elif etype == "resumed":
+                    with self._lock:
+                        self._user_stopped = False
+                        self._mode = "active"
+                        self._stop_reason = None
+                        self._status_text = "Computer Use • Active"
+                elif etype == "user_mouse_moved":
+                    if not self._agent_moving:
+                        self._last_user_move_ts = time.monotonic()
+        except Exception:
+            pass
+
+    def _send(self, payload: dict):
+        proc = self._proc
+        if not self.enabled or not proc or proc.poll() is not None or not proc.stdin:
+            return
+        try:
+            proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            proc.stdin.flush()
+        except Exception:
+            pass
+
+    def close(self):
+        proc = self._proc
+        self._proc = None
+        if proc and proc.poll() is None:
+            try:
+                if proc.stdin:
+                    proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
+                    proc.stdin.flush()
+                    proc.stdin.close()
+                proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+
+    def overlay_pid(self) -> int:
+        return self._overlay_pid
+
+    def is_user_stopped(self) -> bool:
+        with self._lock:
+            return self._user_stopped
+
+    def set_user_stopped(self, stopped: bool, reason: str = "Stopped by user"):
+        with self._lock:
+            self._user_stopped = bool(stopped)
+            self._stop_reason = reason if stopped else None
+            self._mode = "stopped" if stopped else "active"
+            self._status_text = "Computer Use • STOPPED" if stopped else "Computer Use • Active"
+        self._send({"cmd": "state", "mode": "stopped" if stopped else "active", "text": self._status_text})
+
+    def show(self):
+        if not self.enabled:
+            return
+        with self._lock:
+            self._visible = True
+        self._send({"cmd": "visible", "show": True})
+
+    def hide(self):
+        if not self.enabled:
+            return
+        with self._lock:
+            self._visible = False
+        self._send({"cmd": "visible", "show": False})
+
+    def set_status(self, text: str, mode: str = "active"):
+        if not self.enabled:
+            return
+        with self._lock:
+            if self._user_stopped:
+                return
+            self._mode = mode
+            self._status_text = text
+        self._send({"cmd": "state", "mode": mode, "text": text})
+
+    def move_ai_cursor(self, x: int, y: int, label: str = ""):
+        if not self.enabled:
+            return
+        with self._lock:
+            self._ai_pos = (int(x), int(y))
+        self._send({"cmd": "move_ai", "x": int(x), "y": int(y), "label": label})
+
+    def show_click_ripple(self, x: int, y: int, kind: str = "left", label: str = ""):
+        if not self.enabled:
+            return
+        with self._lock:
+            self._ai_pos = (int(x), int(y))
+        self._send({"cmd": "ripple", "x": int(x), "y": int(y), "kind": kind, "label": label})
+
+    def mark_agent_input_start(self):
+        self._agent_moving = True
+        self._send({"cmd": "agent_moving", "moving": True})
+
+    def mark_agent_input_end(self):
+        self._agent_moving = False
+        self._send({"cmd": "agent_moving", "moving": False})
+
+    def ms_since_user_mouse_move(self) -> float:
+        if self._last_user_move_ts <= 0:
+            return 1e9
+        return (time.monotonic() - self._last_user_move_ts) * 1000.0
+
+    def get_state(self) -> dict:
+        with self._lock:
+            return {
+                "enabled": self.enabled,
+                "running": bool(self._proc and self._proc.poll() is None),
+                "visible": self._visible,
+                "userStopped": self._user_stopped,
+                "stopReason": self._stop_reason,
+                "mode": self._mode,
+                "statusText": self._status_text,
+                "aiPointer": {"x": self._ai_pos[0], "y": self._ai_pos[1]},
+                "msSinceUserMouseMove": round(self.ms_since_user_mouse_move()),
+            }
+
+
+# =============================================================================
+# Standalone Overlay Subprocess (Tkinter runs cleanly on its own main thread)
+# =============================================================================
+def _get_win32_hwnd(win) -> int:
+    try:
+        win.update_idletasks()
+        frame = win.wm_frame()
+        if frame:
+            return int(frame, 16)
+    except Exception:
+        pass
+    try:
+        return int(win.winfo_id())
+    except Exception:
+        return 0
+
+
+def _configure_hwnd(hwnd: int, click_through: bool = True, exclude_capture: bool = True):
+    if not hwnd:
+        return
+    try:
+        user32 = ctypes.windll.user32
+        ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        ex |= WS_EX_TOOLWINDOW | WS_EX_TOPMOST
+        if click_through:
+            ex |= WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE
+        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex)
+        if exclude_capture:
+            user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
+    except Exception:
+        pass
+
+
+def _emit(obj: dict):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def _run_overlay_process(cfg: dict):
+    import tkinter as tk
+
+    # Enable Per-Monitor V2 DPI awareness so overlay geometry matches physical monitor pixels.
+    try:
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    except Exception:
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        except Exception:
+            pass
+
+    bounds = cfg.get("bounds") or {}
+    exclude_capture = bool(cfg.get("excludeFromCapture", True))
+    mx = int(bounds.get("x", 0))
+    my = int(bounds.get("y", 0))
+    mw = max(320, int(bounds.get("width", 1920)))
+    mh = max(240, int(bounds.get("height", 1080)))
+    border_px = 4
+
+    cmd_queue: queue.Queue = queue.Queue()
+
+    def stdin_reader():
+        try:
+            for raw in sys.stdin:
+                line = raw.strip()
+                if not line:
+                    continue
+                try:
+                    cmd_queue.put(json.loads(line))
+                except Exception:
+                    pass
+        finally:
+            cmd_queue.put({"cmd": "quit"})
+
+    threading.Thread(target=stdin_reader, daemon=True).start()
+
+    root = tk.Tk()
+    root.withdraw()
+
+    # 1. Subtle 4-edge glowing border around the monitor
+    borders = []
+    for geom in (
+        f"{mw}x{border_px}+{mx}+{my}",
+        f"{mw}x{border_px}+{mx}+{my + mh - border_px}",
+        f"{border_px}x{mh}+{mx}+{my}",
+        f"{border_px}x{mh}+{mx + mw - border_px}+{my}",
+    ):
+        w = tk.Toplevel(root)
+        w.title("")
+        w.overrideredirect(True)
+        w.attributes("-topmost", True)
+        w.attributes("-alpha", 0.65)
+        w.configure(bg=THEME_ACTIVE)
+        w.geometry(geom)
+        _configure_hwnd(_get_win32_hwnd(w), click_through=True, exclude_capture=exclude_capture)
+        borders.append(w)
+
+    # 2. Top-center floating control pill with clickable Stop / Resume button
+    pill_w, pill_h = 410, 38
+    pill_x = mx + (mw - pill_w) // 2
+    pill_y = my + border_px + 6
+
+    bar = tk.Toplevel(root)
+    bar.title("")
+    bar.overrideredirect(True)
+    bar.attributes("-topmost", True)
+    bar.attributes("-alpha", 0.95)
+    bar.configure(bg=THEME_ACTIVE)
+    bar.geometry(f"{pill_w}x{pill_h}+{pill_x}+{pill_y}")
+    _configure_hwnd(_get_win32_hwnd(bar), click_through=False, exclude_capture=exclude_capture)
+
+    inner = tk.Frame(bar, bg=PILL_BG)
+    inner.place(x=2, y=2, width=pill_w - 4, height=pill_h - 4)
+
+    dot_canvas = tk.Canvas(inner, width=14, height=14, bg=PILL_BG, highlightthickness=0)
+    dot_canvas.pack(side=tk.LEFT, padx=(10, 6))
+    dot_id = dot_canvas.create_oval(2, 2, 12, 12, fill=THEME_ACTIVE, outline="")
+
+    status_lbl = tk.Label(
+        inner,
+        text="Computer Use • Active",
+        fg=PILL_TEXT,
+        bg=PILL_BG,
+        font=("Segoe UI", 9, "bold"),
+        anchor="w",
+    )
+    status_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+    state = {
+        "stopped": False,
+        "visible": True,
+        "agent_moving": False,
+        "last_cursor": None,
+        "pulse": 0.0,
+        "ai_x": float(mx + mw // 2),
+        "ai_y": float(my + mh // 2),
+        "tx": float(mx + mw // 2),
+        "ty": float(my + mh // 2),
+    }
+
+    def apply_theme(mode: str, text: str):
+        color = THEME_ACTIVE
+        if mode == "stopped":
+            color = THEME_STOPPED
+        elif mode == "yield":
+            color = THEME_YIELD
+        elif mode == "invoke":
+            color = THEME_INVOKE
+
+        for bw in borders:
+            bw.configure(bg=color)
+        bar.configure(bg=color)
+        dot_canvas.itemconfig(dot_id, fill=color)
+        status_lbl.configure(text=text[:46])
+        ptr_canvas.itemconfig(ptr_arrow, outline=color)
+        ptr_canvas.itemconfig(ptr_badge_bg, outline=color)
+        ptr_canvas.itemconfig(ptr_badge_txt, fill=color)
+
+        if mode == "stopped":
+            stop_btn.configure(text="▶  Resume", bg="#16A34A", activebackground="#15803D")
+        else:
+            stop_btn.configure(text="■  Stop", bg="#DC2626", activebackground="#B91C1C")
+
+    def on_stop_click():
+        if state["stopped"]:
+            state["stopped"] = False
+            apply_theme("active", "Computer Use • Active")
+            _emit({"event": "resumed"})
+        else:
+            state["stopped"] = True
+            apply_theme("stopped", "Computer Use • STOPPED")
+            _emit({"event": "stopped", "reason": "Stopped manually via top control bar"})
+
+    stop_btn = tk.Button(
+        inner,
+        text="■  Stop",
+        command=on_stop_click,
+        bg="#DC2626",
+        fg="#FFFFFF",
+        activebackground="#B91C1C",
+        activeforeground="#FFFFFF",
+        relief=tk.FLAT,
+        bd=0,
+        padx=12,
+        pady=2,
+        cursor="hand2",
+        font=("Segoe UI", 9, "bold"),
+    )
+    stop_btn.pack(side=tk.RIGHT, padx=(6, 6), pady=3)
+
+    # 3. Artificial AI Mouse Pointer (glowing arrow + "AI" pill badge, click-through)
+    ptr_w, ptr_h = 84, 52
+    ptr_win = tk.Toplevel(root)
+    ptr_win.title("")
+    ptr_win.overrideredirect(True)
+    ptr_win.attributes("-topmost", True)
+    ptr_win.attributes("-transparentcolor", CHROMA_KEY)
+    ptr_win.configure(bg=CHROMA_KEY)
+    ptr_win.geometry(f"{ptr_w}x{ptr_h}+{int(state['ai_x'])}+{int(state['ai_y'])}")
+    _configure_hwnd(_get_win32_hwnd(ptr_win), click_through=True, exclude_capture=exclude_capture)
+
+    ptr_canvas = tk.Canvas(ptr_win, width=ptr_w, height=ptr_h, bg=CHROMA_KEY, highlightthickness=0)
+    ptr_canvas.pack()
+    ptr_arrow = ptr_canvas.create_polygon(
+        2, 2,
+        2, 26,
+        8, 20,
+        14, 30,
+        18, 28,
+        12, 18,
+        21, 18,
+        fill="#FFFFFF",
+        outline=THEME_ACTIVE,
+        width=2,
+    )
+    ptr_badge_bg = ptr_canvas.create_rectangle(24, 18, 56, 35, fill=PILL_BG, outline=THEME_ACTIVE, width=1.5)
+    ptr_badge_txt = ptr_canvas.create_text(40, 26, text="AI", fill=THEME_ACTIVE, font=("Segoe UI", 8, "bold"))
+
+    # 4. Animated Click Ripple window (click-through)
+    rip_size = 96
+    rip_win = tk.Toplevel(root)
+    rip_win.title("")
+    rip_win.overrideredirect(True)
+    rip_win.attributes("-topmost", True)
+    rip_win.attributes("-transparentcolor", CHROMA_KEY)
+    rip_win.configure(bg=CHROMA_KEY)
+    rip_win.geometry(f"{rip_size}x{rip_size}+0+0")
+    _configure_hwnd(_get_win32_hwnd(rip_win), click_through=True, exclude_capture=exclude_capture)
+    rip_canvas = tk.Canvas(rip_win, width=rip_size, height=rip_size, bg=CHROMA_KEY, highlightthickness=0)
+    rip_canvas.pack()
+    rip_win.withdraw()
+
+    ripple = {"active": False, "start": 0.0, "color": THEME_ACTIVE, "double": False}
+
+    class _POINT(ctypes.Structure):
+        _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+    user32 = ctypes.windll.user32
+
+    def set_visible(show: bool):
+        state["visible"] = show
+        for w in (*borders, bar, ptr_win):
+            if show:
+                w.deiconify()
+            else:
+                w.withdraw()
+        if not show:
+            rip_win.withdraw()
+
+    _emit({"event": "ready", "pid": os.getpid()})
+
+    def tick():
+        # Detect human mouse motion (throttled emit)
+        try:
+            pt = _POINT()
+            if user32.GetCursorPos(ctypes.byref(pt)):
+                cur = (int(pt.x), int(pt.y))
+                if not state["agent_moving"] and state["last_cursor"] is not None:
+                    if abs(cur[0] - state["last_cursor"][0]) + abs(cur[1] - state["last_cursor"][1]) >= 8:
+                        _emit({"event": "user_mouse_moved", "x": cur[0], "y": cur[1]})
+                state["last_cursor"] = cur
+        except Exception:
+            pass
+
+        while True:
+            try:
+                msg = cmd_queue.get_nowait()
+            except queue.Empty:
+                break
+            cmd = msg.get("cmd")
+            if cmd == "quit":
+                root.quit()
+                root.destroy()
+                return
+            elif cmd == "visible":
+                set_visible(bool(msg.get("show", True)))
+            elif cmd == "agent_moving":
+                state["agent_moving"] = bool(msg.get("moving", False))
+            elif cmd == "state":
+                mode = msg.get("mode", "active")
+                state["stopped"] = (mode == "stopped")
+                apply_theme(mode, msg.get("text", "Computer Use • Active"))
+            elif cmd == "move_ai":
+                state["tx"] = float(msg.get("x", state["tx"]))
+                state["ty"] = float(msg.get("y", state["ty"]))
+                lbl = msg.get("label") or ""
+                if lbl and not state["stopped"]:
+                    status_lbl.configure(text=lbl[:46])
+            elif cmd == "ripple":
+                rx = float(msg.get("x", state["tx"]))
+                ry = float(msg.get("y", state["ty"]))
+                rkind = msg.get("kind", "left")
+                lbl = msg.get("label") or ""
+                state["tx"] = state["ai_x"] = rx
+                state["ty"] = state["ai_y"] = ry
+                ptr_win.geometry(f"{ptr_w}x{ptr_h}+{int(rx)}+{int(ry)}")
+                rcol = THEME_ACTIVE
+                if rkind == "right":
+                    rcol = THEME_YIELD
+                elif rkind == "invoke":
+                    rcol = THEME_INVOKE
+                ripple.update({"active": True, "start": time.monotonic(), "color": rcol, "double": rkind == "double"})
+                rip_win.geometry(f"{rip_size}x{rip_size}+{int(rx - rip_size // 2)}+{int(ry - rip_size // 2)}")
+                if state["visible"]:
+                    rip_win.deiconify()
+                if lbl and not state["stopped"]:
+                    status_lbl.configure(text=lbl[:46])
+
+        # Smooth glide animation for AI cursor
+        dx = state["tx"] - state["ai_x"]
+        dy = state["ty"] - state["ai_y"]
+        if abs(dx) > 0.8 or abs(dy) > 0.8:
+            state["ai_x"] += dx * 0.35
+            state["ai_y"] += dy * 0.35
+            ptr_win.geometry(f"{ptr_w}x{ptr_h}+{int(round(state['ai_x']))}+{int(round(state['ai_y']))}")
+
+        # Animated click ripple
+        if ripple["active"]:
+            elapsed = time.monotonic() - ripple["start"]
+            dur = 0.42
+            if elapsed >= dur:
+                ripple["active"] = False
+                rip_canvas.delete("all")
+                rip_win.withdraw()
+            else:
+                t = elapsed / dur
+                eased = 1.0 - (1.0 - t) ** 3
+                rad = 6 + eased * (rip_size // 2 - 8)
+                c = rip_size // 2
+                w = max(1.5, 4.0 * (1.0 - t))
+                rip_canvas.delete("all")
+                rip_canvas.create_oval(c - rad, c - rad, c + rad, c + rad, outline=ripple["color"], width=w)
+                if ripple["double"] and t > 0.15:
+                    t2 = (t - 0.15) / 0.85
+                    r2 = 4 + (1.0 - (1.0 - t2) ** 3) * (rip_size // 2 - 14)
+                    rip_canvas.create_oval(c - r2, c - r2, c + r2, c + r2, outline="#FFFFFF", width=max(1.0, 2.5 * (1.0 - t2)))
+                if t < 0.45:
+                    rip_canvas.create_oval(c - 4, c - 4, c + 4, c + 4, fill=ripple["color"], outline="#FFFFFF", width=1)
+
+        # Gentle status dot pulse
+        state["pulse"] += 0.12
+        if not state["stopped"]:
+            r = 4.0 + (0.5 + 0.5 * math.sin(state["pulse"])) * 1.5
+            dot_canvas.coords(dot_id, 7 - r, 7 - r, 7 + r, 7 + r)
+
+        root.after(20, tick)
+
+    root.after(20, tick)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    cfg = json.loads(sys.argv[1]) if len(sys.argv) > 1 else {}
+    _run_overlay_process(cfg)

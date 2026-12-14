@@ -34,6 +34,11 @@ export class SafetyManager {
     this.actionDelayMs = parseIntOr(env.COMPUTER_USE_ACTION_DELAY_MS, 0, 0, 5000);
     this.auditEnabled = parseBool(env.COMPUTER_USE_AUDIT_LOG, true);
     this.maxSavedScreenshots = parseIntOr(env.COMPUTER_USE_MAX_SAVED_SCREENSHOTS, 20, 1, 200);
+    this.guardWindowSwitch = parseBool(env.COMPUTER_USE_GUARD_WINDOW_SWITCH, true);
+    this.overlayEnabled = parseBool(env.COMPUTER_USE_OVERLAY, true);
+    this.restoreCursor = parseBool(env.COMPUTER_USE_RESTORE_CURSOR, true);
+    this.backgroundFirst = parseBool(env.COMPUTER_USE_BACKGROUND_FIRST, true);
+    this.userYieldMs = parseIntOr(env.COMPUTER_USE_USER_YIELD_MS, 1200, 0, 15000);
 
     const rawProtected = env.COMPUTER_USE_PROTECTED_APPS;
     if (rawProtected === undefined) {
@@ -62,6 +67,11 @@ export class SafetyManager {
       actionDelayMs: this.actionDelayMs,
       protectedApps: this.protectedApps,
       auditEnabled: this.auditEnabled,
+      guardWindowSwitch: this.guardWindowSwitch,
+      overlayEnabled: this.overlayEnabled,
+      restoreCursor: this.restoreCursor,
+      backgroundFirst: this.backgroundFirst,
+      userYieldMs: this.userYieldMs,
       dataDir: this.dataDir,
     };
   }
@@ -74,6 +84,8 @@ export class SafetyManager {
     cursor = null,
     virtualBounds = null,
     foregroundWindow = null,
+    expectedWindowHandle = null,
+    expectedWindowTitle = null,
     allowProtected = false,
     now = Date.now(),
   }) {
@@ -81,6 +93,25 @@ export class SafetyManager {
       throw new SafetyError(
         'READ_ONLY_MODE',
         `Action "${tool}" blocked because COMPUTER_USE_READ_ONLY is enabled. Only inspection tools are permitted.`,
+      );
+    }
+
+    // Prevent clicking blindly into a different app the user just opened or switched to.
+    if (
+      this.guardWindowSwitch &&
+      expectedWindowHandle &&
+      foregroundWindow &&
+      foregroundWindow.hwnd &&
+      String(foregroundWindow.hwnd).toLowerCase() !== String(expectedWindowHandle).toLowerCase()
+    ) {
+      throw new SafetyError(
+        'WINDOW_FOCUS_CHANGED',
+        `Action "${tool}" aborted to avoid interacting with the wrong window: expected "${expectedWindowTitle || expectedWindowHandle}" (${expectedWindowHandle}), but "${foregroundWindow.title || foregroundWindow.processName}" (${foregroundWindow.hwnd}) is currently in the foreground. Wait for the user, re-inspect, or explicitly focus the target window.`,
+        {
+          expectedWindowHandle,
+          expectedWindowTitle,
+          foregroundWindow,
+        },
       );
     }
 

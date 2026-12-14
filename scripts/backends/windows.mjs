@@ -177,7 +177,13 @@ export class WindowsBackend {
               this.pending.delete(msg.id);
               clearTimeout(waiter.timer);
               if (msg.ok) waiter.resolve(msg.result);
-              else waiter.reject(new Error(msg.error || 'Windows worker error'));
+              else {
+                const rawMsg = msg.error || 'Windows worker error';
+                const err = new Error(rawMsg);
+                const codeMatch = rawMsg.match(/^(USER_STOPPED|USER_ACTIVE):/);
+                if (codeMatch) err.code = codeMatch[1];
+                waiter.reject(err);
+              }
             }
           }
         }
@@ -363,5 +369,9 @@ export class WindowsBackend {
 
   async launchApp({ target, args = [] }) {
     return this.#call('launch_app', { target, args });
+  }
+
+  async overlayControl({ action = 'status', message = '' } = {}) {
+    return this.#call('overlay', { action, message });
   }
 }

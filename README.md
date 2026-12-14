@@ -8,6 +8,15 @@ Give Antigravity DPI-aware desktop vision, OS UI Automation element targeting, m
 - **Semantic UI Automation (`inspect_ui`, `click_element`, `set_element_value`)**: Traverse native window controls with short ref IDs (`e1`, `e2`, ...), exact bounding boxes, supported patterns (`Invoke`, `Value`, `Toggle`, `SelectionItem`), and automatic password-field masking (`<password>`).
 - **Three Coordinate Spaces**: Every pointer action supports `"screen"` (physical virtual-desktop pixels), `"screenshot"` (pixel coordinates inside the latest or referenced `captureId`), and `"normalized"` (`0..1000` relative coordinates) — eliminating DPI and multi-monitor offset errors.
 - **Reliable Input & Window Control**: Hardware-level mouse clicking, double/triple clicks, smooth drags, vertical/horizontal scrolling, Unicode keyboard typing (works across international keyboard layouts), key chords (`ctrl+shift+p`, `win+r`, `alt+tab`), window focus/resize/minimize/maximize/close, clipboard read/write, and app launching.
+- **Visual Overlay, Artificial AI Pointer & One-Click Stop (Windows)**:
+  - **Subtle glowing screen frame** around your monitor whenever Computer Use is active (cyan = active, emerald = background UIA, amber = yielding to your mouse, red = stopped).
+  - **Top-center Stop bar** (`Computer Use • Active | [■ Stop]`) lets you halt all automation with a single click (`USER_STOPPED`) and toggle **Resume** when ready.
+  - **Artificial AI mouse pointer & animated click ripples** show exactly where the agent is pointing and clicking (excluded from screenshots automatically so agent vision stays clean).
+- **Non-Intrusive Background Mode & Anti-Interference Safeguards**:
+  - **Background UIA-first**: On Windows, `click_element(method="auto")` and `set_element_value` prefer native UI Automation patterns (`Invoke`, `Toggle`, `SelectionItem`, `Value`) that act on native apps **without moving your real mouse cursor or stealing focus**.
+  - **Cursor restoration & human mouse yield**: When physical pointer input is needed, your real cursor position is saved and restored immediately afterward, and actions automatically yield if you are actively moving your mouse (`USER_ACTIVE`).
+  - **Window-switch protection**: Window-scoped clicks abort with `WINDOW_FOCUS_CHANGED` if you opened or switched to another app, preventing accidental clicks in the wrong application.
+  - *(OS note: Windows has a single hardware cursor and foreground input focus per desktop session. UIA-first + cursor restoration + focus guards eliminate most interference; for 100% independent raw-mouse automation in arbitrary non-UIA apps while you work simultaneously, run the target workload inside Windows Sandbox or a VM.)*
 - **Built-In Safety Guardrails**:
   - **Top-left corner fail-safe**: Move the cursor to the top-left corner of the virtual desktop to immediately abort all automated input (`FAILSAFE_TRIGGERED`).
   - **Protected app guard**: Blocks input into password managers and OS credential dialogs by default unless the user explicitly confirms.
@@ -27,7 +36,7 @@ Give Antigravity DPI-aware desktop vision, OS UI Automation element targeting, m
 
 | Component | Name / Path | Purpose |
 | --- | --- | --- |
-| **MCP Server** | `computer-use_desktop` (`mcp_config.json`) | Local stdio MCP server exposing 20 desktop tools (6 core tools loaded eagerly; 14 secondary tools loaded lazily). |
+| **MCP Server** | `computer-use_desktop` (`mcp_config.json`) | Local stdio MCP server exposing 21 desktop tools (6 core tools loaded eagerly; 15 secondary tools loaded lazily). |
 | **Skill** | `/computer-use` (`skills/computer-use/SKILL.md`) | Teaches the *Orient → Inspect → Act → Verify* loop, coordinate spaces, shortcuts, and troubleshooting. |
 | **Custom Agent** | `desktop-operator` (`agents/desktop-operator.md`) | Dedicated primary/subagent persona for multi-step native desktop GUI tasks. |
 | **Rules** | `rules/AGENTS.md` | Always-on safety guardrails while the plugin is enabled. |
@@ -56,6 +65,7 @@ Give Antigravity DPI-aware desktop vision, OS UI Automation element targeting, m
 - `clipboard_get` / `clipboard_set` — Read or write plain clipboard text.
 - `launch_app` — Launch an executable, file, or OS URI.
 - `wait` — Sleep or poll until a target window appears.
+- `overlay` — Inspect or control the on-screen active border, top Stop/Resume bar, and artificial AI mouse pointer (`status`, `show`, `hide`, `stop`, `resume`).
 
 ## Safety Configuration
 
@@ -71,6 +81,11 @@ Configure guardrails via environment variables in `mcp_config.json` or your shel
 | `COMPUTER_USE_ACTION_DELAY_MS` | `0` | Optional delay (ms) before every input action. |
 | `COMPUTER_USE_AUDIT_LOG` | `true` | Write redacted JSONL audit entries to `${PLUGIN_DATA}/audit.jsonl`. |
 | `COMPUTER_USE_MAX_SAVED_SCREENSHOTS` | `20` | Rotating cap on screenshots stored in `${PLUGIN_DATA}/screenshots/`. |
+| `COMPUTER_USE_OVERLAY` | `true` | (Windows) Show glowing monitor border, top Stop/Resume pill, artificial AI pointer, and click ripples. |
+| `COMPUTER_USE_BACKGROUND_FIRST` | `true` | (Windows) Prefer background UIA patterns on native controls before physical mouse clicks. |
+| `COMPUTER_USE_RESTORE_CURSOR` | `true` | (Windows) Restore your real physical cursor position after synthetic mouse clicks/drags/scrolls. |
+| `COMPUTER_USE_USER_YIELD_MS` | `1200` | (Windows) Yield physical mouse input while you are actively moving your mouse. |
+| `COMPUTER_USE_GUARD_WINDOW_SWITCH` | `true` | Abort window-scoped physical clicks (`WINDOW_FOCUS_CHANGED`) if you switched to a different app. |
 
 ## Installation
 

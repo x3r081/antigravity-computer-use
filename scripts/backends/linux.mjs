@@ -349,4 +349,12 @@ export class LinuxBackend {
     await execFileAsync('xdg-open', [target, ...args], { timeout: 15000 });
     return { ok: true, target };
   }
+
+  async overlayControl({ action = 'status' } = {}) {
+    return {
+      ok: true,
+      overlay: { enabled: false, visible: false, userStopped: false, note: 'Visual desktop overlay is currently Windows-only.' },
+      action,
+    };
+  }
 }

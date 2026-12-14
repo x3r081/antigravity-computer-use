@@ -284,7 +284,7 @@ test('MCP stdio server handles initialize, ping, tools/list, eager config parity
 
     const list = await session.rpc('tools/list');
     const toolNames = new Set(list.result.tools.map((t) => t.name));
-    assert.equal(list.result.tools.length, 20);
+    assert.equal(list.result.tools.length, 21);
 
     // Every eager tool declared in mcp_config.json must exist on the server.
     const mcpCfg = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'mcp_config.json'), 'utf8'));
@@ -385,6 +385,7 @@ test('all 20 MCP tools dispatch cleanly over Content-Length framing and enforce 
     async clipboardGet() { return { text: clipboardText, truncated: false, totalLength: clipboardText.length }; },
     async clipboardSet({ text }) { clipboardText = text; return { ok: true, length: text.length }; },
     async launchApp(p) { calls.push(['launchApp', p]); return { ok: true, target: p.target, pid: 123 }; },
+    async overlayControl(p) { calls.push(['overlayControl', p]); return { ok: true, overlay: { enabled: true, visible: p.action !== 'hide', userStopped: p.action === 'stop' } }; },
   };
 
   const inp = new PassThrough();
@@ -444,10 +445,29 @@ test('all 20 MCP tools dispatch cleanly over Content-Length framing and enforce 
     assert.equal(clk.meta.resolved.x, 500);
     assert.equal(clk.meta.resolved.y, 400);
 
+    // If the user switches to a different app, a window-scoped click must abort with WINDOW_FOCUS_CHANGED!
+    fgWindow = { hwnd: '0x22', processName: 'chrome', title: 'Google Chrome' };
+    const focusBlocked = await call('click', { x: 200, y: 150, coordinateSpace: 'screenshot', settleMs: 0 });
+    assert.equal(focusBlocked.isError, true);
+    assert.equal(focusBlocked.meta.error, 'WINDOW_FOCUS_CHANGED');
+    // Restore foreground to target window
+    fgWindow = { hwnd: '0x10', processName: 'notepad', title: 'Untitled - Notepad' };
+
+    // Background-first UIA click_element(method="auto") on an Invoke-capable control does NOT steal focus!
+    const focusBeforeBg = calls.filter(([n]) => n === 'focusWindow').length;
     assert.equal((await call('click_element', { ref: 'e1', settleMs: 0 })).meta.ok, true);
-    assert.ok(
-      calls.some(([name, p]) => name === 'focusWindow' && p.hwnd === '0x10'),
-      'click_element should auto-refocus the owning window before clicking',
+    assert.equal(
+      calls.filter(([n]) => n === 'focusWindow').length,
+      focusBeforeBg,
+      'UIA-capable click_element(auto) should not steal focus',
+    );
+
+    // Explicit method="click" DOES auto-refocus the owning window first!
+    assert.equal((await call('click_element', { ref: 'e1', method: 'click', settleMs: 0 })).meta.ok, true);
+    assert.equal(
+      calls.filter(([n]) => n === 'focusWindow').length,
+      focusBeforeBg + 1,
+      'click_element(method="click") should auto-refocus the owning window before clicking',
     );
     assert.equal((await call('inspect_ui')).meta.elementCount, 1);
     assert.equal((await call('set_element_value', { ref: 'e1', value: 'hello', settleMs: 0 })).meta.ok, true);
@@ -461,6 +481,8 @@ test('all 20 MCP tools dispatch cleanly over Content-Length framing and enforce 
     assert.equal((await call('clipboard_get')).meta.text, 'copied-secret');
     assert.equal((await call('launch_app', { target: 'notepad', waitMs: 0 })).meta.ok, true);
     assert.equal((await call('wait', { windowTitleContains: 'Notepad', ms: 1000 })).meta.found, true);
+    assert.equal((await call('overlay', { action: 'status' })).meta.ok, true);
+    assert.equal((await call('overlay', { action: 'hide' })).meta.overlay.visible, false);
 
     // Verify protected window blocks input unless allowProtected: true
     fgWindow = { hwnd: '0x99', processName: '1Password', title: '1Password' };

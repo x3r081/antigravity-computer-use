@@ -17,8 +17,8 @@ import { createBackend } from './backends/index.mjs';
 
 const SERVER_INSTRUCTIONS = [
   'Computer Use Desktop MCP server.',
-  'Workflow: 1) Call list_windows or status to discover the desktop layout. 2) Focus the target window. 3) Prefer inspect_ui or screenshot(scope="active_window", annotate="ui") and act via click_element(ref="eN") when semantic UI elements exist. 4) For custom canvases or non-UIA apps, click using coordinateSpace: "normalized" (0..1000) or "screenshot" (pixels of the last screenshot) or "screen" (physical desktop pixels). 5) Always verify state after actions.',
-  'Safety: Moving the mouse to the top-left corner aborts input (FAILSAFE_TRIGGERED). Protected credential/password-manager windows are blocked unless the user explicitly confirms.',
+  'Workflow: 1) Call list_windows or status to discover the desktop layout. 2) Prefer inspect_ui or screenshot(scope="active_window", annotate="ui") and act via click_element(ref="eN") / set_element_value(ref="eN") — on Windows, native UIA patterns execute in the background without stealing your mouse cursor or window focus, while showing the glowing AI cursor and click ripple on screen. 3) For custom canvases or non-UIA apps, click using coordinateSpace: "normalized" (0..1000), "screenshot", or "screen". 4) Always verify state after actions, and call overlay(action="hide") when finished with a desktop task.',
+  'Safety: Moving the mouse to the top-left corner (FAILSAFE_TRIGGERED) or clicking the top-bar Stop button (USER_STOPPED) immediately halts automation. Window-scoped clicks abort with WINDOW_FOCUS_CHANGED if the user switched to another app. Protected credential/password-manager windows are blocked unless explicitly confirmed.',
 ].join(' ');
 
 export function createComputerUseServer(options = {}) {
@@ -46,7 +46,7 @@ export function createComputerUseServer(options = {}) {
    * Wrapper for mutating desktop input actions: enforces fail-safe, read-only mode,
    * rate limit, protected-window guard, optional pacing delay, and audit logging.
    */
-  async function runGuardedInput(toolName, args, fn) {
+  async function runGuardedInput(toolName, args, fn, guardOpts = {}) {
     const started = Date.now();
     let foregroundWindow = null;
     try {
@@ -62,6 +62,8 @@ export function createComputerUseServer(options = {}) {
         cursor,
         virtualBounds,
         foregroundWindow,
+        expectedWindowHandle: args?.ignoreFocusChange ? null : (guardOpts.expectedWindowHandle ?? null),
+        expectedWindowTitle: guardOpts.expectedWindowTitle ?? null,
         allowProtected: Boolean(args?.allowProtected),
       });
 
@@ -237,6 +239,8 @@ export function createComputerUseServer(options = {}) {
             captureHeight: shot.captureHeight,
             imageWidth: shot.imageWidth,
             imageHeight: shot.imageHeight,
+            windowHandle: shot.windowHandle ?? args.hwnd ?? null,
+            windowTitle: shot.windowTitle ?? null,
             filePath,
           });
 
@@ -386,15 +390,25 @@ export function createComputerUseServer(options = {}) {
             default: false,
             description: 'Set true ONLY after explicit user confirmation to interact with a protected app.',
           },
+          ignoreFocusChange: {
+            type: 'boolean',
+            default: false,
+            description: 'Set true to bypass WINDOW_FOCUS_CHANGED protection when clicking relative to a window-scoped screenshot.',
+          },
         },
         required: ['x', 'y'],
       },
-      handler: (args) =>
-        runGuardedInput('click', args, async ({ virtualBounds }) => {
+      handler: (args) => {
+        const space = args.coordinateSpace ?? 'screen';
+        const cap = (space === 'screenshot' || space === 'normalized') ? captures.get(args.captureId ?? null) : null;
+        const guardOpts = cap && (cap.scope === 'window' || cap.scope === 'active_window') && cap.windowHandle
+          ? { expectedWindowHandle: cap.windowHandle, expectedWindowTitle: cap.windowTitle }
+          : {};
+        return runGuardedInput('click', args, async ({ virtualBounds }) => {
           const pt = resolvePoint({
             x: args.x,
             y: args.y,
-            coordinateSpace: args.coordinateSpace ?? 'screen',
+            coordinateSpace: space,
             captureId: args.captureId ?? null,
             captureRegistry: captures,
             virtualBounds,
@@ -407,7 +421,8 @@ export function createComputerUseServer(options = {}) {
             modifiers: args.modifiers ?? [],
           });
           return { ...res, resolved: pt };
-        }),
+        }, guardOpts);
+      },
     },
 
     {
@@ -457,17 +472,28 @@ export function createComputerUseServer(options = {}) {
               `Unknown element ref "${args.ref}". Run inspect_ui or screenshot(annotate="ui") first to refresh refs.`,
             );
           }
-          // Re-focus the element's owning window right before physical clicking so
-          // tool-approval dialogs in the host IDE cannot steal focus and absorb the click.
-          if ((args.method ?? 'auto') !== 'invoke' && el.windowHandle) {
+          const method = args.method ?? 'auto';
+          const button = args.button ?? 'left';
+          const clicks = args.clicks ?? 1;
+          const canBgInvoke =
+            safety.backgroundFirst &&
+            method !== 'click' &&
+            button === 'left' &&
+            clicks === 1 &&
+            Array.isArray(el.patterns) &&
+            el.patterns.some((p) => p === 'Invoke' || p === 'Toggle' || p === 'SelectionItem');
+
+          // Only bring the owning window to the foreground when a physical mouse click is needed.
+          // When background UIA invocation is available, leave the user's active window & cursor undisturbed!
+          if (!canBgInvoke && method !== 'invoke' && el.windowHandle) {
             await backend.focusWindow({ hwnd: el.windowHandle }).catch(() => {});
             await sleep(60);
           }
           return backend.clickElement({
             element: el,
-            method: args.method ?? 'auto',
-            button: args.button ?? 'left',
-            clicks: args.clicks ?? 1,
+            method,
+            button,
+            clicks,
           });
         }),
     },
@@ -1037,6 +1063,39 @@ export function createComputerUseServer(options = {}) {
             await sleep(200);
           }
           return textResult({ ok: true, found: false, elapsedMs: Date.now() - started });
+        }),
+    },
+
+    {
+      name: 'overlay',
+      description:
+        'Inspect or control the on-screen Computer Use visual overlay (glowing screen border frame, top-center Stop/Resume bar, artificial AI mouse pointer, and click ripples). Use action="hide" when finished with a desktop task, or action="status" to check whether the user clicked Stop.',
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      inputSchema: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['status', 'show', 'hide', 'stop', 'resume'],
+            default: 'status',
+            description: '"status" reads current overlay & Stop state; "show"/"hide" toggles visibility; "stop" halts automation; "resume" clears manual stop ONLY when explicitly requested by the user.',
+          },
+          message: {
+            type: 'string',
+            description: 'Optional status message displayed on the top control pill.',
+          },
+        },
+      },
+      handler: (args) =>
+        runReadOnly('overlay', args, async () => {
+          if (typeof backend.overlayControl !== 'function') {
+            return textResult({ ok: true, overlay: { enabled: false, visible: false, userStopped: false } });
+          }
+          const res = await backend.overlayControl({
+            action: args.action ?? 'status',
+            message: args.message ?? '',
+          });
+          return textResult(res);
         }),
     },
   ];
