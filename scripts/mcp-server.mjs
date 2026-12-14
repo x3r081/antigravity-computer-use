@@ -457,6 +457,12 @@ export function createComputerUseServer(options = {}) {
               `Unknown element ref "${args.ref}". Run inspect_ui or screenshot(annotate="ui") first to refresh refs.`,
             );
           }
+          // Re-focus the element's owning window right before physical clicking so
+          // tool-approval dialogs in the host IDE cannot steal focus and absorb the click.
+          if ((args.method ?? 'auto') !== 'invoke' && el.windowHandle) {
+            await backend.focusWindow({ hwnd: el.windowHandle }).catch(() => {});
+            await sleep(60);
+          }
           return backend.clickElement({
             element: el,
             method: args.method ?? 'auto',
@@ -515,6 +521,10 @@ export function createComputerUseServer(options = {}) {
             const el = elements.get(args.targetRef);
             if (!el) {
               throw new Error(`Unknown targetRef "${args.targetRef}". Run inspect_ui first.`);
+            }
+            if (el.windowHandle) {
+              await backend.focusWindow({ hwnd: el.windowHandle }).catch(() => {});
+              await sleep(60);
             }
             await backend.clickElement({ element: el, method: 'click', button: 'left', clicks: 1 });
             await sleep(80);

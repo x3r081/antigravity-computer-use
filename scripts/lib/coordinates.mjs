@@ -69,7 +69,10 @@ export class ElementRegistry {
     this.elements.clear();
     for (const el of elements) {
       if (el && el.ref) {
-        this.elements.set(el.ref, el);
+        this.elements.set(el.ref, {
+          ...el,
+          ...(windowHandle && !el.windowHandle ? { windowHandle } : {}),
+        });
       }
     }
     this.windowHandle = windowHandle;

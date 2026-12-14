@@ -445,6 +445,10 @@ test('all 20 MCP tools dispatch cleanly over Content-Length framing and enforce 
     assert.equal(clk.meta.resolved.y, 400);
 
     assert.equal((await call('click_element', { ref: 'e1', settleMs: 0 })).meta.ok, true);
+    assert.ok(
+      calls.some(([name, p]) => name === 'focusWindow' && p.hwnd === '0x10'),
+      'click_element should auto-refocus the owning window before clicking',
+    );
     assert.equal((await call('inspect_ui')).meta.elementCount, 1);
     assert.equal((await call('set_element_value', { ref: 'e1', value: 'hello', settleMs: 0 })).meta.ok, true);
     assert.equal((await call('type_text', { text: 'world', targetRef: 'e1', settleMs: 0 })).meta.ok, true);
