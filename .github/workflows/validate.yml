@@ -1,0 +1,19 @@
+name: Validate Antigravity Plugin
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Validate plugin manifest and components
+        run: node tests/validate-plugin.mjs
+      - name: Run unit and MCP protocol tests
+        run: node --test tests/unit.test.mjs

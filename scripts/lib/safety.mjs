@@ -1,0 +1,231 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+export const DEFAULT_PROTECTED_APPS = [
+  'consent',
+  'credentialuibroker',
+  '1password',
+  'bitwarden',
+  'keepass',
+  'keepassxc',
+  'lastpass',
+  'dashlane',
+  'enpass',
+  'keychain access',
+  'securityagent',
+];
+
+export class SafetyError extends Error {
+  constructor(code, message, details = {}) {
+    super(message);
+    this.name = 'SafetyError';
+    this.code = code;
+    this.details = details;
+  }
+}
+
+export class SafetyManager {
+  constructor(env = process.env) {
+    this.failsafe = parseBool(env.COMPUTER_USE_FAILSAFE, true);
+    this.failsafeMargin = parseIntOr(env.COMPUTER_USE_FAILSAFE_MARGIN, 2, 0, 32);
+    this.readOnly = parseBool(env.COMPUTER_USE_READ_ONLY, false);
+    this.maxActionsPerSec = parseIntOr(env.COMPUTER_USE_MAX_ACTIONS_PER_SEC, 20, 1, 200);
+    this.actionDelayMs = parseIntOr(env.COMPUTER_USE_ACTION_DELAY_MS, 0, 0, 5000);
+    this.auditEnabled = parseBool(env.COMPUTER_USE_AUDIT_LOG, true);
+    this.maxSavedScreenshots = parseIntOr(env.COMPUTER_USE_MAX_SAVED_SCREENSHOTS, 20, 1, 200);
+
+    const rawProtected = env.COMPUTER_USE_PROTECTED_APPS;
+    if (rawProtected === undefined) {
+      this.protectedApps = [...DEFAULT_PROTECTED_APPS];
+    } else if (rawProtected.trim() === '') {
+      this.protectedApps = [];
+    } else {
+      this.protectedApps = rawProtected
+        .split(',')
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean);
+    }
+
+    this.dataDir = env.PLUGIN_DATA || path.join(os.tmpdir(), 'antigravity-computer-use');
+    this.screenshotsDir = path.join(this.dataDir, 'screenshots');
+    this.auditPath = path.join(this.dataDir, 'audit.jsonl');
+    this.actionTimestamps = [];
+  }
+
+  getConfig() {
+    return {
+      failsafe: this.failsafe,
+      failsafeMargin: this.failsafeMargin,
+      readOnly: this.readOnly,
+      maxActionsPerSec: this.maxActionsPerSec,
+      actionDelayMs: this.actionDelayMs,
+      protectedApps: this.protectedApps,
+      auditEnabled: this.auditEnabled,
+      dataDir: this.dataDir,
+    };
+  }
+
+  /**
+   * Enforce safety guardrails before executing any mutating desktop input action.
+   */
+  assertInputAllowed({
+    tool,
+    cursor = null,
+    virtualBounds = null,
+    foregroundWindow = null,
+    allowProtected = false,
+    now = Date.now(),
+  }) {
+    if (this.readOnly) {
+      throw new SafetyError(
+        'READ_ONLY_MODE',
+        `Action "${tool}" blocked because COMPUTER_USE_READ_ONLY is enabled. Only inspection tools are permitted.`,
+      );
+    }
+
+    // Sliding 1-second rate limiter.
+    const cutoff = now - 1000;
+    while (this.actionTimestamps.length > 0 && this.actionTimestamps[0] <= cutoff) {
+      this.actionTimestamps.shift();
+    }
+    if (this.actionTimestamps.length >= this.maxActionsPerSec) {
+      throw new SafetyError(
+        'RATE_LIMITED',
+        `Action rate limit (${this.maxActionsPerSec}/sec) exceeded. Pause briefly and verify screen state before continuing.`,
+      );
+    }
+    this.actionTimestamps.push(now);
+
+    // Top-left corner fail-safe kill switch.
+    if (this.failsafe && cursor && virtualBounds) {
+      const triggerX = virtualBounds.x + this.failsafeMargin;
+      const triggerY = virtualBounds.y + this.failsafeMargin;
+      if (cursor.x <= triggerX && cursor.y <= triggerY) {
+        throw new SafetyError(
+          'FAILSAFE_TRIGGERED',
+          `Fail-safe triggered: cursor is in the top-left corner (${cursor.x}, ${cursor.y}). Stop automation immediately and check with the user before resuming.`,
+          { cursor, triggerBounds: { maxX: triggerX, maxY: triggerY } },
+        );
+      }
+    }
+
+    // Protected / sensitive application check.
+    if (!allowProtected && foregroundWindow && this.protectedApps.length > 0) {
+      const proc = String(foregroundWindow.processName || '').toLowerCase();
+      const title = String(foregroundWindow.title || '').toLowerCase();
+      const matched = this.protectedApps.find(
+        (pattern) => proc === pattern || proc.includes(pattern) || title.includes(pattern),
+      );
+      if (matched) {
+        throw new SafetyError(
+          'PROTECTED_WINDOW',
+          `Action "${tool}" blocked because the foreground window ("${foregroundWindow.title || foregroundWindow.processName}") matches protected app rule "${matched}". Ask the user for confirmation before passing allowProtected: true.`,
+          { matchedRule: matched, foregroundWindow },
+        );
+      }
+    }
+  }
+
+  /**
+   * Persist screenshot bytes inside PLUGIN_DATA/screenshots and rotate old captures.
+   */
+  saveScreenshotBuffer(buffer, ext = 'png') {
+    fs.mkdirSync(this.screenshotsDir, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const rand = Math.random().toString(36).slice(2, 6);
+    const filename = `screenshot_${stamp}_${rand}.${ext}`;
+    const filePath = path.join(this.screenshotsDir, filename);
+    fs.writeFileSync(filePath, buffer);
+    this.#pruneScreenshots();
+    return filePath;
+  }
+
+  #pruneScreenshots() {
+    try {
+      const files = fs
+        .readdirSync(this.screenshotsDir)
+        .filter((f) => f.startsWith('screenshot_'))
+        .map((name) => {
+          const full = path.join(this.screenshotsDir, name);
+          return { full, mtimeMs: fs.statSync(full).mtimeMs };
+        })
+        .sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+      for (const stale of files.slice(this.maxSavedScreenshots)) {
+        try {
+          fs.unlinkSync(stale.full);
+        } catch {
+          // Best-effort cleanup.
+        }
+      }
+    } catch {
+      // Ignore cleanup errors.
+    }
+  }
+
+  /**
+   * Write a privacy-preserving JSONL audit entry (redacts typed text / clipboard payloads).
+   */
+  writeAudit({ tool, params, ok, errorCode = null, foregroundWindow = null, durationMs = 0 }) {
+    if (!this.auditEnabled) return;
+    try {
+      fs.mkdirSync(this.dataDir, { recursive: true });
+      // Rotate audit log if it exceeds 5 MB.
+      if (fs.existsSync(this.auditPath) && fs.statSync(this.auditPath).size > 5 * 1024 * 1024) {
+        const rotated = `${this.auditPath}.1`;
+        try {
+          if (fs.existsSync(rotated)) fs.unlinkSync(rotated);
+          fs.renameSync(this.auditPath, rotated);
+        } catch {
+          // Ignore rotation failure.
+        }
+      }
+      const entry = {
+        ts: new Date().toISOString(),
+        tool,
+        ok,
+        errorCode,
+        durationMs: Math.round(durationMs),
+        window: foregroundWindow
+          ? { title: foregroundWindow.title ?? '', processName: foregroundWindow.processName ?? '' }
+          : null,
+        params: sanitizeForAudit(params),
+      };
+      fs.appendFileSync(this.auditPath, `${JSON.stringify(entry)}\n`, 'utf8');
+    } catch {
+      // Audit logging must never break tool execution.
+    }
+  }
+}
+
+export function sanitizeForAudit(params) {
+  if (!params || typeof params !== 'object') return params;
+  const redactedKeys = new Set(['text', 'value', 'content', 'password', 'secret']);
+  const out = {};
+  for (const [k, v] of Object.entries(params)) {
+    if (redactedKeys.has(k.toLowerCase()) && typeof v === 'string') {
+      out[k] = `<redacted length=${v.length}>`;
+    } else if (v && typeof v === 'object' && !Array.isArray(v)) {
+      out[k] = sanitizeForAudit(v);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function parseBool(value, fallback) {
+  if (value === undefined || value === null || value === '') return fallback;
+  const s = String(value).trim().toLowerCase();
+  if (['1', 'true', 'yes', 'on'].includes(s)) return true;
+  if (['0', 'false', 'no', 'off'].includes(s)) return false;
+  return fallback;
+}
+
+function parseIntOr(value, fallback, min, max) {
+  if (value === undefined || value === null || value === '') return fallback;
+  const n = Number.parseInt(String(value), 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}

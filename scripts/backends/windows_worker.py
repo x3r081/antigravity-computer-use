@@ -1,0 +1,1076 @@
+# /// script
+# requires-python = ">=3.10"
+# dependencies = [
+#   "mss>=9.0.1",
+#   "pillow>=10.0.0",
+#   "uiautomation>=2.0.20",
+#   "pynput>=1.7.7",
+#   "pyperclip>=1.9.0",
+#   "psutil>=5.9.0",
+# ]
+# ///
+"""
+Antigravity Computer Use — Windows Desktop Automation Worker.
+
+Built exclusively on mainstream, open-source Python desktop automation libraries
+(mss, Pillow, uiautomation, pynput, pyperclip, psutil) with zero hand-rolled
+low-level Win32 P/Invoke wrappers.
+
+Communicates with the parent Node.js MCP server over UTF-8 JSON-Lines stdio.
+"""
+
+import base64
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+import mss
+import psutil
+import pyperclip
+import uiautomation as auto
+from PIL import Image, ImageDraw, ImageFont, ImageGrab
+from pynput import keyboard as pynput_kb
+from pynput import mouse as pynput_mouse
+
+# Enable Per-Monitor DPI awareness so monitor/window/UIA coordinates stay 1:1 physical pixels.
+DPI_MODE = "per_monitor"
+try:
+    auto.SetProcessDpiAwareness(2)  # PROCESS_PER_MONITOR_DPI_AWARE
+except Exception:
+    DPI_MODE = "default"
+
+auto.SetGlobalSearchTimeout(1.0)
+
+MOUSE = pynput_mouse.Controller()
+KEYBOARD = pynput_kb.Controller()
+
+# Cached live uiautomation.Control objects from the latest inspection.
+ELEMENT_CACHE: dict[str, auto.Control] = {}
+
+INTERACTIVE_TYPES = {
+    "ButtonControl",
+    "CheckBoxControl",
+    "ComboBoxControl",
+    "DataItemControl",
+    "DocumentControl",
+    "EditControl",
+    "HyperlinkControl",
+    "ListItemControl",
+    "MenuItemControl",
+    "RadioButtonControl",
+    "SliderControl",
+    "SpinnerControl",
+    "SplitButtonControl",
+    "TabItemControl",
+    "TreeItemControl",
+}
+
+TOGGLE_STATE_NAMES = {0: "Off", 1: "On", 2: "Indeterminate"}
+
+
+def _short_type(control_type_name: str) -> str:
+    if control_type_name.endswith("Control"):
+        return control_type_name[:-7]
+    return control_type_name or "Unknown"
+
+
+def _parse_hwnd(hwnd_str) -> int:
+    if not hwnd_str:
+        return 0
+    s = str(hwnd_str).strip()
+    return int(s, 16) if s.lower().startswith("0x") else int(s, 10)
+
+
+def _process_info(pid: int) -> tuple[str, bool]:
+    if not pid or pid <= 0:
+        return "", False
+    try:
+        proc = psutil.Process(pid)
+        name = os.path.splitext(proc.name())[0]
+        is_elevated = False
+        try:
+            proc.exe()
+        except psutil.AccessDenied:
+            is_elevated = True
+        except Exception:
+            pass
+        return name, is_elevated
+    except psutil.AccessDenied:
+        return "", True
+    except Exception:
+        return "", False
+
+
+def _rect_to_dict(rect) -> dict:
+    left = int(getattr(rect, "left", 0))
+    top = int(getattr(rect, "top", 0))
+    right = int(getattr(rect, "right", left))
+    bottom = int(getattr(rect, "bottom", top))
+    return {
+        "x": left,
+        "y": top,
+        "width": max(0, right - left),
+        "height": max(0, bottom - top),
+    }
+
+
+def _describe_hwnd(hwnd: int, fg_hwnd: int) -> dict:
+    title = auto.GetWindowText(hwnd) or ""
+    bounds = {"x": 0, "y": 0, "width": 0, "height": 0}
+    try:
+        rect = auto.GetWindowRect(hwnd)
+        if rect:
+            bounds = _rect_to_dict(rect)
+    except Exception:
+        pass
+
+    pid = 0
+    try:
+        ctrl = auto.ControlFromHandle(hwnd)
+        if ctrl:
+            pid = int(ctrl.ProcessId or 0)
+            br = ctrl.BoundingRectangle
+            if br and br.width() > 0 and br.height() > 0:
+                bounds = _rect_to_dict(br)
+    except Exception:
+        pass
+
+    proc_name, is_elevated = _process_info(pid)
+    return {
+        "hwnd": f"0x{hwnd:X}",
+        "pid": pid,
+        "processName": proc_name,
+        "title": title,
+        "bounds": bounds,
+        "isForeground": hwnd == fg_hwnd,
+        "isMinimized": bool(auto.IsIconic(hwnd)),
+        "isMaximized": bool(auto.IsZoomed(hwnd)),
+        "isElevated": is_elevated,
+    }
+
+
+# =============================================================================
+# Displays, Cursor & Windows
+# =============================================================================
+def list_displays() -> dict:
+    with mss.MSS() as sct:
+        mons = sct.monitors
+        virtual = mons[0]
+        displays = []
+        for idx, m in enumerate(mons[1:]):
+            displays.append({
+                "index": idx,
+                "name": m.get("name") or f"DISPLAY{idx + 1}",
+                "primary": bool(m.get("is_primary", idx == 0)),
+                "scaleFactor": 1.0,
+                "bounds": {
+                    "x": int(m["left"]),
+                    "y": int(m["top"]),
+                    "width": int(m["width"]),
+                    "height": int(m["height"]),
+                },
+            })
+        return {
+            "displays": displays,
+            "virtualBounds": {
+                "x": int(virtual["left"]),
+                "y": int(virtual["top"]),
+                "width": int(virtual["width"]),
+                "height": int(virtual["height"]),
+            },
+        }
+
+
+def get_cursor() -> dict:
+    x, y = auto.GetCursorPos()
+    return {"x": int(x), "y": int(y)}
+
+
+def get_foreground_window():
+    fg = int(auto.GetForegroundWindow() or 0)
+    if not fg:
+        return None
+    return _describe_hwnd(fg, fg)
+
+
+def list_windows(query: str = "") -> dict:
+    fg = int(auto.GetForegroundWindow() or 0)
+    q = (query or "").strip().lower()
+    windows = []
+    seen = set()
+
+    # Enumerate visible top-level windows via UI Automation root children (cleanly excludes cloaked windows).
+    root = auto.GetRootControl()
+    for child in root.GetChildren():
+        try:
+            hwnd = int(child.NativeWindowHandle or 0)
+            if not hwnd or hwnd in seen:
+                continue
+            seen.add(hwnd)
+            if not auto.IsWindowVisible(hwnd):
+                continue
+            title = (child.Name or auto.GetWindowText(hwnd) or "").strip()
+            if not title:
+                continue
+            br = child.BoundingRectangle
+            is_min = bool(auto.IsIconic(hwnd))
+            if not is_min and (not br or br.width() <= 1 or br.height() <= 1):
+                continue
+
+            pid = int(child.ProcessId or 0)
+            proc_name, is_elevated = _process_info(pid)
+            if q and q not in title.lower() and q not in proc_name.lower():
+                continue
+
+            windows.append({
+                "hwnd": f"0x{hwnd:X}",
+                "pid": pid,
+                "processName": proc_name,
+                "title": title,
+                "bounds": _rect_to_dict(br) if br else {"x": 0, "y": 0, "width": 0, "height": 0},
+                "isForeground": hwnd == fg,
+                "isMinimized": is_min,
+                "isMaximized": bool(auto.IsZoomed(hwnd)),
+                "isElevated": is_elevated,
+            })
+        except Exception:
+            continue
+
+    return {"windows": windows}
+
+
+def focus_window(hwnd_str: str = "", title_contains: str = "", process_name: str = "") -> dict:
+    target = _parse_hwnd(hwnd_str)
+    if not target:
+        tq = (title_contains or "").strip().lower()
+        pq = (process_name or "").strip().lower()
+        for w in list_windows("")["windows"]:
+            t_ok = (not tq) or (tq in w["title"].lower())
+            p_ok = (not pq) or (pq == w["processName"].lower() or pq in w["processName"].lower())
+            if t_ok and p_ok:
+                target = _parse_hwnd(w["hwnd"])
+                break
+    if not target:
+        raise RuntimeError("No matching window found to focus.")
+
+    if auto.IsIconic(target):
+        auto.ShowWindow(target, auto.SW.Restore)
+        time.sleep(0.06)
+    else:
+        auto.ShowWindow(target, auto.SW.Show)
+
+    try:
+        auto.SwitchToThisWindow(target)
+    except Exception:
+        pass
+    auto.SetForegroundWindow(target)
+
+    try:
+        ctrl = auto.ControlFromHandle(target)
+        if ctrl:
+            ctrl.SetFocus()
+    except Exception:
+        pass
+
+    time.sleep(0.05)
+    new_fg = int(auto.GetForegroundWindow() or 0)
+    return {"ok": True, "focused": new_fg == target, "window": _describe_hwnd(target, new_fg)}
+
+
+def manage_window(hwnd_str: str = "", action: str = "", x=None, y=None, width=None, height=None) -> dict:
+    target = _parse_hwnd(hwnd_str) or int(auto.GetForegroundWindow() or 0)
+    if not target:
+        raise RuntimeError("No target window found.")
+
+    act = (action or "").lower()
+    if act == "minimize":
+        auto.ShowWindow(target, auto.SW.Minimize)
+    elif act == "maximize":
+        auto.ShowWindow(target, auto.SW.Maximize)
+    elif act == "restore":
+        auto.ShowWindow(target, auto.SW.Restore)
+    elif act == "close":
+        auto.PostMessage(target, 0x0010, 0, 0)  # WM_CLOSE
+    elif act == "move_resize":
+        rect = auto.GetWindowRect(target)
+        nx = int(x) if x is not None else (int(rect.left) if rect else 0)
+        ny = int(y) if y is not None else (int(rect.top) if rect else 0)
+        nw = int(width) if width is not None else (max(100, int(rect.width())) if rect else 640)
+        nh = int(height) if height is not None else (max(100, int(rect.height())) if rect else 480)
+        if auto.IsIconic(target) or auto.IsZoomed(target):
+            auto.ShowWindow(target, auto.SW.Restore)
+        auto.MoveWindow(target, nx, ny, nw, nh, 1)
+    else:
+        raise RuntimeError(f"Unsupported window action: {action}")
+
+    return {"ok": True, "action": act, "hwnd": f"0x{target:X}"}
+
+
+# =============================================================================
+# Windows UI Automation Tree Inspection & Element Interaction
+# =============================================================================
+def inspect_ui(
+    hwnd_str: str = "",
+    interactive_only: bool = True,
+    max_depth: int = 10,
+    max_elements: int = 100,
+    query: str = "",
+) -> dict:
+    target = _parse_hwnd(hwnd_str) or int(auto.GetForegroundWindow() or 0)
+    if not target:
+        raise RuntimeError("No foreground window available to inspect.")
+
+    win_info = _describe_hwnd(target, int(auto.GetForegroundWindow() or 0))
+    root = auto.ControlFromHandle(target)
+    if not root:
+        raise RuntimeError("Unable to attach UI Automation to target window.")
+
+    ELEMENT_CACHE.clear()
+    results = []
+    q = (query or "").strip().lower()
+    queue = [(root, 0)]
+    visited = 0
+    deadline = time.monotonic() + 3.5
+
+    while queue and len(results) < max_elements and visited < 2500 and time.monotonic() < deadline:
+        ctrl, depth = queue.pop(0)
+        visited += 1
+
+        if depth > 0:
+            try:
+                if not ctrl.IsOffscreen:
+                    br = ctrl.BoundingRectangle
+                    if br and br.width() >= 2 and br.height() >= 2:
+                        ct_full = ctrl.ControlTypeName or "Unknown"
+                        ct_short = _short_type(ct_full)
+                        name = (ctrl.Name or "").strip()
+                        auto_id = (ctrl.AutomationId or "").strip()
+                        is_interactive = ct_full in INTERACTIVE_TYPES
+
+                        if is_interactive or not interactive_only or ct_full == "CustomControl":
+                            patterns = []
+                            val = None
+                            is_pwd = bool(ctrl.IsPassword)
+
+                            inv = ctrl.GetPattern(auto.PatternId.InvokePattern)
+                            if inv:
+                                patterns.append("Invoke")
+
+                            vp = ctrl.GetPattern(auto.PatternId.ValuePattern)
+                            if vp:
+                                patterns.append("Value")
+                                if is_pwd:
+                                    val = "<password>"
+                                else:
+                                    try:
+                                        raw_v = vp.Value or ""
+                                        val = raw_v[:200] + ("..." if len(raw_v) > 200 else "")
+                                    except Exception:
+                                        pass
+                            elif is_pwd:
+                                val = "<password>"
+
+                            tp = ctrl.GetPattern(auto.PatternId.TogglePattern)
+                            if tp:
+                                patterns.append("Toggle")
+                                try:
+                                    val = TOGGLE_STATE_NAMES.get(int(tp.ToggleState), str(tp.ToggleState))
+                                except Exception:
+                                    pass
+
+                            sp = ctrl.GetPattern(auto.PatternId.SelectionItemPattern)
+                            if sp:
+                                patterns.append("SelectionItem")
+
+                            if not is_interactive and any(p in patterns for p in ("Invoke", "Value", "Toggle")):
+                                is_interactive = True
+
+                            include = is_interactive if interactive_only else (is_interactive or len(name) > 0)
+                            if include and q:
+                                include = (q in name.lower()) or (q in ct_short.lower()) or (q in auto_id.lower())
+
+                            if include:
+                                ref_id = f"e{len(results) + 1}"
+                                ELEMENT_CACHE[ref_id] = ctrl
+                                b = _rect_to_dict(br)
+                                item = {
+                                    "ref": ref_id,
+                                    "controlType": ct_short,
+                                    "name": name[:120] + ("..." if len(name) > 120 else ""),
+                                    "enabled": bool(ctrl.IsEnabled),
+                                    "focused": bool(ctrl.HasKeyboardFocus),
+                                    "bounds": b,
+                                    "center": {"x": b["x"] + b["width"] // 2, "y": b["y"] + b["height"] // 2},
+                                    "patterns": patterns,
+                                }
+                                if auto_id:
+                                    item["automationId"] = auto_id
+                                if val is not None:
+                                    item["value"] = val
+                                results.append(item)
+            except Exception:
+                pass
+
+        if depth < max_depth:
+            try:
+                children = ctrl.GetChildren()
+                for child in children[:200]:
+                    queue.append((child, depth + 1))
+            except Exception:
+                pass
+
+    return {
+        "windowHandle": win_info["hwnd"],
+        "windowTitle": win_info["title"],
+        "processName": win_info["processName"],
+        "isElevated": win_info["isElevated"],
+        "elements": results,
+    }
+
+
+def click_element(ref_id: str = "", method: str = "auto", button: str = "left", clicks: int = 1, fallback_x: int = 0, fallback_y: int = 0) -> dict:
+    ctrl = ELEMENT_CACHE.get(ref_id)
+    mode = (method or "auto").lower()
+
+    if ctrl is not None and mode == "invoke":
+        tp = ctrl.GetPattern(auto.PatternId.TogglePattern)
+        if tp:
+            tp.Toggle()
+            return {"ok": True, "ref": ref_id, "method": "uia_toggle"}
+        sp = ctrl.GetPattern(auto.PatternId.SelectionItemPattern)
+        if sp:
+            sp.Select()
+            return {"ok": True, "ref": ref_id, "method": "uia_select"}
+        inv = ctrl.GetPattern(auto.PatternId.InvokePattern)
+        if inv:
+            inv.Invoke()
+            return {"ok": True, "ref": ref_id, "method": "uia_invoke"}
+
+    cx, cy = int(fallback_x), int(fallback_y)
+    if ctrl is not None:
+        try:
+            br = ctrl.BoundingRectangle
+            if br and br.width() > 0 and br.height() > 0:
+                cx = int(br.left + br.width() // 2)
+                cy = int(br.top + br.height() // 2)
+        except Exception:
+            pass
+
+    res = click(cx, cy, button=button, clicks=clicks)
+    res["ref"] = ref_id
+    res["method"] = "physical_click"
+    return res
+
+
+def set_element_value(ref_id: str = "", value: str = "", clear_first: bool = True, press_enter: bool = False, fallback_x: int = 0, fallback_y: int = 0) -> dict:
+    ctrl = ELEMENT_CACHE.get(ref_id)
+    if ctrl is not None and clear_first and not press_enter:
+        try:
+            vp = ctrl.GetPattern(auto.PatternId.ValuePattern)
+            if vp and not vp.IsReadOnly:
+                try:
+                    ctrl.SetFocus()
+                except Exception:
+                    pass
+                vp.SetValue(str(value or ""))
+                return {
+                    "ok": True,
+                    "ref": ref_id,
+                    "method": "uia_value_pattern",
+                    "length": len(str(value or "")),
+                }
+        except Exception:
+            pass
+
+    click_element(ref_id=ref_id, method="click", button="left", clicks=1, fallback_x=fallback_x, fallback_y=fallback_y)
+    time.sleep(0.07)
+    res = type_text(text=value, clear_first=clear_first, press_enter=press_enter)
+    res["ref"] = ref_id
+    res["method"] = "click_and_type"
+    return res
+
+
+# =============================================================================
+# Screenshot Capture + Pillow Scaling, Set-of-Mark & Coordinate Grid
+# =============================================================================
+def _load_font(size: int = 12):
+    for candidate in ("segoeuib.ttf", "segoeui.ttf", "arialbd.ttf", "arial.ttf"):
+        try:
+            return ImageFont.truetype(candidate, size)
+        except Exception:
+            continue
+    return ImageFont.load_default()
+
+
+def capture_screenshot(
+    scope: str = "screen",
+    display_index: int = 0,
+    hwnd_str: str = "",
+    region=None,
+    max_width: int = 1600,
+    max_height: int = 1080,
+    fmt: str = "png",
+    quality: int = 85,
+    annotate: str = "none",
+    draw_cursor: bool = True,
+) -> dict:
+    disp_data = list_displays()
+    displays = disp_data["displays"]
+    vb = disp_data["virtualBounds"]
+
+    x, y, w, h = vb["x"], vb["y"], vb["width"], vb["height"]
+    win_title = None
+    win_handle = None
+    sc = (scope or "screen").lower()
+
+    if sc == "display" and displays:
+        idx = max(0, min(int(display_index or 0), len(displays) - 1))
+        b = displays[idx]["bounds"]
+        x, y, w, h = b["x"], b["y"], b["width"], b["height"]
+    elif sc in ("active_window", "window"):
+        target = _parse_hwnd(hwnd_str) if sc == "window" else int(auto.GetForegroundWindow() or 0)
+        if not target:
+            target = int(auto.GetForegroundWindow() or 0)
+        if target:
+            wi = _describe_hwnd(target, int(auto.GetForegroundWindow() or 0))
+            b = wi["bounds"]
+            if b["width"] > 0 and b["height"] > 0:
+                x, y, w, h = b["x"], b["y"], b["width"], b["height"]
+                win_title = wi["title"]
+                win_handle = wi["hwnd"]
+    elif sc == "region" and isinstance(region, dict):
+        x = int(region.get("x", 0))
+        y = int(region.get("y", 0))
+        w = max(1, int(region.get("width", 1)))
+        h = max(1, int(region.get("height", 1)))
+
+    w = max(1, w)
+    h = max(1, h)
+    scale = 1.0
+    if max_width and max_width > 0 and w > max_width:
+        scale = min(scale, max_width / float(w))
+    if max_height and max_height > 0 and h > max_height:
+        scale = min(scale, max_height / float(h))
+    out_w = max(1, round(w * scale))
+    out_h = max(1, round(h * scale))
+
+    ann = (annotate or "none").lower()
+    ui_elements = []
+    if ann in ("ui", "both"):
+        try:
+            ui_data = inspect_ui(hwnd_str=win_handle or hwnd_str, interactive_only=True, max_depth=10, max_elements=80, query="")
+            for el in ui_data["elements"]:
+                eb = el["bounds"]
+                if eb["x"] + eb["width"] > x and eb["x"] < x + w and eb["y"] + eb["height"] > y and eb["y"] < y + h:
+                    ui_elements.append(el)
+            if not win_handle:
+                win_title = ui_data["windowTitle"]
+                win_handle = ui_data["windowHandle"]
+        except Exception:
+            pass
+
+    cur = get_cursor()
+
+    img = None
+    capture_err = None
+    try:
+        with mss.MSS() as sct:
+            grab = sct.grab({"left": x, "top": y, "width": w, "height": h})
+            img = Image.frombytes("RGB", grab.size, grab.bgra, "raw", "BGRX")
+    except Exception as exc:
+        capture_err = exc
+
+    if img is None and win_handle:
+        tmp_path = None
+        try:
+            ctrl = auto.ControlFromHandle(_parse_hwnd(win_handle))
+            if ctrl:
+                fd, tmp_path = tempfile.mkstemp(suffix=".png", prefix="agy_cu_")
+                os.close(fd)
+                if ctrl.CaptureToImage(tmp_path):
+                    with Image.open(tmp_path) as loaded:
+                        img = loaded.convert("RGB")
+        except Exception as exc:
+            capture_err = exc
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except Exception:
+                    pass
+
+    if img is None:
+        try:
+            img = ImageGrab.grab(bbox=(x, y, x + w, y + h), all_screens=True).convert("RGB")
+        except Exception as exc:
+            capture_err = exc
+
+    if img is None:
+        raise RuntimeError(
+            f"Screen capture failed ({capture_err}). The Windows desktop may be locked or non-interactive."
+        )
+
+    if out_w != w or out_h != h:
+        img = img.resize((out_w, out_h), Image.Resampling.BICUBIC)
+
+    if ann != "none" or draw_cursor:
+        overlay = img.convert("RGBA")
+        draw = ImageDraw.Draw(overlay)
+        font = _load_font(12)
+        sx = out_w / float(w)
+        sy = out_h / float(h)
+
+        # Optional 0..1000 normalized coordinate grid.
+        if ann in ("grid", "both"):
+            for n in range(100, 1000, 100):
+                gx = round(n / 1000.0 * out_w)
+                gy = round(n / 1000.0 * out_h)
+                for y_dash in range(0, out_h, 10):
+                    draw.line([(gx, y_dash), (gx, min(out_h, y_dash + 5))], fill=(56, 189, 248, 120), width=1)
+                for x_dash in range(0, out_w, 10):
+                    draw.line([(x_dash, gy), (min(out_w, x_dash + 5), gy)], fill=(56, 189, 248, 120), width=1)
+                lbl = str(n)
+                draw.rectangle([gx - 14, 2, gx + 14, 17], fill=(15, 23, 42, 200))
+                draw.text((gx - 12, 2), lbl, fill=(56, 189, 248, 250), font=font)
+                draw.rectangle([2, gy - 8, 30, gy + 7], fill=(15, 23, 42, 200))
+                draw.text((4, gy - 8), lbl, fill=(56, 189, 248, 250), font=font)
+
+        # Optional Set-of-Mark UI Automation badges.
+        if ann in ("ui", "both") and ui_elements:
+            palette = [
+                (239, 68, 68, 230),
+                (14, 165, 233, 230),
+                (16, 185, 129, 230),
+                (245, 158, 11, 230),
+                (168, 85, 247, 230),
+            ]
+            for idx, el in enumerate(ui_elements):
+                eb = el["bounds"]
+                bx = round((eb["x"] - x) * sx)
+                by = round((eb["y"] - y) * sy)
+                bw = max(4, round(eb["width"] * sx))
+                bh = max(4, round(eb["height"] * sy))
+                col = palette[idx % len(palette)]
+                draw.rectangle([bx, by, bx + bw, by + bh], outline=col, width=2)
+                tag = el["ref"]
+                tb = draw.textbbox((0, 0), tag, font=font)
+                tw = (tb[2] - tb[0]) + 8
+                th = (tb[3] - tb[1]) + 4
+                tx = max(1, min(bx, out_w - tw - 1))
+                ty = by - th - 1
+                if ty < 1:
+                    ty = max(1, min(by + 1, out_h - th - 1))
+                draw.rectangle([tx, ty, tx + tw, ty + th], fill=col)
+                draw.text((tx + 4, ty + 1), tag, fill=(255, 255, 255, 255), font=font)
+
+        # Optional cursor crosshair.
+        if draw_cursor and x <= cur["x"] < x + w and y <= cur["y"] < y + h:
+            cx = round((cur["x"] - x) * sx)
+            cy = round((cur["y"] - y) * sy)
+            draw.ellipse([cx - 10, cy - 10, cx + 10, cy + 10], outline=(15, 23, 42, 235), width=4)
+            draw.ellipse([cx - 10, cy - 10, cx + 10, cy + 10], outline=(244, 63, 94, 245), width=2)
+            draw.line([(cx - 14, cy), (cx - 4, cy)], fill=(244, 63, 94, 245), width=2)
+            draw.line([(cx + 4, cy), (cx + 14, cy)], fill=(244, 63, 94, 245), width=2)
+            draw.line([(cx, cy - 14), (cx, cy - 4)], fill=(244, 63, 94, 245), width=2)
+            draw.line([(cx, cy + 4), (cx, cy + 14)], fill=(244, 63, 94, 245), width=2)
+
+        img = overlay.convert("RGB")
+
+    buf = io.BytesIO()
+    is_jpeg = str(fmt or "png").lower() in ("jpeg", "jpg")
+    if is_jpeg:
+        img.save(buf, format="JPEG", quality=max(40, min(100, int(quality or 85))))
+    else:
+        img.save(buf, format="PNG", optimize=True)
+
+    return {
+        "base64": base64.b64encode(buf.getvalue()).decode("ascii"),
+        "mimeType": "image/jpeg" if is_jpeg else "image/png",
+        "ext": "jpg" if is_jpeg else "png",
+        "scope": sc,
+        "originX": x,
+        "originY": y,
+        "captureWidth": w,
+        "captureHeight": h,
+        "imageWidth": out_w,
+        "imageHeight": out_h,
+        "windowTitle": win_title,
+        "windowHandle": win_handle,
+        "cursor": cur,
+        "elements": ui_elements,
+    }
+
+
+# =============================================================================
+# Mouse & Keyboard Input (pynput + uiautomation)
+# =============================================================================
+def _pynput_button(button: str):
+    b = (button or "left").lower()
+    if b == "right":
+        return pynput_mouse.Button.right
+    if b == "middle":
+        return pynput_mouse.Button.middle
+    return pynput_mouse.Button.left
+
+
+KEY_MAP = {
+    "ctrl": pynput_kb.Key.ctrl_l,
+    "control": pynput_kb.Key.ctrl_l,
+    "lctrl": pynput_kb.Key.ctrl_l,
+    "rctrl": pynput_kb.Key.ctrl_r,
+    "shift": pynput_kb.Key.shift_l,
+    "lshift": pynput_kb.Key.shift_l,
+    "rshift": pynput_kb.Key.shift_r,
+    "alt": pynput_kb.Key.alt_l,
+    "lalt": pynput_kb.Key.alt_l,
+    "ralt": pynput_kb.Key.alt_r,
+    "option": pynput_kb.Key.alt_l,
+    "meta": pynput_kb.Key.cmd,
+    "win": pynput_kb.Key.cmd,
+    "lwin": pynput_kb.Key.cmd,
+    "rwin": pynput_kb.Key.cmd_r,
+    "super": pynput_kb.Key.cmd,
+    "cmd": pynput_kb.Key.cmd,
+    "command": pynput_kb.Key.cmd,
+    "enter": pynput_kb.Key.enter,
+    "return": pynput_kb.Key.enter,
+    "tab": pynput_kb.Key.tab,
+    "escape": pynput_kb.Key.esc,
+    "esc": pynput_kb.Key.esc,
+    "backspace": pynput_kb.Key.backspace,
+    "bs": pynput_kb.Key.backspace,
+    "delete": pynput_kb.Key.delete,
+    "del": pynput_kb.Key.delete,
+    "insert": pynput_kb.Key.insert,
+    "ins": pynput_kb.Key.insert,
+    "space": pynput_kb.Key.space,
+    "spacebar": pynput_kb.Key.space,
+    "home": pynput_kb.Key.home,
+    "end": pynput_kb.Key.end,
+    "pageup": pynput_kb.Key.page_up,
+    "pgup": pynput_kb.Key.page_up,
+    "pagedown": pynput_kb.Key.page_down,
+    "pgdn": pynput_kb.Key.page_down,
+    "pgdown": pynput_kb.Key.page_down,
+    "arrowleft": pynput_kb.Key.left,
+    "left": pynput_kb.Key.left,
+    "arrowup": pynput_kb.Key.up,
+    "up": pynput_kb.Key.up,
+    "arrowright": pynput_kb.Key.right,
+    "right": pynput_kb.Key.right,
+    "arrowdown": pynput_kb.Key.down,
+    "down": pynput_kb.Key.down,
+    "printscreen": pynput_kb.Key.print_screen,
+    "prtsc": pynput_kb.Key.print_screen,
+    "capslock": pynput_kb.Key.caps_lock,
+    "numlock": pynput_kb.Key.num_lock,
+    "apps": pynput_kb.Key.menu,
+    "menu": pynput_kb.Key.menu,
+    "volumeup": pynput_kb.Key.media_volume_up,
+    "volumedown": pynput_kb.Key.media_volume_down,
+    "volumemute": pynput_kb.Key.media_volume_mute,
+    "mediaplaypause": pynput_kb.Key.media_play_pause,
+    "medianext": pynput_kb.Key.media_next,
+    "mediaprev": pynput_kb.Key.media_previous,
+}
+for _fn in range(1, 21):
+    if hasattr(pynput_kb.Key, f"f{_fn}"):
+        KEY_MAP[f"f{_fn}"] = getattr(pynput_kb.Key, f"f{_fn}")
+
+
+def _resolve_key(name: str):
+    k = (name or "").strip().lower()
+    if k in KEY_MAP:
+        return KEY_MAP[k]
+    if len(k) == 1:
+        return k
+    raise ValueError(f"Unsupported key name: {name}")
+
+
+def _verify_cursor_moved(target_x: int, target_y: int):
+    # Verify synthetic mouse input actually took effect (catches UIPI / locked desktop blocks cleanly).
+    cx, cy = auto.GetCursorPos()
+    if abs(cx - target_x) > 8 or abs(cy - target_y) > 8:
+        # Check if we even have a foreground window; if not, desktop is locked/non-interactive.
+        fg = int(auto.GetForegroundWindow() or 0)
+        if not fg and cx == 0 and cy == 0:
+            raise RuntimeError(
+                "Synthetic pointer input was blocked by Windows (no active interactive desktop or locked screen)."
+            )
+
+
+def move_mouse(x: int, y: int, duration_ms: int = 0) -> dict:
+    tx, ty = int(x), int(y)
+    if duration_ms and duration_ms > 20:
+        sx, sy = auto.GetCursorPos()
+        steps = max(4, min(60, duration_ms // 15))
+        step_s = max(0.005, (duration_ms / 1000.0) / steps)
+        for i in range(1, steps + 1):
+            t = i / float(steps)
+            MOUSE.position = (round(sx + (tx - sx) * t), round(sy + (ty - sy) * t))
+            time.sleep(step_s)
+    else:
+        MOUSE.position = (tx, ty)
+    time.sleep(0.01)
+    _verify_cursor_moved(tx, ty)
+    return {"ok": True, "x": tx, "y": ty}
+
+
+def click(x: int, y: int, button: str = "left", clicks: int = 1, modifiers=None) -> dict:
+    tx, ty = int(x), int(y)
+    MOUSE.position = (tx, ty)
+    time.sleep(0.015)
+    _verify_cursor_moved(tx, ty)
+
+    mod_keys = [_resolve_key(m) for m in (modifiers or [])]
+    for mk in mod_keys:
+        KEYBOARD.press(mk)
+    try:
+        btn = _pynput_button(button)
+        count = max(1, min(3, int(clicks or 1)))
+        MOUSE.click(btn, count)
+    finally:
+        for mk in reversed(mod_keys):
+            KEYBOARD.release(mk)
+    return {"ok": True, "x": tx, "y": ty, "button": button, "clicks": count}
+
+
+def mouse_button(x: int, y: int, button: str = "left", action: str = "down") -> dict:
+    tx, ty = int(x), int(y)
+    MOUSE.position = (tx, ty)
+    time.sleep(0.01)
+    _verify_cursor_moved(tx, ty)
+    btn = _pynput_button(button)
+    if str(action).lower() == "down":
+        MOUSE.press(btn)
+    else:
+        MOUSE.release(btn)
+    return {"ok": True, "x": tx, "y": ty, "button": button, "action": action}
+
+
+def drag(start_x: int, start_y: int, end_x: int, end_y: int, button: str = "left", duration_ms: int = 300, steps: int = 16) -> dict:
+    sx, sy, ex, ey = int(start_x), int(start_y), int(end_x), int(end_y)
+    btn = _pynput_button(button)
+    MOUSE.position = (sx, sy)
+    time.sleep(0.03)
+    _verify_cursor_moved(sx, sy)
+    MOUSE.press(btn)
+    time.sleep(0.035)
+    n = max(2, min(60, int(steps or 16)))
+    step_s = max(0.005, (int(duration_ms or 300) / 1000.0) / n)
+    for i in range(1, n + 1):
+        t = i / float(n)
+        MOUSE.position = (round(sx + (ex - sx) * t), round(sy + (ey - sy) * t))
+        time.sleep(step_s)
+    time.sleep(0.025)
+    MOUSE.release(btn)
+    return {"ok": True, "start": {"x": sx, "y": sy}, "end": {"x": ex, "y": ey}, "button": button}
+
+
+def scroll(x=None, y=None, delta_y: float = 0.0, delta_x: float = 0.0) -> dict:
+    if x is not None and y is not None:
+        move_mouse(int(x), int(y))
+    MOUSE.scroll(round(float(delta_x)), round(float(delta_y)))
+    return {"ok": True, "deltaY": delta_y, "deltaX": delta_x}
+
+
+def press_keys(keys, repeat: int = 1) -> dict:
+    if not keys:
+        raise ValueError("No keys specified.")
+    resolved = [_resolve_key(k) for k in keys]
+    count = max(1, min(50, int(repeat or 1)))
+    for r in range(count):
+        for k in resolved:
+            KEYBOARD.press(k)
+            if len(resolved) > 1:
+                time.sleep(0.012)
+        time.sleep(0.02)
+        for k in reversed(resolved):
+            KEYBOARD.release(k)
+            if len(resolved) > 1:
+                time.sleep(0.01)
+        if r + 1 < count:
+            time.sleep(0.035)
+    return {"ok": True, "keys": list(keys), "repeat": count}
+
+
+def type_text(text: str = "", clear_first: bool = False, press_enter: bool = False, delay_ms: int = 0) -> dict:
+    if clear_first:
+        press_keys(["ctrl", "a"], 1)
+        time.sleep(0.025)
+        press_keys(["backspace"], 1)
+        time.sleep(0.025)
+
+    s = str(text or "")
+    delay_s = max(0.0, int(delay_ms or 0) / 1000.0)
+    if delay_s <= 0:
+        KEYBOARD.type(s)
+    else:
+        for ch in s:
+            KEYBOARD.type(ch)
+            time.sleep(delay_s)
+
+    if press_enter:
+        time.sleep(0.02)
+        KEYBOARD.tap(pynput_kb.Key.enter)
+
+    return {"ok": True, "length": len(s)}
+
+
+# =============================================================================
+# Clipboard & App Launch
+# =============================================================================
+def clipboard_get(max_length: int = 20000) -> dict:
+    text = pyperclip.paste() or ""
+    truncated = len(text) > max_length
+    return {"text": text[:max_length], "truncated": truncated, "totalLength": len(text)}
+
+
+def clipboard_set(text: str = "") -> dict:
+    val = str(text or "")
+    pyperclip.copy(val)
+    return {"ok": True, "length": len(val)}
+
+
+def launch_app(target: str = "", args=None) -> dict:
+    arg_list = [str(a) for a in (args or [])]
+    if arg_list:
+        proc = subprocess.Popen([target, *arg_list], close_fds=True)
+        return {"ok": True, "target": target, "pid": proc.pid}
+    os.startfile(target)
+    return {"ok": True, "target": target, "pid": 0}
+
+
+# =============================================================================
+# JSON-Lines Command Loop
+# =============================================================================
+def write_msg(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def handle_command(cmd: str, p: dict):
+    if cmd == "status":
+        disp = list_displays()
+        fg = get_foreground_window()
+        cur = get_cursor()
+        return {
+            "platform": "win32",
+            "backend": "windows-uia-mss-pynput",
+            "dpiAware": DPI_MODE != "default",
+            "dpiMode": DPI_MODE,
+            "interactiveDesktop": fg is not None or cur["x"] != 0 or cur["y"] != 0,
+            "displayCount": len(disp["displays"]),
+            "virtualBounds": disp["virtualBounds"],
+            "cursor": cur,
+            "foregroundWindow": fg,
+        }
+    if cmd == "list_displays":
+        return list_displays()
+    if cmd == "get_cursor":
+        return get_cursor()
+    if cmd == "get_foreground_window":
+        return get_foreground_window()
+    if cmd == "list_windows":
+        return list_windows(p.get("query", ""))
+    if cmd == "focus_window":
+        return focus_window(p.get("hwnd", ""), p.get("titleContains", ""), p.get("processName", ""))
+    if cmd == "manage_window":
+        return manage_window(p.get("hwnd", ""), p.get("action", ""), p.get("x"), p.get("y"), p.get("width"), p.get("height"))
+    if cmd == "screenshot":
+        return capture_screenshot(
+            scope=p.get("scope", "screen"),
+            display_index=p.get("displayIndex", 0),
+            hwnd_str=p.get("hwnd", ""),
+            region=p.get("region"),
+            max_width=p.get("maxWidth", 1600),
+            max_height=p.get("maxHeight", 1080),
+            fmt=p.get("format", "png"),
+            quality=p.get("quality", 85),
+            annotate=p.get("annotate", "none"),
+            draw_cursor=bool(p.get("drawCursor", True)),
+        )
+    if cmd == "inspect_ui":
+        return inspect_ui(
+            hwnd_str=p.get("hwnd", ""),
+            interactive_only=bool(p.get("interactiveOnly", True)),
+            max_depth=int(p.get("maxDepth", 10)),
+            max_elements=int(p.get("maxElements", 100)),
+            query=str(p.get("query", "")),
+        )
+    if cmd == "move_mouse":
+        return move_mouse(int(p.get("x", 0)), int(p.get("y", 0)), int(p.get("durationMs", 0)))
+    if cmd == "click":
+        return click(int(p.get("x", 0)), int(p.get("y", 0)), p.get("button", "left"), int(p.get("clicks", 1)), p.get("modifiers"))
+    if cmd == "click_element":
+        return click_element(
+            ref_id=str(p.get("ref", "")),
+            method=str(p.get("method", "auto")),
+            button=str(p.get("button", "left")),
+            clicks=int(p.get("clicks", 1)),
+            fallback_x=int(p.get("fallbackX", 0)),
+            fallback_y=int(p.get("fallbackY", 0)),
+        )
+    if cmd == "set_element_value":
+        return set_element_value(
+            ref_id=str(p.get("ref", "")),
+            value=str(p.get("value", "")),
+            clear_first=bool(p.get("clearFirst", True)),
+            press_enter=bool(p.get("pressEnter", False)),
+            fallback_x=int(p.get("fallbackX", 0)),
+            fallback_y=int(p.get("fallbackY", 0)),
+        )
+    if cmd == "mouse_button":
+        return mouse_button(int(p.get("x", 0)), int(p.get("y", 0)), p.get("button", "left"), p.get("action", "down"))
+    if cmd == "drag":
+        return drag(
+            int(p.get("startX", 0)), int(p.get("startY", 0)),
+            int(p.get("endX", 0)), int(p.get("endY", 0)),
+            p.get("button", "left"), int(p.get("durationMs", 300)), int(p.get("steps", 16)),
+        )
+    if cmd == "scroll":
+        return scroll(p.get("x"), p.get("y"), p.get("deltaY", 0), p.get("deltaX", 0))
+    if cmd == "type_text":
+        return type_text(p.get("text", ""), bool(p.get("clearFirst", False)), bool(p.get("pressEnter", False)), int(p.get("delayMs", 0)))
+    if cmd == "press_keys":
+        return press_keys(p.get("keys", []), int(p.get("repeat", 1)))
+    if cmd == "clipboard_get":
+        return clipboard_get(int(p.get("maxLength", 20000)))
+    if cmd == "clipboard_set":
+        return clipboard_set(p.get("text", ""))
+    if cmd == "launch_app":
+        return launch_app(str(p.get("target", "")), p.get("args"))
+    raise ValueError(f"Unknown worker command: {cmd}")
+
+
+def main():
+    write_msg({"ready": True, "dpiMode": DPI_MODE, "pid": os.getpid()})
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        req_id = None
+        try:
+            req = json.loads(line)
+            req_id = req.get("id")
+            cmd = req.get("cmd", "")
+            if cmd == "quit":
+                write_msg({"id": req_id, "ok": True, "result": {"bye": True}})
+                break
+            res = handle_command(cmd, req.get("params") or {})
+            write_msg({"id": req_id, "ok": True, "result": res})
+        except Exception as exc:
+            write_msg({"id": req_id, "ok": False, "error": str(exc)})
+
+
+if __name__ == "__main__":
+    main()

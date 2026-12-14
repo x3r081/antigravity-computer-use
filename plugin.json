@@ -1,0 +1,32 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "computer-use",
+  "displayName": "Computer Use",
+  "version": "1.0.0",
+  "description": "Give your agent DPI-aware screen vision, UI Automation element targeting, and mouse, keyboard, and window control with built-in safety guardrails.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Take a UI-annotated screenshot of my active window and list its interactive controls",
+    "List my open desktop windows and displays, then focus a specific app",
+    "Inspect the active desktop app and help me automate a repetitive UI task"
+  ],
+  "author": {
+    "name": "x3r081"
+  },
+  "license": "MIT",
+  "keywords": [
+    "computer-use",
+    "desktop",
+    "gui",
+    "automation",
+    "screenshot",
+    "ui-automation",
+    "accessibility",
+    "mouse",
+    "keyboard",
+    "windows",
+    "macos",
+    "linux",
+    "mcp"
+  ]
+}

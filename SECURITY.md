@@ -1,0 +1,27 @@
+# Security Policy
+
+Desktop automation grants an AI agent visual observation and synthetic input capabilities on your local workstation. `computer-use` is designed with defense-in-depth safeguards and respects all operating system security boundaries.
+
+## Security Boundaries & Guarantees
+
+1. **OS Privilege Isolation (Windows UIPI / macOS TCC)**:
+   - The MCP server runs strictly under your standard user account.
+   - On Windows, User Interface Privilege Isolation (UIPI) prevents standard-privilege synthetic input from interacting with Administrator-elevated windows or UAC prompts. `list_windows` and `inspect_ui` explicitly surface `isElevated: true` so the agent reports the boundary instead of retrying.
+   - On macOS, Screen Recording and Accessibility access are enforced natively by macOS TCC permissions.
+2. **Physical Fail-Safe Kill Switch**:
+   - Enabled by default (`COMPUTER_USE_FAILSAFE=true`). Moving the cursor to the top-left corner of the virtual desktop immediately aborts all input tools with `FAILSAFE_TRIGGERED`.
+3. **Protected Application Guard**:
+   - By default, input tools refuse to send clicks or keystrokes when a known password manager or OS credential prompt (`consent`, `credentialuibroker`, `1password`, `bitwarden`, `keepass`, `keepassxc`, `lastpass`, `dashlane`, `enpass`, `keychain access`, `securityagent`) is in the foreground, unless the user explicitly approves `allowProtected: true`.
+4. **Password Field Masking**:
+   - During Windows UI Automation traversal (`inspect_ui`), controls with `IsPassword = true` are never read and are always reported as `"<password>"`.
+5. **Privacy-Safe Local Storage**:
+   - Screenshots are stored only locally inside `${PLUGIN_DATA}/screenshots/` with automatic rotation (`COMPUTER_USE_MAX_SAVED_SCREENSHOTS=20`) and never written into project workspaces.
+   - Audit logs (`${PLUGIN_DATA}/audit.jsonl`) automatically redact `text`, `value`, `content`, `password`, and `secret` fields to `<redacted length=N>`.
+   - Zero network calls are ever made by the MCP server.
+6. **Single-Toggle Disable & Read-Only Mode**:
+   - Disable the plugin at any time in Antigravity (**Customizations → Installed**) to immediately disconnect the MCP server and stop desktop access.
+   - Set `COMPUTER_USE_READ_ONLY=true` to allow visual/UI inspection while blocking every mutating action.
+
+## Reporting a Vulnerability
+
+If you discover a security issue in this plugin, please open a private security advisory on the repository or contact the maintainer directly before public disclosure.

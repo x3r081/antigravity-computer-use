@@ -1,0 +1,31 @@
+{
+  "mcpServers": {
+    "desktop": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/mcp-server.mjs"
+      ],
+      "timeoutSeconds": 90,
+      "tools": {
+        "screenshot": {
+          "eager": true
+        },
+        "inspect_ui": {
+          "eager": true
+        },
+        "click": {
+          "eager": true
+        },
+        "click_element": {
+          "eager": true
+        },
+        "type_text": {
+          "eager": true
+        },
+        "press_keys": {
+          "eager": true
+        }
+      }
+    }
+  }
+}
