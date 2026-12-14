@@ -24,11 +24,18 @@ export function createBackend(options = {}) {
 export function normalizeKeyCombo(keys) {
   let parts;
   if (Array.isArray(keys)) {
-    parts = keys.flatMap((k) => String(k).split('+'));
+    parts = keys.flatMap((k) => {
+      const s = String(k);
+      if (s === '+') return ['+'];
+      if (s.endsWith('++')) return [...s.slice(0, -2).split('+'), '+'];
+      return s.split('+');
+    });
   } else if (typeof keys === 'string') {
     // Allow literal "+" key when specified as "+" or "ctrl++".
     if (keys === '+') {
       parts = ['+'];
+    } else if (keys.endsWith('++')) {
+      parts = [...keys.slice(0, -2).split('+'), '+'];
     } else {
       parts = keys.split('+');
     }

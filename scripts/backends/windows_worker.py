@@ -123,27 +123,38 @@ def _rect_to_dict(rect) -> dict:
     }
 
 
-def _describe_hwnd(hwnd: int, fg_hwnd: int) -> dict:
-    title = auto.GetWindowText(hwnd) or ""
-    bounds = {"x": 0, "y": 0, "width": 0, "height": 0}
+def _accurate_window_bounds(hwnd: int, fallback_rect=None) -> dict:
+    try:
+        if auto.DwmIsCompositionEnabled():
+            dwm_rect = auto.DwmGetWindowExtendFrameBounds(hwnd)
+            if dwm_rect and dwm_rect.width() > 0 and dwm_rect.height() > 0:
+                return _rect_to_dict(dwm_rect)
+    except Exception:
+        pass
+    if fallback_rect and fallback_rect.width() > 0 and fallback_rect.height() > 0:
+        return _rect_to_dict(fallback_rect)
     try:
         rect = auto.GetWindowRect(hwnd)
         if rect:
-            bounds = _rect_to_dict(rect)
+            return _rect_to_dict(rect)
     except Exception:
         pass
+    return {"x": 0, "y": 0, "width": 0, "height": 0}
 
+
+def _describe_hwnd(hwnd: int, fg_hwnd: int) -> dict:
+    title = auto.GetWindowText(hwnd) or ""
     pid = 0
+    ctrl_rect = None
     try:
         ctrl = auto.ControlFromHandle(hwnd)
         if ctrl:
             pid = int(ctrl.ProcessId or 0)
-            br = ctrl.BoundingRectangle
-            if br and br.width() > 0 and br.height() > 0:
-                bounds = _rect_to_dict(br)
+            ctrl_rect = ctrl.BoundingRectangle
     except Exception:
         pass
 
+    bounds = _accurate_window_bounds(hwnd, ctrl_rect)
     proc_name, is_elevated = _process_info(pid)
     return {
         "hwnd": f"0x{hwnd:X}",
@@ -236,7 +247,7 @@ def list_windows(query: str = "") -> dict:
                 "pid": pid,
                 "processName": proc_name,
                 "title": title,
-                "bounds": _rect_to_dict(br) if br else {"x": 0, "y": 0, "width": 0, "height": 0},
+                "bounds": _accurate_window_bounds(hwnd, br),
                 "isForeground": hwnd == fg,
                 "isMinimized": is_min,
                 "isMaximized": bool(auto.IsZoomed(hwnd)),
@@ -437,23 +448,30 @@ def inspect_ui(
     }
 
 
+def _try_uia_invoke(ctrl, ref_id: str):
+    tp = ctrl.GetPattern(auto.PatternId.TogglePattern)
+    if tp:
+        tp.Toggle()
+        return {"ok": True, "ref": ref_id, "method": "uia_toggle"}
+    sp = ctrl.GetPattern(auto.PatternId.SelectionItemPattern)
+    if sp:
+        sp.Select()
+        return {"ok": True, "ref": ref_id, "method": "uia_select"}
+    inv = ctrl.GetPattern(auto.PatternId.InvokePattern)
+    if inv:
+        inv.Invoke()
+        return {"ok": True, "ref": ref_id, "method": "uia_invoke"}
+    return None
+
+
 def click_element(ref_id: str = "", method: str = "auto", button: str = "left", clicks: int = 1, fallback_x: int = 0, fallback_y: int = 0) -> dict:
     ctrl = ELEMENT_CACHE.get(ref_id)
     mode = (method or "auto").lower()
 
     if ctrl is not None and mode == "invoke":
-        tp = ctrl.GetPattern(auto.PatternId.TogglePattern)
-        if tp:
-            tp.Toggle()
-            return {"ok": True, "ref": ref_id, "method": "uia_toggle"}
-        sp = ctrl.GetPattern(auto.PatternId.SelectionItemPattern)
-        if sp:
-            sp.Select()
-            return {"ok": True, "ref": ref_id, "method": "uia_select"}
-        inv = ctrl.GetPattern(auto.PatternId.InvokePattern)
-        if inv:
-            inv.Invoke()
-            return {"ok": True, "ref": ref_id, "method": "uia_invoke"}
+        invoked = _try_uia_invoke(ctrl, ref_id)
+        if invoked is not None:
+            return invoked
 
     cx, cy = int(fallback_x), int(fallback_y)
     if ctrl is not None:
@@ -465,10 +483,17 @@ def click_element(ref_id: str = "", method: str = "auto", button: str = "left", 
         except Exception:
             pass
 
-    res = click(cx, cy, button=button, clicks=clicks)
-    res["ref"] = ref_id
-    res["method"] = "physical_click"
-    return res
+    try:
+        res = click(cx, cy, button=button, clicks=clicks)
+        res["ref"] = ref_id
+        res["method"] = "physical_click"
+        return res
+    except Exception:
+        if ctrl is not None and mode == "auto" and button == "left" and clicks == 1:
+            invoked = _try_uia_invoke(ctrl, ref_id)
+            if invoked is not None:
+                return invoked
+        raise
 
 
 def set_element_value(ref_id: str = "", value: str = "", clear_first: bool = True, press_enter: bool = False, fallback_x: int = 0, fallback_y: int = 0) -> dict:
@@ -781,6 +806,17 @@ KEY_MAP = {
     "mediaplaypause": pynput_kb.Key.media_play_pause,
     "medianext": pynput_kb.Key.media_next,
     "mediaprev": pynput_kb.Key.media_previous,
+    "plus": "+",
+    "minus": "-",
+    "equal": "=",
+    "equals": "=",
+    "comma": ",",
+    "period": ".",
+    "slash": "/",
+    "backslash": "\\",
+    "semicolon": ";",
+    "quote": "'",
+    "backtick": "`",
 }
 for _fn in range(1, 21):
     if hasattr(pynput_kb.Key, f"f{_fn}"):
@@ -912,11 +948,15 @@ def type_text(text: str = "", clear_first: bool = False, press_enter: bool = Fal
 
     s = str(text or "")
     delay_s = max(0.0, int(delay_ms or 0) / 1000.0)
-    if delay_s <= 0:
-        KEYBOARD.type(s)
-    else:
-        for ch in s:
+    normalized = s.replace("\r\n", "\n").replace("\r", "\n")
+    for ch in normalized:
+        if ch == "\n":
+            KEYBOARD.tap(pynput_kb.Key.enter)
+        elif ch == "\t":
+            KEYBOARD.tap(pynput_kb.Key.tab)
+        else:
             KEYBOARD.type(ch)
+        if delay_s > 0:
             time.sleep(delay_s)
 
     if press_enter:

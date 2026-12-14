@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -15,6 +16,7 @@ import {
 } from '../scripts/lib/coordinates.mjs';
 import { SafetyError, SafetyManager, sanitizeForAudit } from '../scripts/lib/safety.mjs';
 import { normalizeKeyCombo } from '../scripts/backends/index.mjs';
+import { createComputerUseServer } from '../scripts/mcp-server.mjs';
 import { validatePluginDirectory } from './validate-plugin.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -131,6 +133,8 @@ test('normalizeKeyCombo normalizes modifiers, aliases, and literal plus', () => 
   assert.deepEqual(normalizeKeyCombo('Cmd+Option+Esc'), ['meta', 'alt', 'escape']);
   assert.deepEqual(normalizeKeyCombo(['Control', 'Return']), ['ctrl', 'enter']);
   assert.deepEqual(normalizeKeyCombo('+'), ['+']);
+  assert.deepEqual(normalizeKeyCombo('ctrl++'), ['ctrl', '+']);
+  assert.deepEqual(normalizeKeyCombo('ctrl+shift++'), ['ctrl', 'shift', '+']);
 });
 
 // =============================================================================
@@ -307,5 +311,166 @@ test('MCP stdio server handles initialize, ping, tools/list, eager config parity
     assert.equal(unkM.error.code, -32601);
   } finally {
     await session.close();
+  }
+});
+
+// =============================================================================
+// 6. Full 20-Tool Dispatch + Content-Length Framing + Protected Guard Tests
+// =============================================================================
+test('all 20 MCP tools dispatch cleanly over Content-Length framing and enforce protected-window guard', async () => {
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'cu-mock-20-'));
+  const calls = [];
+  let fgWindow = { hwnd: '0x10', processName: 'notepad', title: 'Untitled - Notepad' };
+  let clipboardText = 'initial';
+
+  const mockBackend = {
+    async close() {},
+    async getStatus() {
+      return { platform: 'win32', backend: 'mock', dpiAware: true, displayCount: 1, virtualBounds: { x: 0, y: 0, width: 3840, height: 1080 }, cursor: { x: 400, y: 300 }, foregroundWindow: fgWindow };
+    },
+    async listDisplays() {
+      return { displays: [{ index: 0, name: 'DISPLAY1', primary: true, scaleFactor: 1, bounds: { x: 0, y: 0, width: 3840, height: 1080 } }], virtualBounds: { x: 0, y: 0, width: 3840, height: 1080 } };
+    },
+    async getCursor() {
+      return { x: 400, y: 300 };
+    },
+    async getForegroundWindow() {
+      return fgWindow;
+    },
+    async listWindows({ query = '' } = {}) {
+      const all = [{ hwnd: '0x10', pid: 100, processName: 'notepad', title: 'Untitled - Notepad', bounds: { x: 100, y: 100, width: 800, height: 600 }, isForeground: true, isMinimized: false, isMaximized: false, isElevated: false }];
+      const q = query.toLowerCase();
+      return { windows: q ? all.filter((w) => w.title.toLowerCase().includes(q) || w.processName.includes(q)) : all };
+    },
+    async focusWindow(p) { calls.push(['focusWindow', p]); return { ok: true, focused: true }; },
+    async manageWindow(p) { calls.push(['manageWindow', p]); return { ok: true, action: p.action }; },
+    async screenshot(p) {
+      calls.push(['screenshot', p]);
+      return {
+        buffer: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        mimeType: 'image/png',
+        ext: 'png',
+        scope: p.scope,
+        originX: 100,
+        originY: 100,
+        captureWidth: 800,
+        captureHeight: 600,
+        imageWidth: 400,
+        imageHeight: 300,
+        windowTitle: 'Untitled - Notepad',
+        windowHandle: '0x10',
+        cursor: { x: 400, y: 300 },
+        elements: [{ ref: 'e1', controlType: 'Button', name: 'Save', bounds: { x: 200, y: 200, width: 80, height: 30 }, center: { x: 240, y: 215 }, patterns: ['Invoke'] }],
+      };
+    },
+    async inspectUi(p) {
+      calls.push(['inspectUi', p]);
+      return {
+        windowHandle: '0x10',
+        windowTitle: 'Untitled - Notepad',
+        processName: 'notepad',
+        isElevated: false,
+        elements: [{ ref: 'e1', controlType: 'Edit', name: 'Editor', bounds: { x: 120, y: 150, width: 600, height: 400 }, center: { x: 420, y: 350 }, patterns: ['Value'] }],
+      };
+    },
+    async moveMouse(p) { calls.push(['moveMouse', p]); return { ok: true, ...p }; },
+    async click(p) { calls.push(['click', p]); return { ok: true, ...p }; },
+    async clickElement(p) { calls.push(['clickElement', p]); return { ok: true, ref: p.element.ref }; },
+    async setElementValue(p) { calls.push(['setElementValue', p]); return { ok: true, ref: p.element.ref, length: p.value.length }; },
+    async mouseButton(p) { calls.push(['mouseButton', p]); return { ok: true, ...p }; },
+    async drag(p) { calls.push(['drag', p]); return { ok: true, ...p }; },
+    async scroll(p) { calls.push(['scroll', p]); return { ok: true, ...p }; },
+    async typeText(p) { calls.push(['typeText', p]); return { ok: true, length: p.text.length }; },
+    async pressKeys(p) { calls.push(['pressKeys', p]); return { ok: true, keys: p.keys }; },
+    async clipboardGet() { return { text: clipboardText, truncated: false, totalLength: clipboardText.length }; },
+    async clipboardSet({ text }) { clipboardText = text; return { ok: true, length: text.length }; },
+    async launchApp(p) { calls.push(['launchApp', p]); return { ok: true, target: p.target, pid: 123 }; },
+  };
+
+  const inp = new PassThrough();
+  const out = new PassThrough();
+  const safety = new SafetyManager({ PLUGIN_DATA: tmpData, COMPUTER_USE_MAX_ACTIONS_PER_SEC: '100' });
+  const { server } = createComputerUseServer({ backend: mockBackend, safety });
+  server.start(inp, out);
+
+  // Content-Length framed RPC helper
+  let outBuf = Buffer.alloc(0);
+  const waiters = new Map();
+  out.on('data', (chunk) => {
+    outBuf = Buffer.concat([outBuf, chunk]);
+    while (true) {
+      const sep = outBuf.indexOf('\r\n\r\n');
+      if (sep === -1) break;
+      const hdr = outBuf.subarray(0, sep).toString('ascii');
+      const len = Number(hdr.match(/Content-Length:\s*(\d+)/i)[1]);
+      if (outBuf.length < sep + 4 + len) break;
+      const body = outBuf.subarray(sep + 4, sep + 4 + len).toString('utf8');
+      outBuf = outBuf.subarray(sep + 4 + len);
+      const msg = JSON.parse(body);
+      const w = waiters.get(msg.id);
+      if (w) { waiters.delete(msg.id); w(msg); }
+    }
+  });
+
+  let seq = 1;
+  const rpc = (method, params = {}) => new Promise((resolve) => {
+    const id = seq++;
+    waiters.set(id, resolve);
+    const json = JSON.stringify({ jsonrpc: '2.0', id, method, params });
+    inp.write(`Content-Length: ${Buffer.byteLength(json, 'utf8')}\r\n\r\n${json}`);
+  });
+  const call = async (name, args = {}) => {
+    const r = await rpc('tools/call', { name, arguments: args });
+    assert.ok(!r.error, `Unexpected RPC error on ${name}: ${JSON.stringify(r.error)}`);
+    return { isError: Boolean(r.result.isError), meta: JSON.parse(r.result.content[0].text), content: r.result.content };
+  };
+
+  try {
+    const init = await rpc('initialize', { protocolVersion: '2025-06-18' });
+    assert.equal(init.result.protocolVersion, '2025-06-18');
+
+    assert.equal((await call('status')).meta.ok, true);
+    assert.equal((await call('list_displays')).meta.displays.length, 1);
+    assert.equal((await call('list_windows', { query: 'notepad' })).meta.count, 1);
+    assert.equal((await call('focus_window', { processName: 'notepad' })).meta.ok, true);
+    assert.equal((await call('manage_window', { hwnd: '0x10', action: 'restore' })).meta.ok, true);
+
+    const shot = await call('screenshot', { scope: 'active_window', annotate: 'ui' });
+    assert.equal(shot.content.length, 2);
+    assert.equal(shot.content[1].type, 'image');
+
+    // Click in screenshot space -> maps (200, 150) on 400x300 image with origin (100,100) scale 2x -> (500, 400)
+    const clk = await call('click', { x: 200, y: 150, coordinateSpace: 'screenshot', settleMs: 0 });
+    assert.equal(clk.meta.resolved.x, 500);
+    assert.equal(clk.meta.resolved.y, 400);
+
+    assert.equal((await call('click_element', { ref: 'e1', settleMs: 0 })).meta.ok, true);
+    assert.equal((await call('inspect_ui')).meta.elementCount, 1);
+    assert.equal((await call('set_element_value', { ref: 'e1', value: 'hello', settleMs: 0 })).meta.ok, true);
+    assert.equal((await call('type_text', { text: 'world', targetRef: 'e1', settleMs: 0 })).meta.ok, true);
+    assert.equal((await call('press_keys', { keys: 'ctrl++', settleMs: 0 })).meta.ok, true);
+    assert.equal((await call('move_mouse', { x: 500, y: 500, coordinateSpace: 'normalized' })).meta.ok, true);
+    assert.equal((await call('drag', { startX: 100, startY: 100, endX: 300, endY: 300, settleMs: 0 })).meta.ok, true);
+    assert.equal((await call('scroll', { x: 500, y: 500, deltaY: -3, settleMs: 0 })).meta.ok, true);
+    assert.equal((await call('mouse_button', { action: 'down', button: 'left' })).meta.ok, true);
+    assert.equal((await call('clipboard_set', { text: 'copied-secret' })).meta.ok, true);
+    assert.equal((await call('clipboard_get')).meta.text, 'copied-secret');
+    assert.equal((await call('launch_app', { target: 'notepad', waitMs: 0 })).meta.ok, true);
+    assert.equal((await call('wait', { windowTitleContains: 'Notepad', ms: 1000 })).meta.found, true);
+
+    // Verify protected window blocks input unless allowProtected: true
+    fgWindow = { hwnd: '0x99', processName: '1Password', title: '1Password' };
+    const blocked = await call('type_text', { text: 'pw', settleMs: 0 });
+    assert.equal(blocked.isError, true);
+    assert.equal(blocked.meta.error, 'PROTECTED_WINDOW');
+    const allowed = await call('type_text', { text: 'pw', allowProtected: true, settleMs: 0 });
+    assert.equal(allowed.isError, false);
+
+    // Ensure clipboard secret was redacted in audit.jsonl
+    const audit = fs.readFileSync(path.join(tmpData, 'audit.jsonl'), 'utf8');
+    assert.ok(!audit.includes('copied-secret'));
+  } finally {
+    inp.end();
+    fs.rmSync(tmpData, { recursive: true, force: true });
   }
 });
