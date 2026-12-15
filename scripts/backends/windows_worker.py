@@ -20,6 +20,7 @@ Communicates with the parent Node.js MCP server over UTF-8 JSON-Lines stdio.
 """
 
 import base64
+import ctypes
 import io
 import json
 import os
@@ -41,6 +42,7 @@ import uiautomation as auto
 from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageGrab
 from pynput import keyboard as pynput_kb
 from pynput import mouse as pynput_mouse
+from pynput._util import win32 as _pynput_win32
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
@@ -380,13 +382,27 @@ def describe_window(hwnd_str: str = ""):
     return _describe_hwnd(hwnd, fg)
 
 
+def _is_click_through_window(hwnd_str: str) -> bool:
+    try:
+        hwnd = int(str(hwnd_str), 0)
+        if not hwnd:
+            return False
+        ex = int(ctypes.windll.user32.GetWindowLongW(hwnd, -20))
+        return bool(ex & 0x00000020)  # WS_EX_TRANSPARENT
+    except Exception:
+        return False
+
+
 def window_at_point(x: int, y: int):
     px, py = int(x), int(y)
     # Fast path (<1ms): front-to-back Z-order top-level window bounds hit-test via UIA root children.
-    # Avoids the ~200ms cross-process ControlFromPoint COM round-trip while accurately respecting Z-order.
+    # Avoids the ~200ms cross-process ControlFromPoint COM round-trip while skipping click-through
+    # transparent HUD overlays (e.g. NVIDIA GeForce Overlay).
     try:
         for w in list_windows("")["windows"]:
             if w.get("isMinimized"):
+                continue
+            if _is_click_through_window(w.get("hwnd", "")):
                 continue
             b = w.get("bounds") or {}
             if b.get("width", 0) > 0 and b.get("height", 0) > 0:
@@ -755,10 +771,14 @@ def _capture_validation_snapshot(region: dict | None = None) -> dict:
         if not target:
             return {"fg": fg_sig, "rgb": None, "size": (0, 0), "region": None}
 
-        x1 = max(vx, int(target["x"]))
-        y1 = max(vy, int(target["y"]))
-        x2 = min(vx + vw, int(target["x"]) + int(target["width"]))
-        y2 = min(vy + vh, int(target["y"]) + int(target["height"]))
+        rx = int(target.get("x", target.get("left", 0)))
+        ry = int(target.get("y", target.get("top", 0)))
+        rw = int(target.get("width", 0))
+        rh = int(target.get("height", 0))
+        x1 = max(vx, rx)
+        y1 = max(vy, ry)
+        x2 = min(vx + vw, rx + rw)
+        y2 = min(vy + vh, ry + rh)
         if x2 - x1 < 8 or y2 - y1 < 8:
             return {"fg": fg_sig, "rgb": None, "size": (0, 0), "region": None}
 
@@ -769,7 +789,12 @@ def _capture_validation_snapshot(region: dict | None = None) -> dict:
         th = min(120, max(16, img.height))
         if img.width != tw or img.height != th:
             img = img.resize((tw, th), Image.Resampling.BILINEAR)
-        return {"fg": fg_sig, "rgb": img.tobytes(), "size": (tw, th), "region": mon}
+        return {
+            "fg": fg_sig,
+            "rgb": img.tobytes(),
+            "size": (tw, th),
+            "region": {"x": x1, "y": y1, "width": x2 - x1, "height": y2 - y1},
+        }
     except Exception:
         return {"fg": fg_sig, "rgb": None, "size": (0, 0), "region": None}
 
@@ -879,7 +904,12 @@ def click_element(ref_id: str = "", method: str = "auto", button: str = "left", 
     if ctrl is not None and prefer_bg:
         val_region = _region_around_point(cx, cy, 220) if (cx or cy) else None
         before_snap = _capture_validation_snapshot(val_region)
-        invoked = _try_uia_invoke(ctrl, ref_id)
+        try:
+            invoked = _try_uia_invoke(ctrl, ref_id)
+        except Exception:
+            if mode == "invoke":
+                raise
+            invoked = None
         if invoked is not None:
             OVERLAY.set_status(f"Computer Use • Background UIA: {el_name}", "invoke")
             OVERLAY.show_click_ripple(cx, cy, "invoke", f"Computer Use • UIA: {el_name}")
@@ -1303,6 +1333,42 @@ def _resolve_key(name: str):
     raise ValueError(f"Unsupported key name: {name}")
 
 
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
+MOUSEEVENTF_VIRTUALDESK = 0x4000
+
+
+def _send_mouse_move(x: int, y: int):
+    """Send a genuine Win32 hardware MOUSEEVENTF_MOVE | ABSOLUTE | VIRTUALDESK packet.
+    Unlike SetCursorPos (used by pynput's MOUSE.position), SendInput generates real
+    WM_MOUSEMOVE / WM_POINTERUPDATE events required by WinUI 3 apps (Windows 11 Paint),
+    drawing canvases, and drag-and-drop while a mouse button is held down."""
+    tx, ty = int(x), int(y)
+    try:
+        u32 = ctypes.windll.user32
+        vx = int(u32.GetSystemMetrics(SM_XVIRTUALSCREEN))
+        vy = int(u32.GetSystemMetrics(SM_YVIRTUALSCREEN))
+        vw = max(2, int(u32.GetSystemMetrics(SM_CXVIRTUALSCREEN)))
+        vh = max(2, int(u32.GetSystemMetrics(SM_CYVIRTUALSCREEN)))
+        dx = max(0, min(65535, round(((tx - vx) * 65535.0) / float(vw - 1))))
+        dy = max(0, min(65535, round(((ty - vy) * 65535.0) / float(vh - 1))))
+        flags = _pynput_win32.MOUSEINPUT.MOVE | _pynput_win32.MOUSEINPUT.ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
+        inp = _pynput_win32.INPUT(
+            type=_pynput_win32.INPUT.MOUSE,
+            value=_pynput_win32.INPUT_union(
+                mi=_pynput_win32.MOUSEINPUT(dx=dx, dy=dy, dwFlags=flags)
+            ),
+        )
+        sent = _pynput_win32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_pynput_win32.INPUT))
+        if sent:
+            return
+    except Exception:
+        pass
+    MOUSE.position = (tx, ty)
+
+
 def _verify_cursor_moved(target_x: int, target_y: int):
     # Verify synthetic mouse input actually took effect (catches UIPI / locked desktop blocks cleanly).
     cx, cy = auto.GetCursorPos()
@@ -1330,10 +1396,10 @@ def move_mouse(x: int, y: int, duration_ms: int = 0) -> dict:
             for i in range(1, steps + 1):
                 _assert_not_user_stopped()
                 t = i / float(steps)
-                MOUSE.position = (round(sx + (tx - sx) * t), round(sy + (ty - sy) * t))
+                _send_mouse_move(round(sx + (tx - sx) * t), round(sy + (ty - sy) * t))
                 time.sleep(step_s)
         else:
-            MOUSE.position = (tx, ty)
+            _send_mouse_move(tx, ty)
         time.sleep(0.01)
         _verify_cursor_moved(tx, ty)
     finally:
@@ -1363,7 +1429,7 @@ def click(x: int, y: int, button: str = "left", clicks: int = 1, modifiers=None,
     OVERLAY.show_click_ripple(tx, ty, rkind, lbl)
     OVERLAY.mark_agent_input_start()
     try:
-        MOUSE.position = (tx, ty)
+        _send_mouse_move(tx, ty)
         time.sleep(0.015)
         _verify_cursor_moved(tx, ty)
 
@@ -1409,7 +1475,7 @@ def mouse_button(x: int, y: int, button: str = "left", action: str = "down") -> 
     OVERLAY.move_ai_cursor(tx, ty, f"Computer Use • Mouse {action}")
     OVERLAY.mark_agent_input_start()
     try:
-        MOUSE.position = (tx, ty)
+        _send_mouse_move(tx, ty)
         time.sleep(0.01)
         _verify_cursor_moved(tx, ty)
         btn = _pynput_button(button)
@@ -1448,27 +1514,27 @@ def drag(start_x: int, start_y: int, end_x: int, end_y: int, button: str = "left
     OVERLAY.show_click_ripple(sx, sy, "left", "Computer Use • Dragging...")
     OVERLAY.mark_agent_input_start()
     try:
-        MOUSE.position = (sx, sy)
-        time.sleep(0.035)
+        _send_mouse_move(sx, sy)
+        time.sleep(0.04)
         _verify_cursor_moved(sx, sy)
         MOUSE.press(btn)
-        time.sleep(0.045)
-        n = max(4, min(60, int(steps or 18)))
-        step_s = max(0.006, (int(duration_ms or 320) / 1000.0) / n)
+        time.sleep(0.055)
+        n = max(12, min(60, int(steps or 24)))
+        step_s = max(0.008, (max(240, int(duration_ms or 360)) / 1000.0) / n)
         for i in range(1, n + 1):
             if OVERLAY.is_user_stopped():
                 MOUSE.release(btn)
                 _assert_not_user_stopped()
             t = i / float(n)
             nx, ny = round(sx + (ex - sx) * t), round(sy + (ey - sy) * t)
-            MOUSE.position = (nx, ny)
+            _send_mouse_move(nx, ny)
             OVERLAY.move_ai_cursor(nx, ny)
             time.sleep(step_s)
-        time.sleep(0.04)
+        time.sleep(0.055)
         MOUSE.release(btn)
         OVERLAY.show_click_ripple(ex, ey, "left", "Computer Use • Drag complete")
         if RESTORE_CURSOR:
-            time.sleep(0.045)
+            time.sleep(0.05)
             MOUSE.position = (orig_x, orig_y)
     finally:
         OVERLAY.mark_agent_input_end()
@@ -1499,7 +1565,7 @@ def scroll(x=None, y=None, delta_y: float = 0.0, delta_x: float = 0.0) -> dict:
         if x is not None and y is not None:
             tx, ty = int(x), int(y)
             OVERLAY.move_ai_cursor(tx, ty, "Computer Use • Scrolling")
-            MOUSE.position = (tx, ty)
+            _send_mouse_move(tx, ty)
             time.sleep(0.015)
             _verify_cursor_moved(tx, ty)
         MOUSE.scroll(round(float(delta_x)), round(float(delta_y)))

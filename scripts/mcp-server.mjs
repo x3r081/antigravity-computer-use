@@ -1159,6 +1159,7 @@ export function createComputerUseServer(options = {}) {
             description: 'Ordered actions to execute. Each item must include "action" (e.g. "focus_window", "click_element", "set_element_value", "type_text", "press_keys", "click", "scroll", "drag", "wait", "manage_window", "launch_app", "clipboard_set", "annotate_screen") plus that tool\'s arguments.',
             items: {
               type: 'object',
+              additionalProperties: true,
               properties: {
                 action: {
                   type: 'string',
@@ -2419,7 +2420,7 @@ export function createComputerUseServer(options = {}) {
 
   const server = new McpStdioServer({
     name: 'computer-use-desktop',
-    version: '1.3.2',
+    version: '1.3.3',
     instructions: SERVER_INSTRUCTIONS,
     tools,
     resources,

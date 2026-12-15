@@ -1191,6 +1191,22 @@ test('findBestUiElement and click_by_name match localized buttons/filenames accu
   assert.equal(findBestUiElement(calcControls, 'Q3 budget')?.ref, 'e5');
   assert.equal(findBestUiElement(calcControls, 'NonExistent'), null);
 
+  // Swedish Paint controls: "Red" MUST select "Röd" (NOT "Redigera"), "Circle" -> "Oval" (NOT "Oval pratbubbla")!
+  const paintControls = [
+    { ref: 'p1', controlType: 'MenuItem', name: 'Redigera', enabled: true },
+    { ref: 'p2', controlType: 'ListItem', name: 'Mörkröd', enabled: true },
+    { ref: 'p3', controlType: 'ListItem', name: 'Röd', enabled: true },
+    { ref: 'p4', controlType: 'ListItem', name: 'Oval', enabled: true },
+    { ref: 'p5', controlType: 'ListItem', name: 'Oval pratbubbla', enabled: true },
+    { ref: 'p6', controlType: 'Button', name: 'Spara', enabled: true },
+    { ref: 'p7', controlType: 'Button', name: 'Ångra', enabled: true },
+  ];
+  assert.equal(findBestUiElement(paintControls, 'Red')?.ref, 'p3');
+  assert.equal(findBestUiElement(paintControls, 'Circle')?.ref, 'p4');
+  assert.equal(findBestUiElement(paintControls, 'Oval')?.ref, 'p4');
+  assert.equal(findBestUiElement(paintControls, 'Save')?.ref, 'p6');
+  assert.equal(findBestUiElement(paintControls, 'Undo')?.ref, 'p7');
+
   const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'cu-click-name-'));
   let activeWin = { hwnd: '0x10', processName: 'ApplicationFrameHost', title: 'Kalkylatorn' };
   const clicked = [];
