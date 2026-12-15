@@ -10,8 +10,54 @@
  */
 
 export const DEFAULT_LIVE_MODEL = 'gemini-4-live';
+export const TALKBACK_MODES = ['full', 'questions_only', 'off'];
 const LIVE_WS_ENDPOINT =
   'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
+
+export function normalizeTalkbackMode(mode) {
+  const m = String(mode || 'full').trim().toLowerCase().replace(/[\s-]+/g, '_');
+  if (m === 'off' || m === 'silent' || m === 'mute' || m === 'muted' || m === 'none') return 'off';
+  if (m === 'questions_only' || m === 'questions' || m === 'question_only' || m === 'smart' || m === 'quiet') {
+    return 'questions_only';
+  }
+  return 'full';
+}
+
+/**
+ * Lightweight bilingual (English + Swedish) heuristic distinguishing pure questions
+ * (where the user expects a spoken answer, e.g. "What's 9 times 8?", "What error is on screen?",
+ * "Vad står det på skärmen?") from action/imperative commands ("Change font size to 16",
+ * "Open Calculator", "Can you close that window?").
+ *
+ * When Phase 2's local Ollama intent classifier is active, it supplies an explicit LLM intent
+ * (`action` vs `question`) that takes precedence over this fast heuristic.
+ */
+export function classifyUtteranceIntent(text) {
+  const raw = String(text || '').trim();
+  if (!raw) return 'unknown';
+  const low = raw.toLowerCase();
+
+  // Imperative / polite action commands ("Can you open Notepad?", "Could you make this font 16?")
+  const politeActionRe =
+    /^(?:please\s+|can you\s+|could you\s+|would you\s+|will you\s+|kan du\s+|skulle du kunna\s+)?(?:open|launch|start|close|minimize|maximize|restore|resize|move|click|press|type|write|enter|set|change|make|increase|decrease|bold|italic|underline|select|copy|paste|cut|undo|redo|save|delete|remove|draw|paint|drag|scroll|switch|focus|mute|unmute|stop|pause|resume|highlight|show me how to|öppna|starta|stäng|minimera|maximera|flytta|klicka|tryck|skriv|ändra|gör|öka|minska|markera|kopiera|klistra|ångra|spara|ta bort|rita|dra|skrolla|byt)\b/i;
+
+  // Pure question indicators (including "what is 9 times 8?", "read what it says", "tell me...", "explain...")
+  const questionStartRe =
+    /^(?:what|what's|whats|why|why's|how|how's|who|who's|where|where's|when|which|is there|are there|is it|is that|do you see|did it|does it|tell me|explain|read|summarize|describe|check what|vad|varför|hur|vem|var|när|vilken|vilket|vilka|finns det|ser du|berätta|förklara|läs upp|sammanfatta)\b/i;
+  const politeQuestionRe =
+    /^(?:can you|could you|would you|kan du|skulle du kunna)\s+(?:tell|explain|read|check|see|describe|summarize|answer|calculate|berätta|förklara|läsa|kolla|se|beskriva|svara|räkna ut)\b/i;
+
+  if (questionStartRe.test(low) || politeQuestionRe.test(low)) {
+    return 'question';
+  }
+  if (politeActionRe.test(low)) {
+    return 'action';
+  }
+  if (raw.includes('?')) {
+    return 'question';
+  }
+  return 'unknown';
+}
 
 function normalizeUtterance(text) {
   return String(text || '')
@@ -272,6 +318,40 @@ export function buildLiveToolDeclarations({ behavior = 'BLOCKING' } = {}) {
       ['scope'],
     ),
     fn(
+      'set_talkback',
+      'Switch spoken voice talkback mode live mid-session when the user asks to stop talking back, only speak for questions, or turn voice replies back on.',
+      {
+        mode: { type: 'STRING', description: '"full" (speak normally), "questions_only" (stay silent on action commands, only speak answers to questions or errors), or "off" (completely silent).' },
+      },
+      ['mode'],
+    ),
+    fn(
+      'create_automation',
+      'Turn the recent workflow or the user\'s instructions into a reusable editable .mjs automation script with an optional trigger (e.g. "every time I open Word, set Font Size to 16"). Always drafts as pending_approval so the user can review the code and click Approve & Enable in the Control Center.',
+      {
+        name: { type: 'STRING', description: 'Short descriptive automation name (e.g. "Word Auto Font 16").' },
+        instructions: { type: 'STRING', description: 'What the automation should do and when it should trigger.' },
+        triggerType: { type: 'STRING', description: '"app_opened", "window_title", "manual", or "schedule".' },
+        processName: { type: 'STRING', description: 'Process name for app_opened trigger (e.g. "WINWORD", "notepad", "mspaint", "CalculatorApp").' },
+        titleContains: { type: 'STRING', description: 'Optional window title substring filter.' },
+        useRecentTrace: { type: 'BOOLEAN', description: 'Include recent desktop actions performed in this session (default true).' },
+      },
+      ['instructions'],
+    ),
+    fn(
+      'list_automations',
+      'List saved workflow automations, their trigger rules, approval status, and enabled state.',
+      {},
+    ),
+    fn(
+      'run_automation',
+      'Run an already-approved workflow automation by its id or name.',
+      {
+        idOrName: { type: 'STRING', description: 'Automation id or name.' },
+      },
+      ['idOrName'],
+    ),
+    fn(
       'batch',
       'FASTEST way to run 2..10 ordered actions in ONE single turn (e.g. Calculator 9×8: [{action:"click_by_name",name:"9"},{action:"click_by_name",name:"×"},{action:"click_by_name",name:"8"},{action:"click_by_name",name:"="}], or Word font size: [{action:"press_keys",keys:"ctrl+a"},{action:"click_by_name",name:"Font Size",value:"16",pressEnter:true}]). Always prefer batch over multiple separate button clicks!',
       {
@@ -308,7 +388,18 @@ export function buildLiveToolDeclarations({ behavior = 'BLOCKING' } = {}) {
   ];
 }
 
-export function buildLiveSystemInstruction(width = 1920, height = 1080) {
+export function buildTalkbackInstruction(talkbackMode = 'full') {
+  const mode = normalizeTalkbackMode(talkbackMode);
+  if (mode === 'off') {
+    return '6. SILENT MODE (TALKBACK OFF): Voice talkback is MUTED by the user. Execute requested actions directly using tools with zero unnecessary chatter — do not narrate steps or say "Done" unless reporting a critical error or safety prompt. Never repeat yourself.';
+  }
+  if (mode === 'questions_only') {
+    return '6. SMART QUIET MODE (QUESTIONS ONLY): For desktop action commands (clicking, typing, formatting, opening apps, drawing, resizing), just perform the actions silently — do NOT narrate steps and do NOT say "Done" or "Sure" after succeeding. ONLY speak out loud when (a) the user asks a pure question that needs a spoken answer (e.g., "What is 9x8?", "What error is on screen?", "How many files are there?"), OR (b) an action failed (NO_VISUAL_CHANGE / error) or needs explicit verbal safety confirmation. Never repeat yourself.';
+  }
+  return '6. NO REPETITION & CONCISE SPEECH: Never repeat an acknowledgment, status update, or completion sentence you already spoke. Stay silent during intermediate steps in a multi-step workflow and speak ONE brief, verified confirmation only after the task is visibly complete. Use `annotate_screen` to highlight elements visually when guiding the user.';
+}
+
+export function buildLiveSystemInstruction(width = 1920, height = 1080, { talkbackMode = 'full' } = {}) {
   return [
     `You are Antigravity Computer Use Live — a fast, accurate, collaborative real-time desktop co-pilot. You continuously see the user's screen (monitor ${width}x${height} px) as a live video stream overlaid with a labeled cyan 0..1000 coordinate grid, and speak with the user in real time.`,
     '',
@@ -318,8 +409,9 @@ export function buildLiveSystemInstruction(width = 1920, height = 1080) {
     '3. VERIFY BEFORE CLAIMING SUCCESS (MANDATORY): Every mutating action returns a `verification` object (`visualChanged`, `changedPct`, `warning: "NO_VISUAL_CHANGE"`, `targetWindowFocused`) alongside an updated post-action video frame. NEVER claim a task succeeded unless BOTH (a) `verification.visualChanged` is `true` (NOT `NO_VISUAL_CHANGE`) AND (b) you visibly confirm the expected outcome (e.g., the drawn circle, typed text, opened file, or result) in the latest video frame! If `NO_VISUAL_CHANGE` or `targetWindowFocused: false` occurs — or nothing visibly changed — do NOT say it succeeded; briefly tell the user what happened and fix it (e.g., call `focus_window` first, select the Oval/Brush tool in Paint, ensure non-white foreground color, and drag strictly inside the white canvas).',
     '4. NEVER GUESS NUMERIC `hwnd` HANDLES: Omit `hwnd` in `inspect_ui` to inspect the active foreground window immediately, or copy exact hex handles from `list_windows`.',
     '5. SMART VIEW ZOOM: On ultrawide displays, the stream automatically zooms into the active window for crisp accuracy. Call `set_view(scope="display")` if you need to see the whole monitor or taskbar, and `set_view(scope="auto")` to zoom back in.',
-    '6. NO REPETITION & CONCISE SPEECH: Never repeat an acknowledgment, status update, or completion sentence you already spoke. Stay silent during intermediate steps in a multi-step workflow and speak ONE brief, verified confirmation only after the task is visibly complete. Use `annotate_screen` to highlight elements visually when guiding the user.',
-    '7. SAFETY FIRST: Pause and ask the user verbally before destructive or externally visible actions (deleting files, sending messages/emails, submitting payments, changing security settings, or touching password managers/credential prompts). If any tool returns USER_STOPPED, FAILSAFE_TRIGGERED, USER_ACTIVE, WINDOW_FOCUS_CHANGED, or PROTECTED_WINDOW, stop immediately and tell the user briefly.',
+    buildTalkbackInstruction(talkbackMode),
+    '7. WORKFLOW AUTOMATIONS: When the user asks to automate what you just did (e.g. "every time I open Word, do this"), call `create_automation(...)` with clear instructions + trigger processName. It generates an editable `.mjs` script in pending_approval state; tell the user briefly to review & click Approve in the Control Center.',
+    '8. SAFETY FIRST: Pause and ask the user verbally before destructive or externally visible actions (deleting files, sending messages/emails, submitting payments, changing security settings, or touching password managers/credential prompts). If any tool returns USER_STOPPED, FAILSAFE_TRIGGERED, USER_ACTIVE, WINDOW_FOCUS_CHANGED, or PROTECTED_WINDOW, stop immediately and tell the user briefly.',
   ].join('\n');
 }
 
@@ -330,6 +422,7 @@ export function buildLiveSetupMessage({
   voice = '',
   thinkingLevel = 'minimal',
   proactiveVideo = false,
+  talkbackMode = 'full',
   resumptionHandle = null,
 } = {}) {
   const modelName = model.startsWith('models/') ? model : `models/${model}`;
@@ -363,7 +456,7 @@ export function buildLiveSetupMessage({
     model: modelName,
     generationConfig,
     systemInstruction: {
-      parts: [{ text: buildLiveSystemInstruction(width, height) }],
+      parts: [{ text: buildLiveSystemInstruction(width, height, { talkbackMode }) }],
     },
     tools: [{ functionDeclarations: buildLiveToolDeclarations({ behavior: toolBehavior }) }],
     inputAudioTranscription: {},
@@ -390,6 +483,7 @@ export class GeminiLiveSocket {
     voice = '',
     thinkingLevel = 'minimal',
     proactiveVideo = false,
+    talkbackMode = 'full',
     onEvent = null,
     onAudioOut = null,
     onInterrupted = null,
@@ -401,6 +495,7 @@ export class GeminiLiveSocket {
     this.voice = voice;
     this.thinkingLevel = thinkingLevel;
     this.proactiveVideo = Boolean(proactiveVideo);
+    this.talkbackMode = normalizeTalkbackMode(talkbackMode);
     this.onEvent = onEvent;
     this.onAudioOut = onAudioOut;
     this.onInterrupted = onInterrupted;
@@ -414,6 +509,59 @@ export class GeminiLiveSocket {
     this.userTurnSeq = 0;
     this.lastModelSpokenUserSeq = -1;
     this.suppressCurrentTurnAudio = false;
+    this.currentTurnIntent = 'unknown'; // 'action' | 'question' | 'unknown'
+    this.explicitTurnIntent = false;
+    this.currentTurnUsedTools = false;
+    this.currentTurnHasFailure = false;
+  }
+
+  setTalkbackMode(mode) {
+    const next = normalizeTalkbackMode(mode);
+    const changed = next !== this.talkbackMode;
+    this.talkbackMode = next;
+    if (next === 'off' && typeof this.onInterrupted === 'function') {
+      this.onInterrupted();
+    }
+    if (changed && this.isOpen()) {
+      this.updateSystemInstruction(buildLiveSystemInstruction(this.width, this.height, { talkbackMode: next }));
+    }
+    return this.talkbackMode;
+  }
+
+  updateSystemInstruction(text) {
+    if (!this.isOpen() || !text) return false;
+    return this.#sendJson({
+      contextUpdate: {
+        systemInstruction: {
+          parts: [{ text: String(text) }],
+        },
+      },
+    });
+  }
+
+  setTurnIntent(intent, { explicit = true } = {}) {
+    const norm = intent === 'question' || intent === 'action' ? intent : 'unknown';
+    this.currentTurnIntent = norm;
+    this.explicitTurnIntent = Boolean(explicit && norm !== 'unknown');
+    this.currentTurnUsedTools = false;
+    this.currentTurnHasFailure = false;
+  }
+
+  markTurnToolActivity({ usedTools = false, hasFailure = false } = {}) {
+    if (usedTools) this.currentTurnUsedTools = true;
+    if (hasFailure) this.currentTurnHasFailure = true;
+  }
+
+  shouldPlayAudio() {
+    if (this.suppressCurrentTurnAudio) return false;
+    if (this.talkbackMode === 'off') return false;
+    if (this.talkbackMode === 'questions_only') {
+      if (this.currentTurnHasFailure) return true;
+      if (this.currentTurnIntent === 'question') return true;
+      if (this.currentTurnIntent === 'action' || this.currentTurnUsedTools) return false;
+      return true;
+    }
+    return true;
   }
 
   #isExtendedThinking() {
@@ -481,6 +629,7 @@ export class GeminiLiveSocket {
           voice: this.voice,
           thinkingLevel: this.thinkingLevel,
           proactiveVideo: this.proactiveVideo,
+          talkbackMode: this.talkbackMode,
           resumptionHandle: this.resumptionHandle,
         });
         ws.send(JSON.stringify(setupMsg));
@@ -600,6 +749,12 @@ export class GeminiLiveSocket {
         this.userTurnSeq++;
         this.suppressCurrentTurnAudio = false;
         this.transcripts.push('user', sc.inputTranscription.text);
+        if (!this.explicitTurnIntent) {
+          const inferred = classifyUtteranceIntent(this.transcripts.buffers.user);
+          if (inferred !== 'unknown') {
+            this.currentTurnIntent = inferred;
+          }
+        }
       }
 
       if (sc.outputTranscription?.text) {
@@ -618,7 +773,7 @@ export class GeminiLiveSocket {
         }
       }
 
-      if (!this.suppressCurrentTurnAudio && Array.isArray(sc.modelTurn?.parts)) {
+      if (this.shouldPlayAudio() && Array.isArray(sc.modelTurn?.parts)) {
         for (const part of sc.modelTurn.parts) {
           const mime = part?.inlineData?.mimeType ? String(part.inlineData.mimeType) : '';
           if (part?.inlineData?.data && (!mime || mime.startsWith('audio/'))) {
@@ -633,6 +788,10 @@ export class GeminiLiveSocket {
         this.#flushTranscript('user', now);
         this.#flushTranscript('model', now);
         this.suppressCurrentTurnAudio = false;
+        this.currentTurnIntent = 'unknown';
+        this.explicitTurnIntent = false;
+        this.currentTurnUsedTools = false;
+        this.currentTurnHasFailure = false;
         this.#emit({ event: 'idle' });
       }
     }
@@ -703,10 +862,15 @@ export class GeminiLiveSocket {
     });
   }
 
-  sendText(text) {
+  sendText(text, { intent = null } = {}) {
     if (!this.isOpen() || !text) return false;
     this.userTurnSeq++;
     this.suppressCurrentTurnAudio = false;
+    if (intent === 'action' || intent === 'question') {
+      this.setTurnIntent(intent, { explicit: true });
+    } else {
+      this.setTurnIntent(classifyUtteranceIntent(text), { explicit: false });
+    }
     return this.#sendJson({ realtimeInput: { text: String(text) } });
   }
 

@@ -1904,6 +1904,104 @@ def overlay_annotate(annotations=None, duration_ms: int = 4000, clear: bool = Fa
     }
 
 
+# =============================================================================
+# Lightweight Hookless User-Action Workflow Recorder (only active on demand)
+# =============================================================================
+_REC_LOCK = threading.Lock()
+_REC_ACTIVE = False
+_REC_EVENTS: list[dict] = []
+_REC_THREAD = None
+
+
+def _user_recorder_loop():
+    global _REC_ACTIVE
+    user32 = ctypes.windll.user32
+    VK_LBUTTON = 0x01
+    was_down = False
+    last_click_ts = 0.0
+    try:
+        with auto.UIAutomationInitializerInThread():
+            while True:
+                with _REC_LOCK:
+                    if not _REC_ACTIVE:
+                        break
+                down = bool(user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000)
+                now = time.monotonic()
+                if down and not was_down and (now - last_click_ts) > 0.22:
+                    last_click_ts = now
+                    try:
+                        cx, cy = auto.GetCursorPos()
+                        win = window_at_point(cx, cy) or get_foreground_window()
+                        ctrl_name = ""
+                        ctrl_type = ""
+                        is_pwd = False
+                        try:
+                            el = auto.ControlFromPoint(cx, cy)
+                            if el:
+                                ctrl_name = (el.Name or "").strip()
+                                ctrl_type = (el.ControlTypeName or "").replace("Control", "")
+                                is_pwd = bool(getattr(el, "IsPassword", False))
+                        except Exception:
+                            pass
+                        if not is_pwd:
+                            win_meta = {
+                                "processName": (win or {}).get("processName", ""),
+                                "title": (win or {}).get("title", ""),
+                            }
+                            if ctrl_name and len(ctrl_name) <= 80:
+                                ev = {
+                                    "ts": int(time.time() * 1000),
+                                    "tool": "click_by_name",
+                                    "args": {
+                                        "name": ctrl_name,
+                                        **({"controlType": ctrl_type} if ctrl_type else {}),
+                                    },
+                                    "window": win_meta,
+                                }
+                            else:
+                                ev = {
+                                    "ts": int(time.time() * 1000),
+                                    "tool": "click",
+                                    "args": {"x": int(cx), "y": int(cy), "coordinateSpace": "screen"},
+                                    "window": win_meta,
+                                }
+                            with _REC_LOCK:
+                                if _REC_ACTIVE and len(_REC_EVENTS) < 60:
+                                    _REC_EVENTS.append(ev)
+                    except Exception:
+                        pass
+                was_down = down
+                time.sleep(0.045)
+    except Exception:
+        pass
+
+
+def start_user_recording() -> dict:
+    global _REC_ACTIVE, _REC_EVENTS, _REC_THREAD
+    with _REC_LOCK:
+        _REC_EVENTS = []
+        if not _REC_ACTIVE:
+            _REC_ACTIVE = True
+            _REC_THREAD = threading.Thread(target=_user_recorder_loop, daemon=True)
+            _REC_THREAD.start()
+    OVERLAY.set_status("Computer Use • ⏺ Recording workflow...", "active")
+    return {"ok": True, "recording": True}
+
+
+def stop_user_recording() -> dict:
+    global _REC_ACTIVE, _REC_EVENTS, _REC_THREAD
+    with _REC_LOCK:
+        _REC_ACTIVE = False
+        events = list(_REC_EVENTS)
+        _REC_EVENTS = []
+        th = _REC_THREAD
+        _REC_THREAD = None
+    if th and th.is_alive():
+        th.join(timeout=0.5)
+    OVERLAY.set_status("Computer Use • Active", "active")
+    return {"ok": True, "recording": False, "events": events}
+
+
 def overlay_control(action: str = "status", message: str = "") -> dict:
     act = (action or "status").lower()
     if act == "show":
@@ -1935,6 +2033,8 @@ def overlay_control(action: str = "status", message: str = "") -> dict:
         OVERLAY.hide()
     elif act in ("mute", "unmute"):
         OVERLAY.set_muted(act == "mute")
+    elif act == "talkback":
+        OVERLAY.set_talkback_mode(message or "full")
     elif act != "status":
         raise ValueError(f"Unsupported overlay action: {action}")
     return {"ok": True, "overlay": OVERLAY.get_state()}
@@ -2055,6 +2155,11 @@ def handle_command(cmd: str, p: dict):
         _ensure_overlay()
         _assert_not_user_stopped()
         return launch_app(str(p.get("target", "")), p.get("args"))
+    if cmd == "start_user_recording":
+        _ensure_overlay()
+        return start_user_recording()
+    if cmd == "stop_user_recording":
+        return stop_user_recording()
     raise ValueError(f"Unknown worker command: {cmd}")
 
 

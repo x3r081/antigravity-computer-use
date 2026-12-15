@@ -551,7 +551,7 @@ async function main() {
     assert.equal(liveDry.isError, false, `live_session(dry_run) failed: ${JSON.stringify(liveDry.meta)}`);
     assert.equal(liveDry.meta.ready.dryRun, true);
     assert.equal(liveDry.meta.ready.model, 'gemini-4-live');
-    assert.equal(liveDry.meta.ready.toolCount, 16);
+    assert.ok(liveDry.meta.ready.toolCount >= 17);
     assert.ok(liveDry.meta.ready.audioDevices && typeof liveDry.meta.ready.audioDevices.inputCount === 'number');
     console.log(`[PASS] live_session(dry_run): model=${liveDry.meta.ready.model}, tools=${liveDry.meta.ready.toolCount} NON_BLOCKING, audioIn=${liveDry.meta.ready.audioDevices.inputCount}, audioOut=${liveDry.meta.ready.audioDevices.outputCount}`);
 

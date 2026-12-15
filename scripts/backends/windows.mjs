@@ -407,4 +407,12 @@ export class WindowsBackend {
   async overlayControl({ action = 'status', message = '' } = {}) {
     return this.#call('overlay', { action, message });
   }
+
+  async startUserRecording() {
+    return this.#call('start_user_recording', {});
+  }
+
+  async stopUserRecording() {
+    return this.#call('stop_user_recording', {});
+  }
 }

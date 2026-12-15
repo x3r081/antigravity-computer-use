@@ -450,6 +450,17 @@
         background: var(--danger-bg);
         color: var(--danger);
       }
+      .tag.ignored {
+        background: rgba(148, 163, 184, 0.12);
+        color: var(--fg-3);
+      }
+      .tag.intent {
+        background: rgba(14, 165, 233, 0.16);
+        color: #38bdf8;
+      }
+      .feed-item.dim {
+        opacity: 0.65;
+      }
 
       .feed-text {
         color: var(--fg-1);
@@ -464,6 +475,64 @@
         width: 14px;
         height: 14px;
         flex-shrink: 0;
+      }
+
+      /* Automations panel */
+      .auto-list {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+      .auto-item {
+        background: var(--bg-1);
+        border: 1px solid var(--bd-2);
+        border-radius: 8px;
+        padding: 10px 11px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+      .auto-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .auto-name {
+        font-weight: 650;
+        font-size: 12.5px;
+        color: var(--fg-1);
+      }
+      .auto-meta {
+        font-size: 11.5px;
+        color: var(--fg-2);
+      }
+      .auto-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      .auto-actions button {
+        padding: 4px 9px;
+        font-size: 11.5px;
+      }
+      .code-editor {
+        width: 100%;
+        min-height: 140px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 11.5px;
+        line-height: 1.45;
+        color: var(--fg-1);
+        background: #090e1a;
+        border: 1px solid var(--bd-1);
+        border-radius: 7px;
+        padding: 8px 10px;
+        resize: vertical;
+        outline: none;
+      }
+      .code-editor:focus {
+        border-color: var(--accent);
       }
     </style>
   </head>
@@ -508,7 +577,10 @@
       <section class="card">
         <div class="card-head">
           <h2 class="card-title">Gemini 4 Live Voice + Video</h2>
-          <span id="apiKeyBadge" class="pill">Checking API key…</span>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+            <span id="ollamaBadge" class="pill" title="Local intent gatekeeper (zero cloud tokens during side conversations)">Local AI: Checking…</span>
+            <span id="apiKeyBadge" class="pill">Checking API key…</span>
+          </div>
         </div>
 
         <div class="btn-row">
@@ -546,6 +618,22 @@
                 <option value="medium">Medium</option>
               </select>
             </div>
+            <div class="field">
+              <label for="talkbackSelect">AI Voice Talkback</label>
+              <select id="talkbackSelect" title="Switchable live mid-session without restarting">
+                <option value="full" selected>Full Voice</option>
+                <option value="questions_only">Questions Only (Quiet)</option>
+                <option value="off">Silent (Off)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="listenModeSelect">Ambient Listening</label>
+              <select id="listenModeSelect" title="Filter out unrelated side conversations with no wake word">
+                <option value="smart_local">Smart Local (Ollama • $0 Idle)</option>
+                <option value="smart_cloud_lite">Smart Cloud Lite (Flash-Lite)</option>
+                <option value="always_on" selected>Always On (Direct Stream)</option>
+              </select>
+            </div>
           </div>
           <div class="checks" style="margin-top: 10px">
             <label class="check"><input id="audioCheck" type="checkbox" checked /> Voice microphone &amp; speaker</label>
@@ -557,6 +645,29 @@
         <div id="steerWrap" class="steer-row hidden">
           <input id="steerInput" type="text" placeholder="Type an instruction to steer the Live session…" />
           <button id="steerSendBtn" class="primary">Send</button>
+        </div>
+      </section>
+
+      <!-- Workflow Automations (Recorder + Generated .mjs Scripts + Triggers) -->
+      <section class="card">
+        <div class="card-head">
+          <h2 class="card-title">Workflow Automations (.mjs)</h2>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+            <span id="watcherBadge" class="pill">Triggers: Idle</span>
+            <span id="bgWatcherBadge" class="pill" title="Optional standalone background watcher (runs even when Antigravity is closed)">BG: Off</span>
+          </div>
+        </div>
+        <div class="btn-row">
+          <button id="recordWorkflowBtn">⏺ Record My Actions</button>
+          <button id="watcherToggleBtn" class="ghost">⚡ Start Trigger Watcher</button>
+          <button id="bgWatcherToggleBtn" class="ghost" title="Keep watching app-open triggers even after Antigravity closes">🖥 Enable Background Watcher</button>
+        </div>
+        <div class="steer-row">
+          <input id="autoDraftInput" type="text" placeholder="Describe automation (e.g. Every time I open Word, set Font Size to 16)…" />
+          <button id="autoDraftBtn" class="primary">+ Draft</button>
+        </div>
+        <div id="autoList" class="auto-list">
+          <div class="feed-empty">No automations yet. Record a workflow, describe one above, or tell Gemini Live “automate what we just did”.</div>
         </div>
       </section>
 

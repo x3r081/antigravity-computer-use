@@ -69,6 +69,7 @@ class OverlayClient:
         self._visible = False
         self._user_stopped = False
         self._muted = False
+        self._talkback_mode = "full"
         self._end_requested = False
         self._stop_reason = None
         self._mode = "active"
@@ -161,6 +162,9 @@ class OverlayClient:
                 elif etype == "mute_toggled":
                     with self._lock:
                         self._muted = bool(ev.get("muted", False))
+                elif etype == "talkback_changed":
+                    with self._lock:
+                        self._talkback_mode = str(ev.get("mode") or "full")
                 elif etype == "end_session":
                     with self._lock:
                         self._end_requested = True
@@ -169,7 +173,7 @@ class OverlayClient:
                         self._mode = "stopped"
                         self._stop_reason = ev.get("reason") or "Stopped completely via top control bar"
                         self._status_text = "Computer Use • STOPPED"
-                if self._on_event is not None and etype in ("stopped", "resumed", "mute_toggled", "end_session"):
+                if self._on_event is not None and etype in ("stopped", "resumed", "mute_toggled", "talkback_changed", "end_session"):
                     try:
                         self._on_event(ev)
                     except Exception:
@@ -222,6 +226,14 @@ class OverlayClient:
         with self._lock:
             self._muted = bool(muted)
         self._send({"cmd": "muted", "muted": bool(muted)})
+
+    def set_talkback_mode(self, mode: str):
+        norm = str(mode or "full").strip().lower()
+        if norm not in ("full", "questions_only", "off"):
+            norm = "full"
+        with self._lock:
+            self._talkback_mode = norm
+        self._send({"cmd": "talkback", "mode": norm})
 
     def set_live_mode(self, enabled: bool):
         with self._lock:
@@ -346,6 +358,7 @@ class OverlayClient:
                 "userStopped": self._user_stopped,
                 "endRequested": self._end_requested,
                 "muted": self._muted,
+                "talkbackMode": self._talkback_mode,
                 "liveMode": self.live_mode,
                 "stopReason": self._stop_reason,
                 "mode": self._mode,
@@ -459,7 +472,7 @@ def _run_overlay_process(cfg: dict):
     pill_h = 40
 
     def _compute_bar_width() -> int:
-        return 580 if live_flag[0] else 470
+        return 660 if live_flag[0] else 470
 
     pill_w = _compute_bar_width()
     pill_x = mx + (mw - pill_w) // 2
@@ -494,6 +507,7 @@ def _run_overlay_process(cfg: dict):
     state = {
         "stopped": False,
         "muted": False,
+        "talkback": "full",
         "visible": True,
         "agent_mouse": False,
         "agent_kb": False,
@@ -555,6 +569,23 @@ def _run_overlay_process(cfg: dict):
         update_mute_btn()
         _emit({"event": "mute_toggled", "muted": state["muted"]})
 
+    def update_talkback_btn():
+        tb = state["talkback"]
+        if tb == "off":
+            talkback_btn.configure(text="Talk: Off", bg="#475569", activebackground="#334155")
+        elif tb == "questions_only":
+            talkback_btn.configure(text="Talk: Q", bg="#0D9488", activebackground="#0F766E")
+        else:
+            talkback_btn.configure(text="Talk: On", bg="#7C3AED", activebackground="#6D28D9")
+
+    def on_talkback_click():
+        order = ("full", "questions_only", "off")
+        cur = state["talkback"]
+        nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else "full"
+        state["talkback"] = nxt
+        update_talkback_btn()
+        _emit({"event": "talkback_changed", "mode": nxt})
+
     def on_end_click():
         state["stopped"] = True
         apply_theme("stopped", "Computer Use • STOPPED")
@@ -610,14 +641,32 @@ def _run_overlay_process(cfg: dict):
         cursor="hand2",
         font=("Segoe UI", 9, "bold"),
     )
+    talkback_btn = tk.Button(
+        inner,
+        text="Talk: On",
+        command=on_talkback_click,
+        bg="#7C3AED",
+        fg="#FFFFFF",
+        activebackground="#6D28D9",
+        activeforeground="#FFFFFF",
+        relief=tk.FLAT,
+        bd=0,
+        padx=9,
+        pady=2,
+        cursor="hand2",
+        font=("Segoe UI", 9, "bold"),
+    )
     mute_packed = [False]
 
     def apply_live_mode(enabled: bool):
         live_flag[0] = bool(enabled)
         if live_flag[0] and not mute_packed[0]:
-            mute_btn.pack(side=tk.RIGHT, padx=(6, 2), pady=3)
+            mute_btn.pack(side=tk.RIGHT, padx=(4, 2), pady=3)
+            talkback_btn.pack(side=tk.RIGHT, padx=(6, 2), pady=3)
+            update_talkback_btn()
             mute_packed[0] = True
         elif not live_flag[0] and mute_packed[0]:
+            talkback_btn.pack_forget()
             mute_btn.pack_forget()
             mute_packed[0] = False
         new_w = _compute_bar_width()
@@ -869,6 +918,10 @@ def _run_overlay_process(cfg: dict):
             elif cmd == "muted":
                 state["muted"] = bool(msg.get("muted", False))
                 update_mute_btn()
+            elif cmd == "talkback":
+                tb = str(msg.get("mode") or "full").strip().lower()
+                state["talkback"] = tb if tb in ("full", "questions_only", "off") else "full"
+                update_talkback_btn()
             elif cmd == "live_mode":
                 apply_live_mode(bool(msg.get("enabled", False)))
             elif cmd == "end_completely":

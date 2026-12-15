@@ -7,7 +7,14 @@ import {
   DEFAULT_LIVE_MODEL,
   GeminiLiveSocket,
   buildLiveSetupMessage,
+  normalizeTalkbackMode,
 } from './gemini-live-ws.mjs';
+import {
+  IntentGatekeeper,
+  VoiceActivitySegmenter,
+  detectOllamaStatus,
+  normalizeListenMode,
+} from './intent-gatekeeper.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PCM_AUDIO_SCRIPT = path.resolve(__dirname, '..', 'live', 'pcm_audio_io.py');
@@ -154,6 +161,14 @@ export class LiveSessionManager {
     this.startedAt = null;
     this.state = 'idle';
     this.muted = false;
+    this.talkbackMode = normalizeTalkbackMode(env.COMPUTER_USE_TALKBACK_MODE || 'full');
+    this.listenMode = normalizeListenMode(env.COMPUTER_USE_LISTEN_MODE || 'always_on');
+    this.gatekeeper = null;
+    this.vad = null;
+    this.gateQueue = Promise.resolve();
+    this.savedResumptionHandle = null;
+    this.socketConnectPromise = null;
+    this.idleSleepTimer = null;
     this.lastError = null;
     this.recentEvents = [];
     this.frameTimer = null;
@@ -192,6 +207,10 @@ export class LiveSessionManager {
       state: this.isRunning() ? this.state : 'idle',
       pid: this.isRunning() ? (this.audioProc?.pid || process.pid) : null,
       muted: this.muted,
+      talkbackMode: this.talkbackMode,
+      listenMode: this.listenMode,
+      cloudConnected: Boolean(this.socket?.isOpen()),
+      gatekeeper: this.gatekeeper ? this.gatekeeper.getStatus() : null,
       hasApiKey,
       startedAt: this.startedAt,
       framesSent: this.framesSent,
@@ -347,6 +366,7 @@ export class LiveSessionManager {
 
   #playAudioOut(pcmBuf) {
     if (!pcmBuf || pcmBuf.length === 0) return;
+    if (this.talkbackMode === 'off') return;
     this.#writeAudioPacket('A', pcmBuf);
   }
 
@@ -377,12 +397,16 @@ export class LiveSessionManager {
 
     let stderrLog = '';
     proc.stdout.on('data', (chunk) => {
-      if (!this.active || this.muted || !this.socket?.isOpen()) return;
+      if (!this.active || this.muted) return;
       this.micPending = this.micPending.length > 0 ? Buffer.concat([this.micPending, chunk]) : chunk;
       while (this.micPending.length >= MIC_CHUNK_BYTES) {
         const frame = this.micPending.subarray(0, MIC_CHUNK_BYTES);
         this.micPending = this.micPending.subarray(MIC_CHUNK_BYTES);
-        this.socket?.sendAudioPcm(frame);
+        if (this.listenMode !== 'always_on' && this.vad) {
+          this.vad.push(frame);
+        } else if (this.socket?.isOpen()) {
+          this.socket.sendAudioPcm(frame);
+        }
       }
     });
 
@@ -548,6 +572,56 @@ export class LiveSessionManager {
       return { id: callId, name, response: resp, mutated: false };
     }
 
+    if (name === 'set_talkback') {
+      const mode = normalizeTalkbackMode(rawArgs.mode || 'full');
+      this.setTalkbackMode(mode);
+      const resp = { ok: true, talkbackMode: mode };
+      this.#emit({ event: 'tool_result', id: callId, name, ok: true, error: null, durationMs: Date.now() - started });
+      return { id: callId, name, response: resp, mutated: false };
+    }
+
+    if (name === 'create_automation' || name === 'list_automations' || name === 'run_automation') {
+      if (typeof this.invokeTool !== 'function') {
+        const resp = { ok: false, error: 'NO_TOOL_EXECUTOR', message: 'Automation engine is not attached.' };
+        this.#emit({ event: 'tool_result', id: callId, name, ok: false, error: 'NO_TOOL_EXECUTOR', durationMs: Date.now() - started });
+        return { id: callId, name, response: resp, mutated: false };
+      }
+      const mappedArgs =
+        name === 'create_automation'
+          ? {
+              action: 'create',
+              name: rawArgs.name || '',
+              instructions: rawArgs.instructions || '',
+              trigger: {
+                type: rawArgs.triggerType || (rawArgs.processName ? 'app_opened' : 'manual'),
+                processName: rawArgs.processName || '',
+                titleContains: rawArgs.titleContains || '',
+              },
+              useRecentTrace: rawArgs.useRecentTrace !== false,
+            }
+          : name === 'list_automations'
+            ? { action: 'list' }
+            : { action: 'run', id: rawArgs.idOrName || '' };
+
+      let resp;
+      try {
+        const mcpRes = await this.invokeTool('manage_automations', mappedArgs);
+        resp = mcpRes?.content?.[0]?.text ? JSON.parse(mcpRes.content[0].text) : { ok: !mcpRes?.isError };
+        if (mcpRes?.isError && resp && resp.ok !== false) resp.ok = false;
+      } catch (err) {
+        resp = { ok: false, error: err?.code || 'AUTOMATION_ERROR', message: err?.message || String(err) };
+      }
+      this.#emit({
+        event: 'tool_result',
+        id: callId,
+        name,
+        ok: resp?.ok !== false,
+        error: resp?.error || null,
+        durationMs: Date.now() - started,
+      });
+      return { id: callId, name, response: resp, mutated: name === 'run_automation' };
+    }
+
     if (typeof this.invokeTool !== 'function') {
       const resp = { ok: false, error: 'NO_TOOL_EXECUTOR', message: 'Desktop tool executor is not attached.' };
       this.#emit({ event: 'tool_result', id: callId, name, ok: false, error: 'NO_TOOL_EXECUTOR', durationMs: Date.now() - started });
@@ -653,6 +727,12 @@ export class LiveSessionManager {
       };
     });
 
+    const anyFailed = payload.some((p) => p?.response?.ok === false || p?.response?.error === 'NO_VISUAL_CHANGE');
+    this.socket?.markTurnToolActivity({ usedTools: anyMutated, hasFailure: anyFailed });
+    if (anyMutated && !anyFailed && this.talkbackMode !== 'full') {
+      this.backend?.overlayControl?.({ action: 'show', message: 'Live • ✓ Done' }).catch(() => {});
+    }
+
     this.socket?.sendToolResponses(payload);
 
     if (needsSlowFollowup) {
@@ -673,6 +753,12 @@ export class LiveSessionManager {
       try {
         this.setMuted(Boolean(ev.muted), { fromOverlay: true });
       } catch {}
+      return;
+    }
+    if (ev?.event === 'talkback_changed') {
+      try {
+        this.setTalkbackMode(ev.mode || 'full', { fromOverlay: true });
+      } catch {}
     }
   }
 
@@ -680,15 +766,29 @@ export class LiveSessionManager {
     if (ev.event === 'connected') {
       this.state = 'connected';
       this.#startFrameLoop(this.config?.fps ?? 1.0);
-      this.backend?.overlayControl?.({ action: 'live_on', message: 'Live • Listening...' }).catch(() => {});
+      this.backend?.overlayControl?.({ action: 'live_on', message: this.listenMode !== 'always_on' ? 'Live • Active' : 'Live • Listening...' }).catch(() => {});
+      this.backend?.overlayControl?.({ action: 'talkback', message: this.talkbackMode }).catch(() => {});
+      if (this.listenMode !== 'always_on') {
+        this.#scheduleCloudSleep();
+      }
+      this.#emit(ev);
+      return;
+    }
+    if (ev.event === 'idle') {
+      if (this.listenMode !== 'always_on') {
+        this.gatekeeper?.touchAiActivity();
+        this.#scheduleCloudSleep();
+      }
       this.#emit(ev);
       return;
     }
     if (ev.event === 'tool_call_batch') {
+      this.#clearCloudSleep();
       this.#enqueueLiveToolBatch(ev.calls || []);
       return;
     }
     if (ev.event === 'tool_call') {
+      this.#clearCloudSleep();
       this.#enqueueLiveToolBatch([ev]);
       return;
     }
@@ -700,6 +800,9 @@ export class LiveSessionManager {
       return;
     }
     if (ev.event === 'transcript') {
+      if (ev.role === 'model' && ev.text) {
+        this.gatekeeper?.recordHistory('ai', ev.text);
+      }
       const prefix = ev.role === 'user' ? 'You: ' : 'AI: ';
       const text = String(ev.text || '').slice(0, 44);
       if (text) {
@@ -714,17 +817,165 @@ export class LiveSessionManager {
       return;
     }
     if (ev.event === 'ended') {
+      // In Smart Standby mode, an intentional idle sleep closes only the cloud WebSocket
+      // while keeping local VAD + gatekeeper running at $0 cloud cost!
+      if (this.listenMode !== 'always_on' && this.active && this.state === 'standby') {
+        return;
+      }
       this.active = false;
       this.state = 'idle';
+      this.#clearCloudSleep();
       this.#stopFrameLoop();
       this.unsubOverlay?.();
       this.unsubOverlay = null;
       this.#stopAudioBridge().catch(() => {});
+      this.gatekeeper?.close().catch(() => {});
+      this.gatekeeper = null;
+      this.vad = null;
       this.backend?.overlayControl?.({ action: 'live_off' }).catch(() => {});
       this.#emit(ev);
       return;
     }
     this.#emit(ev);
+  }
+
+  #clearCloudSleep() {
+    if (this.idleSleepTimer) {
+      clearTimeout(this.idleSleepTimer);
+      this.idleSleepTimer = null;
+    }
+  }
+
+  #scheduleCloudSleep() {
+    this.#clearCloudSleep();
+    if (this.listenMode === 'always_on' || !this.active) return;
+    const sleepMs = Math.max(20000, Number(this.config?.cloudIdleSleepMs) || 65000);
+    this.idleSleepTimer = setTimeout(() => {
+      this.#enterStandby().catch(() => {});
+    }, sleepMs);
+    this.idleSleepTimer.unref?.();
+  }
+
+  async #enterStandby() {
+    if (!this.active || this.listenMode === 'always_on') return;
+    this.#clearCloudSleep();
+    this.#stopFrameLoop();
+    this.state = 'standby';
+    if (this.socket) {
+      if (this.socket.resumptionHandle) {
+        this.savedResumptionHandle = this.socket.resumptionHandle;
+      }
+      try { this.socket.close(); } catch {}
+      this.socket = null;
+    }
+    const label =
+      this.gatekeeper?.effectiveProvider === 'smart_local'
+        ? `Live • Standby (Local ${this.gatekeeper?.ollamaModel || 'Ollama'})`
+        : 'Live • Standby (Cloud Lite)';
+    this.backend?.overlayControl?.({ action: 'show', message: label }).catch(() => {});
+    this.#emit({ event: 'standby', message: 'Entered $0 idle standby — listening locally for commands.' });
+  }
+
+  async #ensureLiveSocketConnected() {
+    if (this.socket?.isOpen()) return this.socket;
+    if (this.socketConnectPromise) return this.socketConnectPromise;
+
+    const resolvedKey = resolveApiKey(this.env, this.configPath);
+    if (!resolvedKey) {
+      const err = new Error('GEMINI_API_KEY is required to execute commands in Gemini 4 Live.');
+      err.code = 'MISSING_API_KEY';
+      throw err;
+    }
+
+    const cfg = this.config || {};
+    const sock = new GeminiLiveSocket({
+      apiKey: resolvedKey.value,
+      model: cfg.model || DEFAULT_LIVE_MODEL,
+      width: cfg.displaySize?.width || 1920,
+      height: cfg.displaySize?.height || 1080,
+      voice: cfg.voice === 'default' ? '' : (cfg.voice || ''),
+      thinkingLevel: cfg.thinkingLevel || 'minimal',
+      proactiveVideo: Boolean(cfg.proactiveVideo),
+      talkbackMode: this.talkbackMode,
+      onAudioOut: (pcm) => this.#playAudioOut(pcm),
+      onInterrupted: () => this.#clearAudioOut(),
+      onEvent: (ev) => this.#handleSocketEvent(ev),
+    });
+    if (this.savedResumptionHandle) {
+      sock.resumptionHandle = this.savedResumptionHandle;
+    }
+    this.socket = sock;
+
+    this.socketConnectPromise = sock
+      .connect(15000)
+      .then(() => {
+        this.socketConnectPromise = null;
+        return sock;
+      })
+      .catch((err) => {
+        this.socketConnectPromise = null;
+        if (this.socket === sock) this.socket = null;
+        throw err;
+      });
+    return this.socketConnectPromise;
+  }
+
+  #enqueueGatedUtterance(utt) {
+    if (!this.active || !this.gatekeeper) return;
+    this.gateQueue = this.gateQueue
+      .then(() => this.#processGatedUtterance(utt))
+      .catch((err) => {
+        this.#emit({ event: 'error', code: 'GATEKEEPER_ERROR', message: err?.message || String(err) });
+      });
+  }
+
+  async #processGatedUtterance(utt) {
+    if (!this.active || !this.gatekeeper) return;
+    let activeWindow = null;
+    try {
+      activeWindow = await this.backend?.getForegroundWindow?.();
+    } catch {}
+
+    const decision = await this.gatekeeper.evaluateAudioUtterance(utt.pcm, {
+      activeWindow,
+      speechMs: utt.speechMs,
+      peakRms: utt.peakRms,
+    });
+    if (!this.active) return;
+
+    if (!decision.addressed_to_ai) {
+      if (decision.transcript) {
+        this.#emit({
+          event: 'ignored',
+          transcript: decision.transcript,
+          reason: decision.reason || 'Side conversation ignored',
+          confidence: decision.confidence,
+          provider: decision.provider,
+          totalMs: decision.totalMs,
+        });
+        this.backend?.overlayControl?.({ action: 'show', message: 'Standby • Ignored side chat' }).catch(() => {});
+      }
+      return;
+    }
+
+    this.#clearCloudSleep();
+    this.#emit({
+      event: 'intent_accepted',
+      transcript: decision.transcript,
+      intent: decision.intent,
+      confidence: decision.confidence,
+      reason: decision.reason,
+      provider: decision.provider,
+      totalMs: decision.totalMs,
+    });
+    this.#emit({ event: 'transcript', role: 'user', text: decision.transcript });
+    this.backend?.overlayControl?.({ action: 'show', message: `You: ${decision.transcript.slice(0, 42)}` }).catch(() => {});
+
+    const sock = await this.#ensureLiveSocketConnected();
+    if (!this.active || !sock?.isOpen()) return;
+    await this.#captureAndStreamFrame(true).catch(() => {});
+    sock.sendText(decision.transcript, { intent: decision.intent });
+    this.#scheduleCloudSleep();
   }
 
   async start(opts = {}) {
@@ -753,14 +1004,21 @@ export class LiveSessionManager {
     const voice = opts.voice || this.env.COMPUTER_USE_LIVE_VOICE || '';
     const fps = Math.max(0.2, Math.min(1.0, Number(opts.fps ?? 1.0)));
     const enableAudio = opts.enableAudio !== false;
+    const talkbackMode = normalizeTalkbackMode(opts.talkbackMode ?? this.talkbackMode ?? 'full');
+    const listenMode = normalizeListenMode(opts.listenMode ?? this.env.COMPUTER_USE_LISTEN_MODE ?? 'always_on');
 
     this.recentEvents = [];
     this.lastError = null;
     this.muted = false;
+    this.talkbackMode = talkbackMode;
+    this.listenMode = listenMode;
     this.framesSent = 0;
     this.viewMode = opts.viewScope || 'auto';
     this.lastClick = null;
     this.toolQueue = Promise.resolve();
+    this.gateQueue = Promise.resolve();
+    this.savedResumptionHandle = null;
+    this.socketConnectPromise = null;
     this.frameGate = new AdaptiveFrameGate();
     this.cancelledCallIds.clear();
     this.startedAt = new Date().toISOString();
@@ -774,6 +1032,12 @@ export class LiveSessionManager {
       displaySize,
       enableAudio,
       proactiveVideo: Boolean(opts.proactiveVideo),
+      talkbackMode,
+      listenMode,
+      ollamaModel: opts.ollamaModel || this.env.COMPUTER_USE_OLLAMA_MODEL || '',
+      whisperModel: opts.whisperModel || this.env.COMPUTER_USE_WHISPER_MODEL || 'base',
+      activeLatchMs: Number(opts.activeLatchMs || this.env.COMPUTER_USE_ACTIVE_LATCH_MS || 20000),
+      cloudIdleSleepMs: Number(opts.cloudIdleSleepMs || this.env.COMPUTER_USE_CLOUD_SLEEP_MS || 65000),
       viewScope: this.viewMode,
       showGrid: opts.showGrid !== false,
       dryRun,
@@ -786,6 +1050,7 @@ export class LiveSessionManager {
       voice,
       thinkingLevel,
       proactiveVideo: Boolean(opts.proactiveVideo),
+      talkbackMode,
     });
     const toolCount = setupPreview.setup.tools[0].functionDeclarations.length;
 
@@ -803,6 +1068,11 @@ export class LiveSessionManager {
         audioDevices = probeAudioDevices(launcher, this.env);
       }
 
+      const ollamaCheck = await detectOllamaStatus({
+        host: this.env.COMPUTER_USE_OLLAMA_HOST,
+        preferredModel: this.config.ollamaModel,
+      }).catch(() => ({ available: false, models: [], selectedModel: '' }));
+
       const readyPayload = {
         event: 'ready',
         dryRun: true,
@@ -812,6 +1082,9 @@ export class LiveSessionManager {
         voice: voice || 'default',
         toolCount,
         proactiveVideo: Boolean(opts.proactiveVideo),
+        talkbackMode,
+        listenMode,
+        ollama: ollamaCheck,
         audioEnabled: enableAudio,
         audioDevices,
       };
@@ -854,9 +1127,35 @@ export class LiveSessionManager {
       };
     }
 
-    // Live session: start optional local PCM audio bridge, then connect pure Node WebSocket
+    // Live session: initialize optional Smart Listener gatekeeper + local PCM audio bridge
+    const useSmartListener = listenMode !== 'always_on' && enableAudio;
+    let gatekeeperStatus = null;
+    if (useSmartListener) {
+      this.gatekeeper = new IntentGatekeeper({
+        mode: listenMode,
+        ollamaHost: this.env.COMPUTER_USE_OLLAMA_HOST,
+        ollamaModel: this.config.ollamaModel,
+        whisperModel: this.config.whisperModel,
+        apiKey: resolvedKey.value,
+        activeLatchMs: this.config.activeLatchMs,
+        env: this.env,
+        onEvent: (ev) => this.#emit(ev),
+      });
+      gatekeeperStatus = await this.gatekeeper.initialize();
+      this.vad = new VoiceActivitySegmenter({
+        onUtterance: (utt) => this.#enqueueGatedUtterance(utt),
+      });
+    }
+
     if (enableAudio) {
-      await this.#startAudioBridge();
+      try {
+        await this.#startAudioBridge();
+      } catch (err) {
+        await this.gatekeeper?.close().catch(() => {});
+        this.gatekeeper = null;
+        this.vad = null;
+        throw err;
+      }
     }
 
     const readyPayload = {
@@ -867,29 +1166,41 @@ export class LiveSessionManager {
       voice: voice || 'default',
       toolCount,
       proactiveVideo: Boolean(opts.proactiveVideo),
+      talkbackMode,
+      listenMode,
+      gatekeeper: gatekeeperStatus,
       audioEnabled: enableAudio,
     };
-    this.state = 'ready';
+    this.state = useSmartListener ? 'standby' : 'ready';
     this.#emit(readyPayload);
-
-    this.socket = new GeminiLiveSocket({
-      apiKey: resolvedKey.value,
-      model,
-      width: displaySize.width,
-      height: displaySize.height,
-      voice,
-      thinkingLevel,
-      proactiveVideo: Boolean(opts.proactiveVideo),
-      onAudioOut: (pcm) => this.#playAudioOut(pcm),
-      onInterrupted: () => this.#clearAudioOut(),
-      onEvent: (ev) => this.#handleSocketEvent(ev),
-    });
 
     this.active = true;
     this.unsubOverlay?.();
     this.unsubOverlay = this.backend?.onOverlayEvent?.((ev) => this.#handleOverlayEvent(ev)) || null;
+
+    if (useSmartListener) {
+      // Smart Standby: keep Gemini Live disconnected ($0 idle cloud tokens) until an utterance passes the gatekeeper!
+      const standbyMsg =
+        this.gatekeeper?.effectiveProvider === 'smart_local'
+          ? `Live • Standby (Local ${this.gatekeeper?.ollamaModel || 'Ollama'})`
+          : 'Live • Standby (Cloud Lite)';
+      this.backend?.overlayControl?.({ action: 'live_on', message: standbyMsg }).catch(() => {});
+      this.backend?.overlayControl?.({ action: 'talkback', message: this.talkbackMode }).catch(() => {});
+      this.#emit({ event: 'standby', message: `${standbyMsg} — side conversations ignored locally at $0 cloud cost.` });
+
+      if (opts.initialPrompt) {
+        await this.sendText(String(opts.initialPrompt));
+      }
+
+      return {
+        ...this.getStatus(),
+        ready: readyPayload,
+        message: `Smart Listener active (${this.gatekeeper?.effectiveProvider || listenMode}). Talk naturally — side chatter is ignored locally and Gemini wakes on demand.`,
+      };
+    }
+
     try {
-      await this.socket.connect(15000);
+      await this.#ensureLiveSocketConnected();
     } catch (err) {
       this.active = false;
       this.state = 'idle';
@@ -914,14 +1225,28 @@ export class LiveSessionManager {
     };
   }
 
-  sendText(text) {
-    if (!this.isRunning() || !this.socket?.isOpen()) {
+  async sendText(text) {
+    if (!this.isRunning()) {
       const err = new Error('No Gemini 4 Live session is currently running.');
       err.code = 'LIVE_NOT_RUNNING';
       throw err;
     }
     const str = String(text || '');
+    if (!this.socket?.isOpen()) {
+      if (this.listenMode !== 'always_on') {
+        await this.#ensureLiveSocketConnected();
+        await this.#captureAndStreamFrame(true).catch(() => {});
+      } else {
+        const err = new Error('Gemini 4 Live WebSocket is not connected.');
+        err.code = 'LIVE_NOT_RUNNING';
+        throw err;
+      }
+    }
     this.socket.sendText(str);
+    this.gatekeeper?.recordHistory('user', str, 'action');
+    if (this.listenMode !== 'always_on') {
+      this.#scheduleCloudSleep();
+    }
     return { ok: true, sent: true, length: str.length };
   }
 
@@ -934,6 +1259,7 @@ export class LiveSessionManager {
     this.muted = Boolean(muted);
     this.#writeAudioPacket('M', Buffer.from([this.muted ? 1 : 0]));
     if (this.muted) {
+      this.vad?.reset();
       this.socket?.sendAudioStreamEnd();
     }
     if (!fromOverlay) {
@@ -943,18 +1269,49 @@ export class LiveSessionManager {
     return { ok: true, muted: this.muted };
   }
 
+  setTalkbackMode(mode, { fromOverlay = false } = {}) {
+    const normalized = normalizeTalkbackMode(mode);
+    this.talkbackMode = normalized;
+    if (this.config) {
+      this.config.talkbackMode = normalized;
+    }
+    if (normalized === 'off') {
+      this.#clearAudioOut();
+    }
+    this.socket?.setTalkbackMode(normalized);
+    if (!fromOverlay) {
+      this.backend?.overlayControl?.({ action: 'talkback', message: normalized }).catch(() => {});
+    }
+    const label =
+      normalized === 'off'
+        ? 'Talkback OFF (silent execution).'
+        : normalized === 'questions_only'
+          ? 'Talkback: Questions Only (silent on actions, speaks answers).'
+          : 'Talkback: Full voice enabled.';
+    this.#emit({ event: 'status', talkbackMode: normalized, message: label });
+    return { ok: true, talkbackMode: normalized };
+  }
+
   async stop() {
+    this.#clearCloudSleep();
     this.#stopFrameLoop();
     this.unsubOverlay?.();
     this.unsubOverlay = null;
-    const wasRunning = this.active || Boolean(this.socket) || Boolean(this.audioProc);
+    const wasRunning = this.active || Boolean(this.socket) || Boolean(this.audioProc) || Boolean(this.gatekeeper);
     this.active = false;
     this.state = 'idle';
+    this.vad?.reset();
+    this.vad = null;
 
     if (this.socket) {
       try { this.socket.close(); } catch {}
       this.socket = null;
     }
+    this.savedResumptionHandle = null;
+    this.socketConnectPromise = null;
+
+    await this.gatekeeper?.close().catch(() => {});
+    this.gatekeeper = null;
 
     await this.#stopAudioBridge().catch(() => {});
 

@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "computer-use",
   "displayName": "Computer Use",
-  "version": "1.3.5",
-  "description": "Give your agent DPI-aware screen vision, UI Automation element targeting, batched actions, real-time Gemini 4 Live voice + video control, and built-in safety guardrails.",
+  "version": "2.0.0",
+  "description": "DPI-aware desktop vision, UI Automation targeting, real-time Gemini 4 Live voice + video with local Ollama intent gating, switchable talkback, and code-generating workflow automations.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Take a UI-annotated screenshot of my active window and list its interactive controls",

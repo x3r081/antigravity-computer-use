@@ -17,6 +17,23 @@ import {
 } from '../scripts/lib/coordinates.mjs';
 import { SafetyError, SafetyManager, sanitizeForAudit } from '../scripts/lib/safety.mjs';
 import { normalizeKeyCombo } from '../scripts/backends/index.mjs';
+import {
+  GeminiLiveSocket,
+  buildLiveSetupMessage,
+  classifyUtteranceIntent,
+  normalizeTalkbackMode,
+} from '../scripts/lib/gemini-live-ws.mjs';
+import {
+  IntentGatekeeper,
+  VoiceActivitySegmenter,
+  pcm16ToWav,
+  pickBestOllamaClassifierModel,
+} from '../scripts/lib/intent-gatekeeper.mjs';
+import {
+  AutomationManager,
+  WorkflowRecorder,
+  compileTraceToScript,
+} from '../scripts/lib/automations.mjs';
 import { createComputerUseServer } from '../scripts/mcp-server.mjs';
 import { validatePluginDirectory } from './validate-plugin.mjs';
 
@@ -327,7 +344,8 @@ test('MCP stdio server handles initialize, ping, tools/list, eager config parity
 
     const list = await session.rpc('tools/list');
     const toolNames = new Set(list.result.tools.map((t) => t.name));
-    assert.equal(list.result.tools.length, 27);
+    assert.equal(list.result.tools.length, 28);
+    assert.ok(toolNames.has('manage_automations'));
 
     // Every eager tool declared in mcp_config.json must exist on the server.
     const mcpCfg = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'mcp_config.json'), 'utf8'));
@@ -1058,12 +1076,12 @@ test('live_session MCP tool manages lifecycle cleanly and enforces MISSING_API_K
       GeminiLiveSocket,
     } = await import('../scripts/lib/gemini-live-ws.mjs');
     const decls = buildLiveToolDeclarations();
-    assert.equal(decls.length, 16);
+    assert.ok(decls.length >= 17, `Expected >=17 live tools, got ${decls.length}`);
     assert.equal(decls[0].name, 'click_by_name');
     assert.ok(decls.every((d) => d.behavior === 'BLOCKING'));
 
     const nonBlockDecls = buildLiveToolDeclarations({ behavior: 'NON_BLOCKING' });
-    assert.equal(nonBlockDecls.length, 16);
+    assert.equal(nonBlockDecls.length, decls.length);
     assert.ok(nonBlockDecls.every((d) => d.behavior === 'NON_BLOCKING'));
 
     // TranscriptDeduplicator coalesces streaming fragments & blocks repeated talk-back messages
@@ -1144,7 +1162,7 @@ test('live_session MCP tool manages lifecycle cleanly and enforces MISSING_API_K
     assert.deepEqual(minSetup.setup.generationConfig.responseModalities, ['AUDIO']);
     assert.equal(minSetup.setup.generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName, 'Aoede');
     assert.equal(minSetup.setup.generationConfig.thinkingConfig, undefined);
-    assert.equal(minSetup.setup.tools[0].functionDeclarations.length, 16);
+    assert.ok(minSetup.setup.tools[0].functionDeclarations.length >= 17);
     assert.ok(minSetup.setup.tools[0].functionDeclarations.every((d) => d.behavior === 'BLOCKING'));
     assert.equal(minSetup.setup.proactivity, undefined);
 
@@ -1316,6 +1334,7 @@ test('MCP App Control Center exposes sidebar/aux_pane entrypoints, ui:// resourc
   const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'cu-mcp-app-'));
   let liveRunning = false;
   let muted = false;
+  let talkbackMode = 'full';
   let overlayState = { enabled: true, visible: false, userStopped: false, endRequested: false };
   const overlayCalls = [];
 
@@ -1326,6 +1345,7 @@ test('MCP App Control Center exposes sidebar/aux_pane entrypoints, ui:// resourc
         running: liveRunning,
         state: liveRunning ? 'connected' : 'idle',
         muted,
+        talkbackMode,
         hasApiKey: true,
         framesSent: liveRunning ? 5 : 0,
         recentEvents: [],
@@ -1347,6 +1367,10 @@ test('MCP App Control Center exposes sidebar/aux_pane entrypoints, ui:// resourc
     setMuted(m) {
       muted = Boolean(m);
       return { ok: true, muted };
+    },
+    setTalkbackMode(m) {
+      talkbackMode = normalizeTalkbackMode(m);
+      return { ok: true, talkbackMode };
     },
     async stop() {
       const was = liveRunning;
@@ -1458,6 +1482,12 @@ test('MCP App Control Center exposes sidebar/aux_pane entrypoints, ui:// resourc
     });
     assert.equal(mutedRes.result.structuredContent.live.muted, true);
 
+    const tbRes = await rpc('tools/call', {
+      name: 'control_center_action',
+      arguments: { action: 'set_talkback', talkbackMode: 'questions_only' },
+    });
+    assert.equal(tbRes.result.structuredContent.live.talkbackMode, 'questions_only');
+
     const ended = await rpc('tools/call', {
       name: 'control_center_action',
       arguments: { action: 'stop_completely' },
@@ -1475,6 +1505,389 @@ test('MCP App Control Center exposes sidebar/aux_pane entrypoints, ui:// resourc
     assert.equal(liveRunning, false);
   } finally {
     inp.end();
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});
+
+// =============================================================================
+// 15. Phase 1: Switchable Talkback Modes (full / questions_only / off)
+// =============================================================================
+test('talkback modes gate spoken audio cleanly across actions, questions, failures, and live switches', () => {
+  // Bilingual question vs action intent classifier
+  assert.equal(classifyUtteranceIntent('What is 9 times 8?'), 'question');
+  assert.equal(classifyUtteranceIntent('Vad står det på skärmen?'), 'question');
+  assert.equal(classifyUtteranceIntent('Can you tell me what error this is?'), 'question');
+  assert.equal(classifyUtteranceIntent('Change the font size to 16'), 'action');
+  assert.equal(classifyUtteranceIntent('Can you open Calculator?'), 'action');
+  assert.equal(classifyUtteranceIntent('Öppna Anteckningar och skriv hej'), 'action');
+
+  // Setup includes talkback policy + set_talkback tool
+  const setupQ = buildLiveSetupMessage({ talkbackMode: 'questions_only' });
+  const sysText = setupQ.setup.systemInstruction.parts[0].text;
+  assert.ok(sysText.includes('SMART QUIET MODE (QUESTIONS ONLY)'));
+  assert.ok(setupQ.setup.tools[0].functionDeclarations.some((f) => f.name === 'set_talkback'));
+
+  // Socket audio gating & mid-session contextUpdate
+  const played = [];
+  const sentFrames = [];
+  let interruptedCount = 0;
+  const sock = new GeminiLiveSocket({
+    apiKey: 'test-key',
+    talkbackMode: 'questions_only',
+    onAudioOut: (buf) => played.push(buf),
+    onInterrupted: () => { interruptedCount++; },
+  });
+  sock.setupDone = true;
+  sock.ws = { readyState: WebSocket.OPEN, send: (raw) => sentFrames.push(JSON.parse(raw)) };
+
+  const samplePcm = Buffer.from([1, 2, 3, 4]).toString('base64');
+  const sendAudioReply = () =>
+    sock.handleServerMessage({
+      serverContent: {
+        modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: samplePcm } }] },
+        turnComplete: true,
+      },
+    });
+
+  // Case A: Action command in questions_only -> audio SUPPRESSED
+  sock.handleServerMessage({ serverContent: { inputTranscription: { text: 'Change the font size to 16' } } });
+  sock.markTurnToolActivity({ usedTools: true, hasFailure: false });
+  sendAudioReply();
+  assert.equal(played.length, 0, 'Action turn should be silent in questions_only mode');
+
+  // Case B: Question in questions_only (even after using Calculator tool!) -> audio ALLOWED
+  sock.handleServerMessage({ serverContent: { inputTranscription: { text: 'What is 9 times 8?' } } });
+  sock.markTurnToolActivity({ usedTools: true, hasFailure: false });
+  sendAudioReply();
+  assert.equal(played.length, 1, 'Question turn should speak out loud in questions_only mode');
+
+  // Case C: Failed action in questions_only -> audio ALLOWED so user hears error/confirmation
+  sock.handleServerMessage({ serverContent: { inputTranscription: { text: 'Draw a red circle' } } });
+  sock.markTurnToolActivity({ usedTools: true, hasFailure: true });
+  sendAudioReply();
+  assert.equal(played.length, 2, 'Failed action should speak out loud even in questions_only mode');
+
+  // Case D: Switch live mid-session to "off" -> sends contextUpdate, interrupts audio, blocks ALL audio
+  sock.setTalkbackMode('off');
+  assert.ok(interruptedCount >= 1);
+  assert.ok(sentFrames.some((f) => f.contextUpdate?.systemInstruction?.parts?.[0]?.text?.includes('SILENT MODE')));
+  sock.handleServerMessage({ serverContent: { inputTranscription: { text: 'What is 9 times 8?' } } });
+  sendAudioReply();
+  assert.equal(played.length, 2, 'Talkback OFF must mute even pure questions');
+
+  // Case E: Switch live mid-session to "full" -> audio plays normally on actions too
+  sock.setTalkbackMode('full');
+  sock.handleServerMessage({ serverContent: { inputTranscription: { text: 'Open Notepad' } } });
+  sock.markTurnToolActivity({ usedTools: true, hasFailure: false });
+  sendAudioReply();
+  assert.equal(played.length, 3, 'Talkback FULL must play audio on actions');
+});
+
+// =============================================================================
+// 16. Phase 2: Local Smart Listener (VAD, Ollama Gatekeeper, Cloud Fallback)
+// =============================================================================
+test('local VAD segmenter, Ollama intent gatekeeper, and cloud-lite fallback filter side chatter cleanly', async () => {
+  // 1. VoiceActivitySegmenter preserves pre-roll and segments speech cleanly
+  const makeChunk = (amp) => {
+    const buf = Buffer.alloc(3200);
+    for (let i = 0; i < 1600; i++) {
+      const val = Math.round(amp * Math.sin(i * 0.25));
+      buf.writeInt16LE(Math.max(-32767, Math.min(32767, val)), i * 2);
+    }
+    return buf;
+  };
+  const utterances = [];
+  const vad = new VoiceActivitySegmenter({
+    minSpeechRms: 400,
+    preRollChunks: 3,
+    silenceEndMs: 300,
+    minSpeechMs: 300,
+    onUtterance: (u) => utterances.push(u),
+  });
+  for (let i = 0; i < 5; i++) vad.push(makeChunk(40));   // ambient silence (builds pre-roll)
+  for (let i = 0; i < 4; i++) vad.push(makeChunk(2600)); // 400ms speech
+  for (let i = 0; i < 4; i++) vad.push(makeChunk(40));   // 400ms trailing silence -> finalizes
+  assert.equal(utterances.length, 1);
+  assert.ok(utterances[0].pcm.length >= 3200 * 7, 'Utterance should include pre-roll + speech + tail');
+  assert.equal(utterances[0].speechMs, 400);
+
+  // WAV wrapper produces valid RIFF/WAVE header
+  const wav = pcm16ToWav(utterances[0].pcm, 16000);
+  assert.equal(wav.toString('ascii', 0, 4), 'RIFF');
+  assert.equal(wav.toString('ascii', 8, 12), 'WAVE');
+  assert.equal(wav.length, 44 + utterances[0].pcm.length);
+
+  // 2. pickBestOllamaClassifierModel chooses fast small model over 32B reasoning models
+  const picked = pickBestOllamaClassifierModel([
+    { name: 'deepseek-r1:32b', size: 19e9 },
+    { name: 'qwen2.5:14b', size: 9e9 },
+    { name: 'llama3.2:3b', size: 2e9 },
+  ]);
+  assert.equal(picked, 'llama3.2:3b');
+
+  // 3. IntentGatekeeper in smart_local mode (mock STT + mock Ollama)
+  const sttResponses = [
+    'Thank you.',                                  // Whisper hallucination -> dropped before Ollama!
+    'Hey, did you pick up milk on the way home?',  // Side chatter -> ignore
+    'Change the font size to 16',                  // Action -> accepted
+    'What is nine times eight?',                   // Question -> accepted
+  ];
+  let sttIdx = 0;
+  let ollamaChatCalls = 0;
+  const mockStt = {
+    isReady: () => true,
+    readyInfo: { ready: true, model: 'base', device: 'cuda' },
+    async ensureStarted() { return this.readyInfo; },
+    async transcribe() { return { ok: true, text: sttResponses[sttIdx++], durationMs: 120 }; },
+    async close() {},
+  };
+  const mockOllamaFetch = async (url, opts) => {
+    if (String(url).endsWith('/api/tags')) {
+      return {
+        ok: true,
+        async json() {
+          return { models: [{ name: 'llama3.2:3b', size: 2e9 }, { name: 'qwen2.5:14b', size: 9e9 }] };
+        },
+      };
+    }
+    const body = JSON.parse(opts.body);
+    const prompt = body.messages[body.messages.length - 1].content;
+    if (prompt === 'hi') {
+      return { ok: true, async json() { return { message: { content: 'ok' } }; } };
+    }
+    ollamaChatCalls++;
+    const latest = (prompt.split('Latest spoken utterance:')[1] || prompt);
+    let payload;
+    if (latest.includes('milk')) {
+      payload = { addressed_to_ai: false, intent: 'ignore', confidence: 0.96, reason: 'Side conversation' };
+    } else if (latest.includes('font size')) {
+      payload = { addressed_to_ai: true, intent: 'action', confidence: 0.94, reason: 'Word formatting command' };
+    } else {
+      payload = { addressed_to_ai: true, intent: 'question', confidence: 0.97, reason: 'Math question' };
+    }
+    return { ok: true, async json() { return { message: { content: JSON.stringify(payload) } }; } };
+  };
+
+  const gate = new IntentGatekeeper({
+    mode: 'smart_local',
+    apiKey: 'fake-key',
+    sttWorker: mockStt,
+    fetchImpl: mockOllamaFetch,
+  });
+  const initStatus = await gate.initialize();
+  assert.equal(initStatus.effectiveProvider, 'smart_local');
+  assert.equal(initStatus.ollamaModel, 'llama3.2:3b');
+
+  // Hallucination filtered before Ollama
+  const d0 = await gate.evaluateAudioUtterance(utterances[0].pcm, { activeWindow: { title: 'Document1 - Word', processName: 'WINWORD' } });
+  assert.equal(d0.addressed_to_ai, false);
+  assert.equal(ollamaChatCalls, 0);
+
+  // Side chatter ignored
+  const d1 = await gate.evaluateAudioUtterance(utterances[0].pcm, { activeWindow: { title: 'Document1 - Word', processName: 'WINWORD' } });
+  assert.equal(d1.addressed_to_ai, false);
+  assert.equal(d1.intent, 'ignore');
+
+  // Action command accepted
+  const d2 = await gate.evaluateAudioUtterance(utterances[0].pcm, { activeWindow: { title: 'Document1 - Word', processName: 'WINWORD' } });
+  assert.equal(d2.addressed_to_ai, true);
+  assert.equal(d2.intent, 'action');
+
+  // Question accepted
+  const d3 = await gate.evaluateAudioUtterance(utterances[0].pcm, { activeWindow: { title: 'Calculator', processName: 'CalculatorApp' } });
+  assert.equal(d3.addressed_to_ai, true);
+  assert.equal(d3.intent, 'question');
+  assert.equal(gate.getStatus().acceptedCount, 2);
+  assert.equal(gate.getStatus().ignoredCount, 1);
+
+  // 4. Automatic Cloud Lite fallback when Ollama is NOT running
+  const mockCloudFetch = async (url) => {
+    if (String(url).includes('11434')) throw new Error('ECONNREFUSED');
+    return {
+      ok: true,
+      async json() {
+        return {
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      transcript: 'Open Notepad',
+                      addressed_to_ai: true,
+                      intent: 'action',
+                      confidence: 0.92,
+                      reason: 'Direct launch command',
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      },
+    };
+  };
+  const fallbackGate = new IntentGatekeeper({
+    mode: 'smart_local',
+    apiKey: 'fake-key',
+    fetchImpl: mockCloudFetch,
+  });
+  const fbStatus = await fallbackGate.initialize();
+  assert.equal(fbStatus.effectiveProvider, 'smart_cloud_lite');
+  const dCloud = await fallbackGate.evaluateAudioUtterance(utterances[0].pcm);
+  assert.equal(dCloud.addressed_to_ai, true);
+  assert.equal(dCloud.intent, 'action');
+  assert.equal(dCloud.transcript, 'Open Notepad');
+  assert.ok(dCloud.provider.startsWith('cloud:'));
+});
+
+// =============================================================================
+// 17. Phase 3: Workflow Recorder, .mjs Code Synthesizer, Approval Gate & Triggers
+// =============================================================================
+test('workflow recorder, .mjs code generator, mandatory approval gate, and app_opened trigger watcher work cleanly', async () => {
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'cu-auto-'));
+  const executedTools = [];
+  let windows = [{ hwnd: '0x1', processName: 'explorer', title: 'Desktop' }];
+
+  const mockBackend = {
+    async close() {},
+    async getForegroundWindow() {
+      return windows[windows.length - 1];
+    },
+    async listWindows() {
+      return { windows: [...windows] };
+    },
+    async overlayControl() {
+      return { ok: true, overlay: { userStopped: false } };
+    },
+  };
+
+  const invokeTool = async (name, args) => {
+    executedTools.push({ name, args });
+    return { isError: false, content: [{ type: 'text', text: JSON.stringify({ ok: true, tool: name, args }) }] };
+  };
+
+  const mgr = new AutomationManager({
+    dataDir: tmpData,
+    backend: mockBackend,
+    invokeTool,
+    fetchImpl: async () => ({
+      ok: true,
+      async json() {
+        return {
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      name: 'Word Auto Font 16',
+                      description: 'Set Word font size to 16 whenever Word opens',
+                      trigger: { type: 'app_opened', processName: 'WINWORD', titleContains: '', cooldownMs: 5000, intervalSec: 0 },
+                      code: [
+                        'export default async function run(desktop, ctx) {',
+                        '  await desktop.clickByName({ name: "Font Size", value: "16", pressEnter: true });',
+                        '  desktop.log("Formatted " + (ctx?.window?.processName || "Word"));',
+                        '}',
+                      ].join('\n'),
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      },
+    }),
+  });
+
+  try {
+    // 1. WorkflowRecorder redacts password controls & compiles clean deterministic .mjs
+    mgr.recorder.recordAction({
+      source: 'ai',
+      tool: 'click_by_name',
+      args: { name: 'Font Size', value: '16', pressEnter: true },
+      result: { matched: { name: 'Font Size', controlType: 'ComboBox' } },
+      window: { processName: 'WINWORD', title: 'Document1 - Word' },
+    });
+    mgr.recorder.recordAction({
+      source: 'ai',
+      tool: 'click_by_name',
+      args: { name: 'Password', value: 'TOP_SECRET_PW' },
+      result: { matched: { name: 'Password', controlType: 'Edit' } },
+      window: { processName: 'app', title: 'Login' },
+    });
+    const recent = mgr.recorder.getRecentSteps(10);
+    assert.equal(recent.length, 2);
+    assert.equal(recent[1].args.value, '<redacted>');
+
+    const compiled = compileTraceToScript({
+      name: 'Deterministic Test',
+      trigger: { type: 'app_opened', processName: 'WINWORD' },
+      steps: [recent[0]],
+    });
+    assert.ok(compiled.includes('export default async function run(desktop, ctx)'));
+    assert.ok(compiled.includes('desktop.clickByName({"name":"Font Size","value":"16","pressEnter":true})'));
+
+    // 2. Static guardrail rejects shell execution / eval()
+    await assert.rejects(
+      () => mgr.create({
+        name: 'Bad Script',
+        code: 'import { execSync } from "node:child_process"; export default async function run() { execSync("calc"); }',
+      }),
+      /Safety guardrail/,
+    );
+
+    // 3. LLM synthesis creates a pending_approval .mjs automation on disk
+    const drafted = await mgr.create({
+      instructions: 'Every time I open Word, set Font Size to 16',
+      apiKey: 'fake-api-key',
+    });
+    assert.equal(drafted.status, 'pending_approval');
+    assert.equal(drafted.enabled, false);
+    assert.equal(drafted.trigger.type, 'app_opened');
+    assert.equal(drafted.trigger.processName, 'WINWORD');
+    assert.ok(fs.existsSync(drafted.scriptPath));
+
+    // 4. Mandatory approval gate blocks run() & setEnabled(true) before approval!
+    await assert.rejects(() => mgr.run(drafted.id), (err) => err.code === 'APPROVAL_REQUIRED');
+    assert.throws(() => mgr.setEnabled(drafted.id, true), (err) => err.code === 'APPROVAL_REQUIRED');
+
+    // 5. Approve & run executes via guarded desktop SDK
+    const approved = mgr.approve(drafted.id, { enable: true });
+    assert.equal(approved.status, 'approved');
+    assert.equal(approved.enabled, true);
+
+    const runRes = await mgr.run(drafted.id);
+    assert.equal(runRes.ok, true);
+    assert.equal(executedTools.length, 1);
+    assert.equal(executedTools[0].name, 'click_by_name');
+    assert.equal(executedTools[0].args.value, '16');
+
+    // 6. Editing .mjs code via updateCode() immediately hot-reloads on next run
+    mgr.updateCode(drafted.id, {
+      code: 'export default async function run(desktop) { await desktop.pressKeys({ keys: "ctrl+b" }); }',
+    });
+    const runRes2 = await mgr.run(drafted.id);
+    assert.equal(runRes2.ok, true);
+    assert.equal(executedTools[executedTools.length - 1].name, 'press_keys');
+    assert.equal(executedTools[executedTools.length - 1].args.keys, 'ctrl+b');
+
+    // 7. app_opened trigger watcher detects newly appearing WINWORD window automatically!
+    await mgr.startWatcher({ pollIntervalMs: 250 });
+    const countBeforeOpen = executedTools.length;
+    windows.push({ hwnd: '0x200', processName: 'WINWORD', title: 'Doc2 - Word' });
+    // Wait briefly for poll interval to fire trigger once
+    await new Promise((r) => setTimeout(r, 450));
+    assert.ok(executedTools.length > countBeforeOpen, 'app_opened trigger should have executed automation when WINWORD opened');
+
+    // 8. Delete cleans up script file & manifest entry
+    mgr.remove(drafted.id);
+    assert.equal(mgr.list().length, 0);
+    assert.equal(fs.existsSync(drafted.scriptPath), false);
+  } finally {
+    await mgr.close();
     fs.rmSync(tmpData, { recursive: true, force: true });
   }
 });

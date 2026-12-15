@@ -6,13 +6,16 @@
  * mouse/keyboard input, window management, clipboard, and built-in safety guardrails.
  */
 
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { McpStdioServer, appResult, textResult } from './lib/mcp-protocol.mjs';
 
 const __mcpDir = path.dirname(fileURLToPath(import.meta.url));
+const WATCHER_SCRIPT_PATH = path.resolve(__mcpDir, 'automation-watcher.mjs');
 const CONTROL_CENTER_URI = 'ui://computer-use/control-center.html';
 const CONTROL_CENTER_HTML_PATH = path.resolve(__mcpDir, 'ui', 'control-center.html');
 const CONTROL_CENTER_META = {
@@ -30,6 +33,8 @@ const CONTROL_CENTER_META = {
 import { CaptureRegistry, ElementRegistry, findBestUiElement, resolvePoint } from './lib/coordinates.mjs';
 import { SafetyManager } from './lib/safety.mjs';
 import { LiveSessionManager } from './lib/live-manager.mjs';
+import { detectOllamaStatus } from './lib/intent-gatekeeper.mjs';
+import { AutomationManager } from './lib/automations.mjs';
 import { createBackend } from './backends/index.mjs';
 
 const SERVER_INSTRUCTIONS = [
@@ -106,6 +111,75 @@ export function createComputerUseServer(options = {}) {
       },
       onEvent: options.onLiveEvent || null,
     });
+
+  const automations =
+    options.automations ||
+    new AutomationManager({
+      dataDir: options.dataDir || safety.dataDir || process.env.PLUGIN_DATA || null,
+      env: process.env,
+      backend,
+      invokeTool: async (name, args) => {
+        const t = toolByName.get(name);
+        if (!t) {
+          throw new Error(`Unknown automation desktop tool "${name}".`);
+        }
+        return t.handler(args || {});
+      },
+      onEvent: options.onAutomationEvent || null,
+    });
+
+  // Start in-session trigger watcher automatically whenever approved+enabled triggers exist
+  if (automations.getStatus().enabledCount > 0) {
+    automations.startWatcher().catch(() => {});
+  }
+
+  function getBgWatcherPidPath() {
+    return path.join(automations.automationsDir, 'watcher.pid');
+  }
+
+  function getBackgroundWatcherStatus() {
+    const pidPath = getBgWatcherPidPath();
+    try {
+      if (!fs.existsSync(pidPath)) return { running: false, pid: null };
+      const pid = Number.parseInt(fs.readFileSync(pidPath, 'utf8').trim(), 10);
+      if (!Number.isFinite(pid) || pid <= 0) return { running: false, pid: null };
+      try {
+        process.kill(pid, 0);
+        return { running: true, pid };
+      } catch {
+        try { fs.unlinkSync(pidPath); } catch {}
+        return { running: false, pid: null };
+      }
+    } catch {
+      return { running: false, pid: null };
+    }
+  }
+
+  function startBackgroundWatcherProcess() {
+    const cur = getBackgroundWatcherStatus();
+    if (cur.running) return cur;
+    fs.mkdirSync(automations.automationsDir, { recursive: true });
+    const child = spawn(process.execPath, [WATCHER_SCRIPT_PATH], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      env: { ...process.env, PLUGIN_DATA: path.dirname(automations.automationsDir) },
+    });
+    child.unref();
+    return { running: true, pid: child.pid };
+  }
+
+  function stopBackgroundWatcherProcess() {
+    const cur = getBackgroundWatcherStatus();
+    if (cur.running && cur.pid) {
+      try { process.kill(cur.pid, 'SIGTERM'); } catch {}
+    }
+    try {
+      const pidPath = getBgWatcherPidPath();
+      if (fs.existsSync(pidPath)) fs.unlinkSync(pidPath);
+    } catch {}
+    return { running: false, pid: null };
+  }
 
   let cachedVirtualBounds = null;
   async function getVirtualBounds(refresh = false) {
@@ -317,6 +391,14 @@ export function createComputerUseServer(options = {}) {
         ok: true,
         foregroundWindow,
         durationMs: Date.now() - started,
+      });
+
+      automations.recorder.recordAction({
+        source: 'ai',
+        tool: toolName,
+        args,
+        result,
+        window: foregroundWindow,
       });
 
       const payload = obs.meta ? { ...result, observation: obs.meta } : result;
@@ -2218,9 +2300,9 @@ export function createComputerUseServer(options = {}) {
         properties: {
           action: {
             type: 'string',
-            enum: ['status', 'start', 'stop', 'send_text', 'mute', 'unmute', 'dry_run'],
+            enum: ['status', 'start', 'stop', 'send_text', 'mute', 'unmute', 'set_talkback', 'dry_run'],
             default: 'status',
-            description: '"status" shows session state & recent transcripts; "start" launches real-time voice+video mode; "send_text" sends a text instruction into the live session; "mute"/"unmute" toggles mic; "stop" closes the session; "dry_run" validates local audio/video/SDK readiness without connecting.',
+            description: '"status" shows session state & recent transcripts; "start" launches real-time voice+video mode; "send_text" sends a text instruction into the live session; "mute"/"unmute" toggles mic; "set_talkback" switches spoken voice replies live ("full", "questions_only", or "off"); "stop" closes the session; "dry_run" validates local audio/video/SDK readiness without connecting.',
           },
           model: {
             type: 'string',
@@ -2271,6 +2353,26 @@ export function createComputerUseServer(options = {}) {
             default: true,
             description: 'Draw a subtle labeled 0..1000 cyan grid and magenta last-click crosshair on streamed Live video frames for visual click calibration.',
           },
+          talkbackMode: {
+            type: 'string',
+            enum: ['full', 'questions_only', 'off'],
+            default: 'full',
+            description: 'Spoken voice reply mode: "full" speaks normally, "questions_only" executes actions silently and speaks only when answering questions or errors, "off" mutes all spoken talkback.',
+          },
+          listenMode: {
+            type: 'string',
+            enum: ['smart_local', 'smart_cloud_lite', 'always_on'],
+            default: 'always_on',
+            description: '"smart_local" uses local VAD + faster-whisper + local Ollama intent classifier ($0 cloud tokens while idle or having side conversations, no wake word); "smart_cloud_lite" uses local VAD + Gemini 3.5 Flash-Lite gatekeeper for machines without Ollama; "always_on" streams mic & video continuously to Gemini 4 Live.',
+          },
+          ollamaModel: {
+            type: 'string',
+            description: 'Optional local Ollama model for smart_local intent gating (auto-selects fastest compact model like llama3.2:3b if omitted).',
+          },
+          whisperModel: {
+            type: 'string',
+            description: 'Optional faster-whisper model size for smart_local STT ("tiny", "base", "small"; default "base").',
+          },
           initialPrompt: {
             type: 'string',
             description: 'Optional initial instruction sent immediately once the Live session connects.',
@@ -2293,6 +2395,10 @@ export function createComputerUseServer(options = {}) {
               voice: args.voice,
               thinkingLevel: args.thinkingLevel,
               proactiveVideo: Boolean(args.proactiveVideo),
+              talkbackMode: args.talkbackMode,
+              listenMode: args.listenMode,
+              ollamaModel: args.ollamaModel,
+              whisperModel: args.whisperModel,
               fps: args.fps,
               displayIndex: args.displayIndex,
               enableAudio: args.enableAudio !== false,
@@ -2308,12 +2414,144 @@ export function createComputerUseServer(options = {}) {
           }
           if (act === 'send_text') {
             if (!args.text) throw new Error('Provide "text" when using live_session(action="send_text").');
-            return textResult(liveManager.sendText(args.text));
+            return textResult(await liveManager.sendText(args.text));
           }
           if (act === 'mute' || act === 'unmute') {
             return textResult(liveManager.setMuted(act === 'mute'));
           }
+          if (act === 'set_talkback') {
+            return textResult(liveManager.setTalkbackMode(args.talkbackMode || 'full'));
+          }
           throw new Error(`Unsupported live_session action: ${act}`);
+        }),
+    },
+    {
+      name: 'manage_automations',
+      description:
+        'Create, inspect, edit, approve, toggle, run, record, or delete reusable .mjs desktop workflow automations with optional triggers (app_opened, window_title, schedule, or manual). Newly drafted automations ALWAYS start as pending_approval and require explicit user approval before running or triggering.',
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      inputSchema: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: [
+              'list',
+              'get',
+              'create',
+              'update_code',
+              'approve',
+              'enable',
+              'disable',
+              'run',
+              'delete',
+              'start_recording',
+              'stop_recording',
+              'watcher_start',
+              'watcher_stop',
+              'bg_watcher_start',
+              'bg_watcher_stop',
+            ],
+            default: 'list',
+          },
+          id: { type: 'string', description: 'Automation id or name.' },
+          name: { type: 'string', description: 'Human-friendly automation name.' },
+          description: { type: 'string', description: 'Short summary of what the automation does.' },
+          instructions: { type: 'string', description: 'Natural-language workflow goal (used with recent action trace to synthesize clean .mjs code).' },
+          code: { type: 'string', description: 'Explicit or edited ESM .mjs code exporting default async function run(desktop, ctx).' },
+          useRecentTrace: { type: 'boolean', default: true },
+          trigger: {
+            type: 'object',
+            properties: {
+              type: { type: 'string', enum: ['app_opened', 'window_title', 'manual', 'schedule'] },
+              processName: { type: 'string' },
+              titleContains: { type: 'string' },
+              cooldownMs: { type: 'integer' },
+              intervalSec: { type: 'integer' },
+            },
+          },
+        },
+      },
+      handler: (args) =>
+        runReadOnly('manage_automations', args, async () => {
+          const act = String(args?.action || 'list').toLowerCase();
+          if (act === 'list') {
+            return textResult({ ...automations.getStatus(), backgroundWatcher: getBackgroundWatcherStatus() });
+          }
+          if (act === 'get') {
+            const item = automations.get(args.id);
+            if (!item) throw new Error(`Automation "${args.id}" not found.`);
+            return textResult({ ok: true, automation: item });
+          }
+          if (act === 'create') {
+            let apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '';
+            if (!apiKey) {
+              try {
+                const cfgPath = path.resolve(__mcpDir, '..', 'mcp_config.json');
+                if (fs.existsSync(cfgPath)) {
+                  const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+                  apiKey = cfg?.mcpServers?.desktop?.env?.GEMINI_API_KEY || '';
+                }
+              } catch {}
+            }
+            const created = await automations.create({
+              name: args.name,
+              description: args.description,
+              instructions: args.instructions,
+              trigger: args.trigger,
+              code: args.code,
+              useRecentTrace: args.useRecentTrace !== false,
+              apiKey,
+            });
+            return textResult({
+              ok: true,
+              automation: created,
+              message: `Drafted "${created.name}" (${created.id}) as pending_approval. Review the .mjs script and click Approve & Enable in the Control Center.`,
+            });
+          }
+          if (act === 'update_code') {
+            const updated = automations.updateCode(args.id, {
+              code: args.code,
+              name: args.name,
+              description: args.description,
+              trigger: args.trigger,
+            });
+            return textResult({ ok: true, automation: updated });
+          }
+          if (act === 'approve') {
+            const approved = automations.approve(args.id, { enable: true });
+            return textResult({ ok: true, automation: approved });
+          }
+          if (act === 'enable' || act === 'disable') {
+            const updated = automations.setEnabled(args.id, act === 'enable');
+            return textResult({ ok: true, automation: updated });
+          }
+          if (act === 'run') {
+            const res = await automations.run(args.id);
+            return textResult(res);
+          }
+          if (act === 'delete') {
+            return textResult(automations.remove(args.id));
+          }
+          if (act === 'start_recording') {
+            return textResult(await automations.startRecording());
+          }
+          if (act === 'stop_recording') {
+            return textResult(await automations.stopRecording());
+          }
+          if (act === 'watcher_start') {
+            return textResult(await automations.startWatcher());
+          }
+          if (act === 'watcher_stop') {
+            return textResult(automations.stopWatcher());
+          }
+          if (act === 'bg_watcher_start') {
+            return textResult({ ok: true, backgroundWatcher: startBackgroundWatcherProcess() });
+          }
+          if (act === 'bg_watcher_stop') {
+            return textResult({ ok: true, backgroundWatcher: stopBackgroundWatcherProcess() });
+          }
+          throw new Error(`Unsupported manage_automations action: ${act}`);
         }),
     },
     {
@@ -2356,6 +2594,7 @@ export function createComputerUseServer(options = {}) {
               'stop_live',
               'mute',
               'unmute',
+              'set_talkback',
               'send_text',
               'pause',
               'resume',
@@ -2363,6 +2602,19 @@ export function createComputerUseServer(options = {}) {
               'show_overlay',
               'hide_overlay',
               'dry_run',
+              'auto_create',
+              'auto_update_code',
+              'auto_approve',
+              'auto_enable',
+              'auto_disable',
+              'auto_run',
+              'auto_delete',
+              'auto_record_start',
+              'auto_record_stop',
+              'auto_watcher_start',
+              'auto_watcher_stop',
+              'auto_bg_watcher_start',
+              'auto_bg_watcher_stop',
             ],
             default: 'status',
           },
@@ -2372,8 +2624,17 @@ export function createComputerUseServer(options = {}) {
           showGrid: { type: 'boolean' },
           enableAudio: { type: 'boolean' },
           proactiveVideo: { type: 'boolean' },
+          talkbackMode: { type: 'string', enum: ['full', 'questions_only', 'off'] },
+          listenMode: { type: 'string', enum: ['smart_local', 'smart_cloud_lite', 'always_on'] },
+          ollamaModel: { type: 'string' },
+          whisperModel: { type: 'string' },
           initialPrompt: { type: 'string' },
           text: { type: 'string' },
+          automationId: { type: 'string' },
+          automationName: { type: 'string' },
+          instructions: { type: 'string' },
+          code: { type: 'string' },
+          trigger: { type: 'object' },
         },
       },
       handler: (args) =>
@@ -2386,25 +2647,37 @@ export function createComputerUseServer(options = {}) {
             if (typeof backend.overlayControl === 'function') {
               await backend.overlayControl({ action: 'resume', message: 'Starting Live…' }).catch(() => {});
             }
-            await liveManager.start({
+            const startedRes = await liveManager.start({
               voice: args.voice,
               thinkingLevel: args.thinkingLevel || 'minimal',
               viewScope: args.viewScope || 'auto',
               showGrid: args.showGrid !== false,
               enableAudio: args.enableAudio !== false,
               proactiveVideo: Boolean(args.proactiveVideo),
+              talkbackMode: args.talkbackMode,
+              listenMode: args.listenMode || 'always_on',
+              ollamaModel: args.ollamaModel,
+              whisperModel: args.whisperModel,
               initialPrompt: args.initialPrompt,
             });
-            notice = 'Gemini 4 Live session connected — speak naturally or click End to stop.';
+            notice = startedRes?.message || 'Gemini 4 Live session connected — speak naturally or click End to stop.';
           } else if (act === 'stop_live') {
             await liveManager.stop();
             notice = 'Gemini 4 Live session ended.';
           } else if (act === 'mute' || act === 'unmute') {
             liveManager.setMuted(act === 'mute');
             notice = act === 'mute' ? 'Microphone muted.' : 'Microphone unmuted.';
+          } else if (act === 'set_talkback') {
+            const res = liveManager.setTalkbackMode(args.talkbackMode || 'full');
+            notice =
+              res.talkbackMode === 'off'
+                ? 'Talkback OFF — executing silently.'
+                : res.talkbackMode === 'questions_only'
+                  ? 'Talkback set to Questions Only — silent on actions, speaks answers.'
+                  : 'Talkback set to Full Voice.';
           } else if (act === 'send_text') {
             if (!args.text) throw new Error('Enter a message to send to the Live session.');
-            liveManager.sendText(args.text);
+            await liveManager.sendText(args.text);
             notice = 'Sent steering instruction to Live session.';
           } else if (act === 'pause') {
             if (typeof backend.overlayControl === 'function') {
@@ -2440,7 +2713,78 @@ export function createComputerUseServer(options = {}) {
               dryRun: true,
             });
             const ad = dry?.ready?.audioDevices;
-            notice = `Setup OK — ${dry?.ready?.model || 'gemini-4-live'}, ${dry?.ready?.toolCount || 16} tools, ${ad?.inputCount ?? 0} mic(s), ${ad?.outputCount ?? 0} speaker(s).`;
+            notice = `Setup OK — ${dry?.ready?.model || 'gemini-4-live'}, ${dry?.ready?.toolCount || 20} tools, ${ad?.inputCount ?? 0} mic(s), ${ad?.outputCount ?? 0} speaker(s).`;
+          } else if (act === 'auto_create') {
+            let apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '';
+            if (!apiKey) {
+              try {
+                const cfgPath = path.resolve(__mcpDir, '..', 'mcp_config.json');
+                if (fs.existsSync(cfgPath)) {
+                  const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+                  apiKey = cfg?.mcpServers?.desktop?.env?.GEMINI_API_KEY || '';
+                }
+              } catch {}
+            }
+            const created = await automations.create({
+              name: args.automationName || '',
+              instructions: args.instructions || '',
+              trigger: args.trigger || {},
+              code: args.code || '',
+              useRecentTrace: true,
+              apiKey,
+            });
+            notice = `Drafted "${created.name}" — inspect its .mjs code below and click Approve & Enable when ready.`;
+          } else if (act === 'auto_update_code') {
+            const upd = automations.updateCode(args.automationId, {
+              code: args.code,
+              name: args.automationName,
+              trigger: args.trigger,
+            });
+            notice = `Saved updated code for "${upd.name}".`;
+          } else if (act === 'auto_approve') {
+            const app = automations.approve(args.automationId, { enable: true });
+            notice = `Approved and enabled "${app.name}".`;
+          } else if (act === 'auto_enable' || act === 'auto_disable') {
+            const upd = automations.setEnabled(args.automationId, act === 'auto_enable');
+            notice = `${upd.enabled ? 'Enabled' : 'Disabled'} automation "${upd.name}".`;
+          } else if (act === 'auto_run') {
+            const runRes = await automations.run(args.automationId);
+            notice = `Ran "${runRes.name}" in ${runRes.durationMs}ms.`;
+          } else if (act === 'auto_delete') {
+            const del = automations.remove(args.automationId);
+            notice = `Deleted automation "${del.name}".`;
+          } else if (act === 'auto_record_start') {
+            await automations.startRecording();
+            notice = 'Recording your desktop clicks — perform your workflow, then click Stop & Draft.';
+          } else if (act === 'auto_record_stop') {
+            const stopped = await automations.stopRecording();
+            const count = stopped.capturedSteps?.length || 0;
+            if (count > 0) {
+              const created = await automations.create({
+                name: args.automationName || '',
+                instructions: args.instructions || '',
+                steps: stopped.capturedSteps,
+                trigger: args.trigger || {},
+              });
+              notice = `Captured ${count} step(s) and drafted "${created.name}" — review & click Approve & Enable.`;
+            } else {
+              notice = 'Recording stopped (no clicks captured).';
+              noticeKind = 'warn';
+            }
+          } else if (act === 'auto_watcher_start') {
+            await automations.startWatcher();
+            notice = 'In-session trigger watcher active.';
+          } else if (act === 'auto_watcher_stop') {
+            automations.stopWatcher();
+            notice = 'In-session trigger watcher paused.';
+            noticeKind = 'warn';
+          } else if (act === 'auto_bg_watcher_start') {
+            const bg = startBackgroundWatcherProcess();
+            notice = `Background Windows trigger watcher started (PID ${bg.pid}) — runs even when Antigravity is closed.`;
+          } else if (act === 'auto_bg_watcher_stop') {
+            stopBackgroundWatcherProcess();
+            notice = 'Background Windows trigger watcher stopped.';
+            noticeKind = 'warn';
           } else if (act !== 'status') {
             throw new Error(`Unsupported control_center_action: ${act}`);
           }
@@ -2451,8 +2795,29 @@ export function createComputerUseServer(options = {}) {
     },
   ];
 
+  let cachedOllama = null;
+  let cachedOllamaTs = 0;
+
+  async function getCachedOllamaStatus() {
+    if (cachedOllama && Date.now() - cachedOllamaTs < 15000) {
+      return cachedOllama;
+    }
+    try {
+      cachedOllama = await detectOllamaStatus({
+        host: process.env.COMPUTER_USE_OLLAMA_HOST,
+        preferredModel: process.env.COMPUTER_USE_OLLAMA_MODEL || '',
+        timeoutMs: 900,
+      });
+    } catch {
+      cachedOllama = { available: false, models: [], selectedModel: '' };
+    }
+    cachedOllamaTs = Date.now();
+    return cachedOllama;
+  }
+
   async function buildControlCenterSnapshot(extra = {}) {
     const live = liveManager.getStatus();
+    const ollama = await getCachedOllamaStatus();
     let desktopStatus = null;
     try {
       if (typeof backend.getStatus === 'function') {
@@ -2470,6 +2835,11 @@ export function createComputerUseServer(options = {}) {
     return {
       ok: true,
       live,
+      ollama,
+      automations: {
+        ...automations.getStatus(),
+        backgroundWatcher: getBackgroundWatcherStatus(),
+      },
       overlay: overlay || { enabled: false, visible: false, userStopped: false, endRequested: false },
       desktop: desktopStatus
         ? {
@@ -2509,17 +2879,18 @@ export function createComputerUseServer(options = {}) {
 
   const server = new McpStdioServer({
     name: 'computer-use-desktop',
-    version: '1.3.5',
+    version: '2.0.0',
     instructions: SERVER_INSTRUCTIONS,
     tools,
     resources,
     onClose: async () => {
+      await automations.close().catch(() => {});
       await liveManager.close().catch(() => {});
       await backend.close();
     },
   });
 
-  return { server, backend, safety, captures, elements, liveManager };
+  return { server, backend, safety, captures, elements, liveManager, automations };
 }
 
 // Run directly when executed as the MCP stdio server entrypoint.

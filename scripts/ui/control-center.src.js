@@ -4,7 +4,7 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 
-const app = new App({ name: 'Computer Use Control Center', version: '1.3.0' }, {});
+const app = new App({ name: 'Computer Use Control Center', version: '2.0.0' }, {});
 
 const $ = (id) => document.getElementById(id);
 
@@ -16,6 +16,7 @@ const els = {
   pauseResumeBtn: $('pauseResumeBtn'),
   stopCompletelyBtn: $('stopCompletelyBtn'),
   overlayToggleBtn: $('overlayToggleBtn'),
+  ollamaBadge: $('ollamaBadge'),
   apiKeyBadge: $('apiKeyBadge'),
   liveStartStopBtn: $('liveStartStopBtn'),
   muteBtn: $('muteBtn'),
@@ -24,6 +25,8 @@ const els = {
   voiceSelect: $('voiceSelect'),
   viewSelect: $('viewSelect'),
   thinkingSelect: $('thinkingSelect'),
+  talkbackSelect: $('talkbackSelect'),
+  listenModeSelect: $('listenModeSelect'),
   audioCheck: $('audioCheck'),
   gridCheck: $('gridCheck'),
   proactiveCheck: $('proactiveCheck'),
@@ -38,12 +41,23 @@ const els = {
   feedMeta: $('feedMeta'),
   feedList: $('feedList'),
   chatActionsCard: $('chatActionsCard'),
+  watcherBadge: $('watcherBadge'),
+  bgWatcherBadge: $('bgWatcherBadge'),
+  recordWorkflowBtn: $('recordWorkflowBtn'),
+  watcherToggleBtn: $('watcherToggleBtn'),
+  bgWatcherToggleBtn: $('bgWatcherToggleBtn'),
+  autoDraftInput: $('autoDraftInput'),
+  autoDraftBtn: $('autoDraftBtn'),
+  autoList: $('autoList'),
 };
 
 let currentState = null;
 let busy = false;
 let pollInFlight = false;
 let pollTimer = null;
+let listenModeInitialized = false;
+let editingAutoId = null;
+let editingCodeDraft = '';
 
 function setBanner(kind, message) {
   if (!message) {
@@ -66,6 +80,10 @@ function setBusy(isBusy) {
     els.dryRunBtn,
     els.steerSendBtn,
     els.refreshBtn,
+    els.recordWorkflowBtn,
+    els.watcherToggleBtn,
+    els.bgWatcherToggleBtn,
+    els.autoDraftBtn,
   ];
   for (const btn of controls) {
     if (btn) btn.disabled = isBusy;
@@ -129,6 +147,19 @@ function renderFeed(events) {
       tag.classList.add('tool');
       tag.textContent = 'Live';
       text.textContent = `Connected to ${ev.model || 'gemini-4-live'}${ev.resumed ? ' (resumed)' : ''}`;
+    } else if (ev.event === 'ignored') {
+      row.classList.add('dim');
+      tag.classList.add('ignored');
+      tag.textContent = 'Ignored';
+      text.textContent = `"${ev.transcript || ''}" — ${ev.reason || 'side conversation'} (${ev.totalMs ?? 0}ms, $0 cloud)`;
+    } else if (ev.event === 'intent_accepted') {
+      tag.classList.add('intent');
+      tag.textContent = ev.intent === 'question' ? 'Question' : 'Action';
+      text.textContent = `"${ev.transcript || ''}" (${ev.provider || 'gate'}, ${ev.totalMs ?? 0}ms)`;
+    } else if (ev.event === 'standby') {
+      tag.classList.add('intent');
+      tag.textContent = 'Standby';
+      text.textContent = ev.message || 'Listening locally at $0 cloud cost.';
     } else if (ev.event === 'ended') {
       tag.textContent = 'Ended';
       text.textContent = ev.message || 'Live session ended.';
@@ -144,11 +175,187 @@ function renderFeed(events) {
   els.feedList.scrollTop = els.feedList.scrollHeight;
 }
 
+function formatTriggerLabel(tr) {
+  if (!tr) return 'Manual';
+  if (tr.type === 'app_opened') {
+    return `On App Open: ${tr.processName || tr.titleContains || 'any'}`;
+  }
+  if (tr.type === 'window_title') {
+    return `On Window: "${tr.titleContains || ''}"`;
+  }
+  if (tr.type === 'schedule' && tr.intervalSec) {
+    return `Every ${tr.intervalSec}s`;
+  }
+  return 'Manual Run';
+}
+
+function renderAutomations(autoState) {
+  if (!els.autoList) return;
+  const st = autoState || {};
+  const rec = st.recorder || {};
+  const bg = st.backgroundWatcher || {};
+
+  if (els.watcherBadge) {
+    els.watcherBadge.className = 'pill';
+    if (st.watcherActive) {
+      els.watcherBadge.classList.add('live');
+      els.watcherBadge.textContent = `Triggers: Watching (${st.enabledCount ?? 0})`;
+    } else {
+      els.watcherBadge.textContent = `Triggers: Paused (${st.enabledCount ?? 0})`;
+    }
+  }
+  if (els.bgWatcherBadge) {
+    els.bgWatcherBadge.className = 'pill';
+    if (bg.running) {
+      els.bgWatcherBadge.classList.add('active');
+      els.bgWatcherBadge.textContent = `BG Watcher: PID ${bg.pid}`;
+    } else {
+      els.bgWatcherBadge.textContent = 'BG Watcher: Off';
+    }
+  }
+  if (els.recordWorkflowBtn) {
+    els.recordWorkflowBtn.className = rec.recording ? 'danger' : '';
+    els.recordWorkflowBtn.textContent = rec.recording ? '⏹ Stop & Draft Workflow' : '⏺ Record My Actions';
+  }
+  if (els.watcherToggleBtn) {
+    els.watcherToggleBtn.textContent = st.watcherActive ? '⏸ Pause Trigger Watcher' : '⚡ Start Trigger Watcher';
+  }
+  if (els.bgWatcherToggleBtn) {
+    els.bgWatcherToggleBtn.textContent = bg.running ? '⏹ Stop Background Watcher' : '🖥 Enable Background Watcher';
+  }
+
+  // Avoid clobbering unsaved text while user is editing code inline
+  if (editingAutoId && document.activeElement?.classList?.contains('code-editor')) {
+    return;
+  }
+
+  const list = Array.isArray(st.automations) ? st.automations : [];
+  els.autoList.textContent = '';
+  if (list.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'feed-empty';
+    empty.textContent = 'No automations yet. Record a workflow, describe one above, or tell Gemini Live “automate what we just did”.';
+    els.autoList.appendChild(empty);
+    return;
+  }
+
+  for (const item of list) {
+    const card = document.createElement('div');
+    card.className = 'auto-item';
+
+    const head = document.createElement('div');
+    head.className = 'auto-head';
+
+    const left = document.createElement('div');
+    const title = document.createElement('div');
+    title.className = 'auto-name';
+    title.textContent = item.name || item.id;
+    const meta = document.createElement('div');
+    meta.className = 'auto-meta';
+    const runs = item.runCount ? ` • ${item.runCount} run(s)` : '';
+    meta.textContent = `${formatTriggerLabel(item.trigger)}${runs}${item.description ? ` — ${item.description}` : ''}`;
+    left.appendChild(title);
+    left.appendChild(meta);
+
+    const statusPill = document.createElement('span');
+    statusPill.className = 'pill';
+    if (item.status !== 'approved') {
+      statusPill.classList.add('paused');
+      statusPill.textContent = 'Pending Approval';
+    } else if (item.enabled) {
+      statusPill.classList.add('live');
+      statusPill.textContent = 'Active';
+    } else {
+      statusPill.textContent = 'Disabled';
+    }
+    head.appendChild(left);
+    head.appendChild(statusPill);
+    card.appendChild(head);
+
+    const acts = document.createElement('div');
+    acts.className = 'auto-actions';
+
+    if (item.status !== 'approved') {
+      const approveBtn = document.createElement('button');
+      approveBtn.className = 'success';
+      approveBtn.textContent = '✓ Approve & Enable';
+      approveBtn.addEventListener('click', () => runAction('auto_approve', { automationId: item.id }));
+      acts.appendChild(approveBtn);
+    } else {
+      const runBtn = document.createElement('button');
+      runBtn.className = 'primary';
+      runBtn.textContent = '▶ Run Now';
+      runBtn.addEventListener('click', () => runAction('auto_run', { automationId: item.id }));
+      acts.appendChild(runBtn);
+
+      const togBtn = document.createElement('button');
+      togBtn.textContent = item.enabled ? 'Disable' : 'Enable';
+      togBtn.addEventListener('click', () =>
+        runAction(item.enabled ? 'auto_disable' : 'auto_enable', { automationId: item.id }),
+      );
+      acts.appendChild(togBtn);
+    }
+
+    const codeBtn = document.createElement('button');
+    codeBtn.className = 'ghost';
+    const isEditing = editingAutoId === item.id;
+    codeBtn.textContent = isEditing ? 'Hide Code' : '</> Code';
+    codeBtn.addEventListener('click', () => {
+      if (editingAutoId === item.id) {
+        editingAutoId = null;
+        editingCodeDraft = '';
+      } else {
+        editingAutoId = item.id;
+        editingCodeDraft = item.code || '';
+      }
+      renderAutomations(currentState?.automations);
+    });
+    acts.appendChild(codeBtn);
+
+    const delBtn = document.createElement('button');
+    delBtn.className = 'ghost';
+    delBtn.textContent = '✕ Delete';
+    delBtn.addEventListener('click', () => {
+      if (editingAutoId === item.id) editingAutoId = null;
+      runAction('auto_delete', { automationId: item.id });
+    });
+    acts.appendChild(delBtn);
+    card.appendChild(acts);
+
+    if (isEditing) {
+      const ta = document.createElement('textarea');
+      ta.className = 'code-editor';
+      ta.value = editingCodeDraft || item.code || '';
+      ta.addEventListener('input', () => {
+        editingCodeDraft = ta.value;
+      });
+      card.appendChild(ta);
+
+      const saveRow = document.createElement('div');
+      saveRow.className = 'auto-actions';
+      const saveBtn = document.createElement('button');
+      saveBtn.className = 'primary';
+      saveBtn.textContent = 'Save .mjs Code';
+      saveBtn.addEventListener('click', () => {
+        const nextCode = ta.value;
+        editingAutoId = null;
+        editingCodeDraft = '';
+        runAction('auto_update_code', { automationId: item.id, code: nextCode });
+      });
+      saveRow.appendChild(saveBtn);
+      card.appendChild(saveRow);
+    }
+
+    els.autoList.appendChild(card);
+  }
+}
+
 function render(state) {
   if (!state || typeof state !== 'object') return;
   currentState = state;
 
   const live = state.live || {};
+  const ollama = state.ollama || {};
   const overlay = state.overlay || {};
   const desktop = state.desktop || {};
   const safety = state.safety || {};
@@ -161,8 +368,14 @@ function render(state) {
   // Header status pill
   els.statusPill.className = 'pill';
   if (isLive && !isPaused) {
-    els.statusPill.classList.add('live');
-    els.statusPillText.textContent = live.muted ? 'Live • Muted' : `Live • ${live.state || 'connected'}`;
+    els.statusPill.classList.add(live.state === 'standby' ? 'active' : 'live');
+    if (live.muted) {
+      els.statusPillText.textContent = 'Live • Muted';
+    } else if (live.state === 'standby') {
+      els.statusPillText.textContent = 'Standby • $0 Idle';
+    } else {
+      els.statusPillText.textContent = `Live • ${live.state || 'connected'}`;
+    }
   } else if (isPaused && isEnded) {
     els.statusPill.classList.add('stopped');
     els.statusPillText.textContent = 'Stopped Completely';
@@ -187,6 +400,25 @@ function render(state) {
 
   // Overlay show/hide button
   els.overlayToggleBtn.textContent = isOverlayVisible ? 'Hide Screen Frame' : 'Show Screen Frame';
+
+  // Local Ollama intent gatekeeper badge
+  if (els.ollamaBadge) {
+    els.ollamaBadge.className = 'pill';
+    if (ollama.available && ollama.selectedModel) {
+      els.ollamaBadge.classList.add('live');
+      els.ollamaBadge.textContent = `Local AI: ${ollama.selectedModel}`;
+    } else {
+      els.ollamaBadge.textContent = 'Local AI: Cloud Fallback';
+    }
+  }
+
+  // Default Ambient Listening to Smart Local once on initial open if Ollama is ready
+  if (!listenModeInitialized && els.listenModeSelect && !isLive) {
+    listenModeInitialized = true;
+    if (ollama.available && ollama.selectedModel) {
+      els.listenModeSelect.value = 'smart_local';
+    }
+  }
 
   // API key badge
   els.apiKeyBadge.className = 'pill';
@@ -213,9 +445,18 @@ function render(state) {
     els.steerWrap.classList.add('hidden');
   }
 
-  // Keep options editable when idle, disabled while live
-  for (const ctrl of [els.voiceSelect, els.viewSelect, els.thinkingSelect, els.audioCheck, els.gridCheck, els.proactiveCheck]) {
-    ctrl.disabled = isLive || busy;
+  // Keep setup-only options disabled while live, but keep talkbackSelect ALWAYS live-switchable!
+  for (const ctrl of [els.voiceSelect, els.viewSelect, els.thinkingSelect, els.listenModeSelect, els.audioCheck, els.gridCheck, els.proactiveCheck]) {
+    if (ctrl) ctrl.disabled = isLive || busy;
+  }
+  if (els.listenModeSelect && isLive && live.listenMode) {
+    els.listenModeSelect.value = live.listenMode;
+  }
+  if (els.talkbackSelect) {
+    els.talkbackSelect.disabled = busy;
+    if (live.talkbackMode && els.talkbackSelect.value !== live.talkbackMode) {
+      els.talkbackSelect.value = live.talkbackMode;
+    }
   }
 
   // Desktop info
@@ -236,10 +477,14 @@ function render(state) {
   els.kvSafety.textContent = guards.join(' • ');
 
   // Recent events feed
+  const gk = live.gatekeeper;
   els.feedMeta.textContent = isLive
-    ? `${live.config?.model || 'gemini-4-live'} • voice: ${live.config?.voice || 'default'}`
+    ? gk
+      ? `${gk.effectiveProvider} • ignored: ${gk.ignoredCount ?? 0} • accepted: ${gk.acceptedCount ?? 0}`
+      : `${live.config?.model || 'gemini-4-live'} • voice: ${live.config?.voice || 'default'}`
     : 'Idle';
   renderFeed(live.recentEvents);
+  renderAutomations(state.automations);
 
   if (state.notice) {
     setBanner(state.noticeKind || 'info', state.notice);
@@ -326,6 +571,8 @@ els.liveStartStopBtn.addEventListener('click', () => {
       voice: els.voiceSelect.value,
       viewScope: els.viewSelect.value,
       thinkingLevel: els.thinkingSelect.value,
+      talkbackMode: els.talkbackSelect?.value || 'full',
+      listenMode: els.listenModeSelect?.value || 'always_on',
       enableAudio: els.audioCheck.checked,
       showGrid: els.gridCheck.checked,
       proactiveVideo: els.proactiveCheck.checked,
@@ -337,6 +584,12 @@ els.muteBtn.addEventListener('click', () => {
   const isMuted = Boolean(currentState?.live?.muted);
   runAction(isMuted ? 'unmute' : 'mute');
 });
+
+if (els.talkbackSelect) {
+  els.talkbackSelect.addEventListener('change', () => {
+    runAction('set_talkback', { talkbackMode: els.talkbackSelect.value });
+  });
+}
 
 els.dryRunBtn.addEventListener('click', () => {
   runAction('dry_run', {
@@ -360,6 +613,46 @@ els.steerInput.addEventListener('keydown', (e) => {
     submitSteer();
   }
 });
+
+if (els.recordWorkflowBtn) {
+  els.recordWorkflowBtn.addEventListener('click', () => {
+    const isRec = Boolean(currentState?.automations?.recorder?.recording);
+    runAction(isRec ? 'auto_record_stop' : 'auto_record_start');
+  });
+}
+
+if (els.watcherToggleBtn) {
+  els.watcherToggleBtn.addEventListener('click', () => {
+    const active = Boolean(currentState?.automations?.watcherActive);
+    runAction(active ? 'auto_watcher_stop' : 'auto_watcher_start');
+  });
+}
+
+if (els.bgWatcherToggleBtn) {
+  els.bgWatcherToggleBtn.addEventListener('click', () => {
+    const running = Boolean(currentState?.automations?.backgroundWatcher?.running);
+    runAction(running ? 'auto_bg_watcher_stop' : 'auto_bg_watcher_start');
+  });
+}
+
+function submitAutoDraft() {
+  const txt = els.autoDraftInput?.value?.trim() || '';
+  if (!txt) return;
+  els.autoDraftInput.value = '';
+  runAction('auto_create', { instructions: txt });
+}
+
+if (els.autoDraftBtn) {
+  els.autoDraftBtn.addEventListener('click', submitAutoDraft);
+}
+if (els.autoDraftInput) {
+  els.autoDraftInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      submitAutoDraft();
+    }
+  });
+}
 
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) {

@@ -27,6 +27,10 @@ function parseArgs(argv) {
     enableAudio: true,
     viewScope: 'auto',
     showGrid: true,
+    talkbackMode: process.env.COMPUTER_USE_TALKBACK_MODE || 'full',
+    listenMode: process.env.COMPUTER_USE_LISTEN_MODE || 'always_on',
+    ollamaModel: process.env.COMPUTER_USE_OLLAMA_MODEL || '',
+    whisperModel: process.env.COMPUTER_USE_WHISPER_MODEL || 'base',
     initialPrompt: '',
     dryRun: false,
   };
@@ -40,6 +44,10 @@ function parseArgs(argv) {
     else if (a === '--voice' && argv[i + 1]) opts.voice = argv[++i];
     else if (a === '--thinking' && argv[i + 1]) opts.thinkingLevel = argv[++i];
     else if (a === '--view' && argv[i + 1]) opts.viewScope = argv[++i];
+    else if (a === '--talkback' && argv[i + 1]) opts.talkbackMode = argv[++i];
+    else if (a === '--listen' && argv[i + 1]) opts.listenMode = argv[++i];
+    else if (a === '--ollama-model' && argv[i + 1]) opts.ollamaModel = argv[++i];
+    else if (a === '--whisper-model' && argv[i + 1]) opts.whisperModel = argv[++i];
     else if (a === '--fps' && argv[i + 1]) opts.fps = Number(argv[++i]);
     else if (a === '--display' && argv[i + 1]) opts.displayIndex = Number(argv[++i]);
     else if (a === '--initial-prompt' && argv[i + 1]) opts.initialPrompt = argv[++i];
@@ -74,8 +82,14 @@ async function main() {
         console.log(`[Result] ${ev.name} -> ${ev.ok ? 'OK' : `BLOCKED/${ev.error}`} (${ev.durationMs}ms)`);
       } else if (ev.event === 'connected') {
         console.log(
-          `[LIVE] Connected to ${ev.model} (${ev.resumed ? 'resumed' : 'new session'}). Speak naturally or type commands (/mute, /unmute, /quit).`,
+          `[LIVE] Connected to ${ev.model} (${ev.resumed ? 'resumed' : 'new session'}). Speak naturally or type commands (/mute, /unmute, /talkback full|questions_only|off, /quit).`,
         );
+      } else if (ev.event === 'ignored') {
+        console.log(`[IGNORED] "${ev.transcript}" (${ev.reason}, ${ev.totalMs ?? 0}ms, $0 cloud)`);
+      } else if (ev.event === 'intent_accepted') {
+        console.log(`[INTENT:${String(ev.intent || '').toUpperCase()}] "${ev.transcript}" (${ev.provider}, ${ev.totalMs ?? 0}ms)`);
+      } else if (ev.event === 'standby') {
+        console.log(`[STANDBY] ${ev.message}`);
       } else if (ev.event === 'reconnecting' || ev.event === 'error' || ev.event === 'status') {
         console.log(`[${ev.event.toUpperCase()}] ${ev.message || JSON.stringify(ev)}`);
       } else if (ev.event === 'ended') {
@@ -117,8 +131,11 @@ async function main() {
         liveManager.setMuted(true);
       } else if (txt === '/unmute') {
         liveManager.setMuted(false);
+      } else if (txt.startsWith('/talkback')) {
+        const mode = txt.split(/\s+/)[1] || 'full';
+        liveManager.setTalkbackMode(mode);
       } else {
-        liveManager.sendText(txt);
+        Promise.resolve(liveManager.sendText(txt)).catch((e) => console.error(`[ERROR] ${e?.message || e}`));
       }
     });
   } catch (err) {
