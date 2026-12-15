@@ -2,7 +2,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { classifyUtteranceIntent } from './gemini-live-ws.mjs';
+import { classifyUtteranceIntent, detectReplyLanguage, resolveLanguageMeta } from './gemini-live-ws.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const LOCAL_STT_SCRIPT = path.resolve(__dirname, '..', 'live', 'local_stt.py');
@@ -567,6 +567,7 @@ function parseDecisionJson(rawText, fallbackTranscript = '') {
     };
   }
   const transcript = String(parsed.transcript ?? fallbackTranscript ?? '').trim();
+  const language = parsed.language ? String(parsed.language).trim().toLowerCase() : null;
   let intent = String(parsed.intent || 'ignore').trim().toLowerCase();
   if (!['action', 'question', 'ignore'].includes(intent)) {
     intent = parsed.addressed_to_ai ? (classifyUtteranceIntent(transcript) === 'question' ? 'question' : 'action') : 'ignore';
@@ -579,6 +580,7 @@ function parseDecisionJson(rawText, fallbackTranscript = '') {
     confidence: Math.round(confidence * 100) / 100,
     reason: String(parsed.reason || '').slice(0, 120),
     transcript,
+    ...(language ? { language } : {}),
   };
 }
 
@@ -598,6 +600,7 @@ export class IntentGatekeeper {
     apiKey = '',
     cloudGateModel = DEFAULT_CLOUD_GATE_MODEL,
     wakeWord = DEFAULT_WAKE_WORD,
+    language = 'auto',
     forceListenWindowMs = 15000,
     activeLatchMs = 20000,
     minConfidence = 0.52,
@@ -616,6 +619,8 @@ export class IntentGatekeeper {
     this.apiKey = apiKey;
     this.cloudGateModel = cloudGateModel || env.COMPUTER_USE_GATE_MODEL || DEFAULT_CLOUD_GATE_MODEL;
     this.wakeWord = wakeWord !== undefined && wakeWord !== null ? String(wakeWord).trim() : String(env.COMPUTER_USE_WAKE_WORD ?? DEFAULT_WAKE_WORD).trim();
+    this.preferredLanguage = resolveLanguageMeta(language || env.COMPUTER_USE_LANGUAGE || 'auto');
+    this.lastUserLanguage = this.preferredLanguage;
     this.forceListenWindowMs = Math.max(4000, Number(forceListenWindowMs) || 15000);
     this.forceListenUntilMs = 0;
     this.activeLatchMs = Math.max(3000, Number(activeLatchMs) || 20000);
@@ -851,7 +856,7 @@ export class IntentGatekeeper {
     try {
       const prompt = [
         GATEKEEPER_SYSTEM_PROMPT,
-        'Also include a "transcript" string field containing the verbatim spoken text (or "" if only noise/silence).',
+        'Also include "transcript" (verbatim spoken text, or "" if only noise/silence) and "language" (2-letter ISO-639-1 code of the spoken language, e.g. "en", "sv", "de").',
         '',
         this.#buildContextPrompt(null, { activeWindow, now }),
       ].join('\n');
@@ -906,9 +911,18 @@ export class IntentGatekeeper {
         this.ownsSttWorker = true;
       }
       try {
-        const stt = await this.sttWorker.transcribe(pcmBuffer);
+        const stt = await this.sttWorker.transcribe(pcmBuffer, {
+          language: this.preferredLanguage?.code || null,
+        });
         const transcript = String(stt?.text || '').trim();
         const norm = transcript.toLowerCase().replace(/[^\p{L}\p{N}\s.]/gu, '').trim();
+        const resolveTurnLang = (textForLang) =>
+          detectReplyLanguage(textForLang, {
+            sttLanguage: stt?.language || null,
+            sttLanguageProb: stt?.languageProb ?? null,
+            preferredLanguage: this.preferredLanguage,
+            fallbackLanguage: this.lastUserLanguage,
+          });
 
         // Filter empty audio or classic short Whisper noise hallucinations
         if (!transcript || transcript.length < 2 || (WHISPER_NOISE_HALLUCINATIONS.has(norm) && !this.isInActiveLatch(now) && !this.isWakeArmed(now))) {
@@ -949,6 +963,8 @@ export class IntentGatekeeper {
           this.clearWakeArmed();
           const inferred = classifyUtteranceIntent(wakeMatch.remainder);
           const wakeIntent = inferred === 'question' ? 'question' : 'action';
+          const langMeta = resolveTurnLang(wakeMatch.remainder);
+          if (langMeta) this.lastUserLanguage = langMeta;
           this.acceptedCount++;
           this.recordHistory('user', wakeMatch.remainder, wakeIntent, now);
           return {
@@ -959,6 +975,9 @@ export class IntentGatekeeper {
             confidence: 1.0,
             reason: `Forced via wake word "${this.wakeWord}"`,
             transcript: wakeMatch.remainder,
+            language: langMeta?.code || null,
+            languageName: langMeta?.name || null,
+            languageProb: stt?.languageProb ?? null,
             provider: `wake:${this.wakeWord}`,
             sttMs: stt?.durationMs ?? 0,
             classifyMs: 0,
@@ -971,6 +990,8 @@ export class IntentGatekeeper {
           this.clearWakeArmed();
           const inferred = classifyUtteranceIntent(transcript);
           const armedIntent = inferred === 'question' ? 'question' : 'action';
+          const langMeta = resolveTurnLang(transcript);
+          if (langMeta) this.lastUserLanguage = langMeta;
           this.acceptedCount++;
           this.recordHistory('user', transcript, armedIntent, now);
           return {
@@ -981,6 +1002,9 @@ export class IntentGatekeeper {
             confidence: 1.0,
             reason: `Forced by armed wake word "${this.wakeWord}"`,
             transcript,
+            language: langMeta?.code || null,
+            languageName: langMeta?.name || null,
+            languageProb: stt?.languageProb ?? null,
             provider: `wake-armed:${this.wakeWord}`,
             sttMs: stt?.durationMs ?? 0,
             classifyMs: 0,
@@ -989,8 +1013,12 @@ export class IntentGatekeeper {
         }
 
         const dec = await this.classifyTextWithOllama(transcript, { activeWindow, now });
+        const langMeta = resolveTurnLang(dec.transcript || transcript);
         result = {
           ...dec,
+          language: langMeta?.code || null,
+          languageName: langMeta?.name || null,
+          languageProb: stt?.languageProb ?? null,
           sttMs: stt?.durationMs ?? 0,
           totalMs: Date.now() - t0,
         };
@@ -1056,6 +1084,17 @@ export class IntentGatekeeper {
     }
 
     if (result.addressed_to_ai) {
+      const verifiedLang = detectReplyLanguage(result.transcript, {
+        sttLanguage: result.language || null,
+        sttLanguageProb: result.languageProb ?? null,
+        preferredLanguage: this.preferredLanguage,
+        fallbackLanguage: this.lastUserLanguage,
+      });
+      if (verifiedLang) {
+        result.language = verifiedLang.code;
+        result.languageName = verifiedLang.name;
+        this.lastUserLanguage = verifiedLang;
+      }
       this.acceptedCount++;
       this.recordHistory('user', result.transcript, result.intent, now);
     } else {

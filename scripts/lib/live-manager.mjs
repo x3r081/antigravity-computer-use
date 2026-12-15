@@ -172,6 +172,7 @@ export class LiveSessionManager {
     this.talkbackMode = normalizeTalkbackMode(env.COMPUTER_USE_TALKBACK_MODE || 'full');
     this.listenMode = normalizeListenMode(env.COMPUTER_USE_LISTEN_MODE || 'always_on');
     this.wakeWord = String(env.COMPUTER_USE_WAKE_WORD ?? DEFAULT_WAKE_WORD).trim();
+    this.language = String(env.COMPUTER_USE_LANGUAGE || 'auto').trim() || 'auto';
     this.gatekeeper = null;
     this.vad = null;
     this.gateQueue = Promise.resolve();
@@ -222,6 +223,7 @@ export class LiveSessionManager {
       talkbackMode: this.talkbackMode,
       listenMode: this.listenMode,
       wakeWord: this.wakeWord,
+      language: this.language,
       cloudConnected: Boolean(this.socket?.isOpen()),
       gatekeeper: this.gatekeeper ? this.gatekeeper.getStatus() : null,
       hasApiKey,
@@ -948,6 +950,7 @@ export class LiveSessionManager {
       thinkingLevel: cfg.thinkingLevel || 'minimal',
       proactiveVideo: Boolean(cfg.proactiveVideo),
       talkbackMode: this.talkbackMode,
+      language: this.language,
       onAudioOut: (pcm) => this.#playAudioOut(pcm),
       onInterrupted: () => this.#clearAudioOut(),
       onEvent: (ev) => this.#handleSocketEvent(ev),
@@ -1031,6 +1034,8 @@ export class LiveSessionManager {
       event: 'intent_accepted',
       transcript: decision.transcript,
       intent: decision.intent,
+      language: decision.language || null,
+      languageName: decision.languageName || null,
       confidence: decision.confidence,
       reason: decision.reason,
       provider: decision.provider,
@@ -1045,7 +1050,12 @@ export class LiveSessionManager {
     if (!this.frameTimer) {
       this.#startFrameLoop(this.config?.fps ?? 1.0, { skipInitial: true });
     }
-    sock.sendText(decision.transcript, { intent: decision.intent });
+    sock.sendText(decision.transcript, {
+      intent: decision.intent,
+      language: decision.language
+        ? { code: decision.language, name: decision.languageName, prob: decision.languageProb }
+        : null,
+    });
     this.#scheduleCloudSleep();
   }
 
@@ -1081,6 +1091,7 @@ export class LiveSessionManager {
       opts.wakeWord !== undefined && opts.wakeWord !== null
         ? String(opts.wakeWord).trim()
         : String(this.wakeWord ?? this.env.COMPUTER_USE_WAKE_WORD ?? DEFAULT_WAKE_WORD).trim();
+    const language = String(opts.language ?? this.env.COMPUTER_USE_LANGUAGE ?? 'auto').trim() || 'auto';
 
     this.recentEvents = [];
     this.lastError = null;
@@ -1088,6 +1099,7 @@ export class LiveSessionManager {
     this.talkbackMode = talkbackMode;
     this.listenMode = listenMode;
     this.wakeWord = wakeWord;
+    this.language = language;
     this.framesSent = 0;
     this.aiAudioEndMs = 0;
     this.aiSpeakingUntilMs = 0;
@@ -1113,6 +1125,7 @@ export class LiveSessionManager {
       talkbackMode,
       listenMode,
       wakeWord,
+      language,
       ollamaModel: opts.ollamaModel || this.env.COMPUTER_USE_OLLAMA_MODEL || '',
       whisperModel: opts.whisperModel || this.env.COMPUTER_USE_WHISPER_MODEL || 'base',
       activeLatchMs: Number(opts.activeLatchMs || this.env.COMPUTER_USE_ACTIVE_LATCH_MS || 20000),
@@ -1130,6 +1143,7 @@ export class LiveSessionManager {
       thinkingLevel,
       proactiveVideo: Boolean(opts.proactiveVideo),
       talkbackMode,
+      language,
     });
     const toolCount = setupPreview.setup.tools[0].functionDeclarations.length;
 
@@ -1216,6 +1230,7 @@ export class LiveSessionManager {
         ollamaModel: this.config.ollamaModel,
         whisperModel: this.config.whisperModel,
         wakeWord,
+        language,
         apiKey: resolvedKey.value,
         activeLatchMs: this.config.activeLatchMs,
         env: this.env,

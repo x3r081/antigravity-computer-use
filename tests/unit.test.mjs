@@ -22,7 +22,9 @@ import {
   GeminiLiveSocket,
   buildLiveSetupMessage,
   classifyUtteranceIntent,
+  detectReplyLanguage,
   normalizeTalkbackMode,
+  resolveLanguageMeta,
 } from '../scripts/lib/gemini-live-ws.mjs';
 import {
   IntentGatekeeper,
@@ -2102,4 +2104,134 @@ test('click_by_name(value) resolves table headers and form labels to actual edit
     inp.end();
     fs.rmSync(tmpData, { recursive: true, force: true });
   }
+});
+
+// =============================================================================
+// 19. Automatic Per-Turn Language Matching (No OS/Screen Language Drift)
+// =============================================================================
+test('automatic per-turn language matching mirrors user spoken language and prevents screen-locale drift', async () => {
+  // 1. resolveLanguageMeta normalizes codes & names and treats "auto" as dynamic
+  assert.equal(resolveLanguageMeta('auto'), null);
+  assert.deepEqual(resolveLanguageMeta('en-US'), { code: 'en', name: 'English' });
+  assert.deepEqual(resolveLanguageMeta('sv'), { code: 'sv', name: 'Swedish' });
+  assert.deepEqual(resolveLanguageMeta('German'), { code: 'de', name: 'German' });
+
+  // 2. English utterances override shaky Swedish Whisper guesses on accented English
+  assert.deepEqual(
+    detectReplyLanguage('Add a product', { sttLanguage: 'sv', sttLanguageProb: 0.58 }),
+    { code: 'en', name: 'English' },
+  );
+  assert.deepEqual(
+    detectReplyLanguage('Change quantity to 3', { sttLanguage: 'sv', sttLanguageProb: 0.62 }),
+    { code: 'en', name: 'English' },
+  );
+  // English quoting a Swedish proper name with å/ö still resolves to English
+  assert.deepEqual(
+    detectReplyLanguage('Change customer to Åke Ström', { sttLanguage: 'sv', sttLanguageProb: 0.65 }),
+    { code: 'en', name: 'English' },
+  );
+
+  // 3. Swedish utterances (even when quoting English UI button labels!) resolve to Swedish
+  assert.deepEqual(
+    detectReplyLanguage('Klicka på Add a product', { sttLanguage: 'sv', sttLanguageProb: 0.85 }),
+    { code: 'sv', name: 'Swedish' },
+  );
+  assert.deepEqual(
+    detectReplyLanguage('Vad står det i totalen?', { sttLanguage: 'sv', sttLanguageProb: 0.96 }),
+    { code: 'sv', name: 'Swedish' },
+  );
+
+  // 4. Other languages (e.g. German with ö/ü) remain intact via STT language
+  assert.deepEqual(
+    detectReplyLanguage('Öffne den Taschenrechner bitte', { sttLanguage: 'de', sttLanguageProb: 0.96 }),
+    { code: 'de', name: 'German' },
+  );
+
+  // 5. Numeric / neutral follow-ups inherit prior turn language
+  assert.deepEqual(
+    detectReplyLanguage('3', { sttLanguage: 'sv', sttLanguageProb: 0.45, fallbackLanguage: 'en' }),
+    { code: 'en', name: 'English' },
+  );
+
+  // 6. Explicit pinned override works when requested
+  assert.deepEqual(
+    detectReplyLanguage('Öppna kalkylatorn', { preferredLanguage: 'en' }),
+    { code: 'en', name: 'English' },
+  );
+
+  // 7. System prompt includes strict language-matching rule by default
+  const setupAuto = buildLiveSetupMessage({ language: 'auto' });
+  const sysText = setupAuto.setup.systemInstruction.parts[0].text;
+  assert.ok(sysText.includes('LANGUAGE MATCHING (STRICT)'));
+  assert.ok(sysText.includes('NEVER switch languages because of on-screen text'));
+
+  // 8. GeminiLiveSocket tags wire text per turn, stamps replyLanguage into toolResponse, and switches mid-session!
+  const sent = [];
+  const sock = new GeminiLiveSocket({ apiKey: 'test-key', language: 'auto' });
+  sock.setupDone = true;
+  sock.ws = { readyState: WebSocket.OPEN, send: (raw) => sent.push(JSON.parse(raw)) };
+
+  // Turn 1 (English command while viewing Swedish screen / inspect_ui)
+  sock.sendText('Add a product', { intent: 'action', language: { code: 'sv', prob: 0.55 } });
+  assert.equal(sent[0].realtimeInput.text, '[Reply in English] Add a product');
+  sock.sendToolResponses([{ id: 'c1', name: 'inspect_ui', response: { ok: true, elements: [{ name: 'Stäng' }] } }]);
+  assert.equal(sent[1].toolResponse.functionResponses[0].response.replyLanguage, 'English');
+  sock.handleServerMessage({ serverContent: { turnComplete: true } });
+
+  // Turn 2 (Numeric follow-up inherits English!)
+  sock.sendText('3', { intent: 'action' });
+  assert.equal(sent[2].realtimeInput.text, '[Reply in English] 3');
+  sock.handleServerMessage({ serverContent: { turnComplete: true } });
+
+  // Turn 3 (User switches to Swedish -> immediately switches to Swedish!)
+  sock.sendText('Vad blev totalsumman?', { intent: 'question', language: { code: 'sv', prob: 0.95 } });
+  assert.equal(sent[3].realtimeInput.text, '[Reply in Swedish] Vad blev totalsumman?');
+  sock.sendToolResponses([{ id: 'c2', name: 'inspect_ui', response: { ok: true } }]);
+  assert.equal(sent[4].toolResponse.functionResponses[0].response.replyLanguage, 'Swedish');
+  sock.handleServerMessage({ serverContent: { turnComplete: true } });
+
+  // Turn 4 (Always-on mode inputTranscription detects English -> stamps replyLanguage on toolResponse!)
+  sock.handleServerMessage({ serverContent: { inputTranscription: { text: 'Please confirm this order' } } });
+  sock.sendToolResponses([{ id: 'c3', name: 'click_by_name', response: { ok: true } }]);
+  assert.equal(sent[5].toolResponse.functionResponses[0].response.replyLanguage, 'English');
+
+  // 9. IntentGatekeeper propagates verified language on wake-word & Ollama turns
+  const gateStt = [
+    { ok: true, text: 'Nova, add a product', language: 'sv', languageProb: 0.56, durationMs: 30 },
+    { ok: true, text: 'Öppna kalkylatorn', language: 'sv', languageProb: 0.95, durationMs: 30 },
+  ];
+  let gIdx = 0;
+  const gate = new IntentGatekeeper({
+    mode: 'smart_local',
+    wakeWord: 'Nova',
+    sttWorker: {
+      isReady: () => true,
+      readyInfo: { ready: true, model: 'base', device: 'cuda' },
+      async ensureStarted() { return this.readyInfo; },
+      async transcribe() { return gateStt[gIdx++]; },
+      async close() {},
+    },
+    fetchImpl: async (url) => {
+      if (String(url).endsWith('/api/tags')) {
+        return { ok: true, async json() { return { models: [{ name: 'llama3.2:3b', size: 2e9 }] }; } };
+      }
+      return {
+        ok: true,
+        async json() {
+          return { message: { content: '{"addressed_to_ai":true,"intent":"action","confidence":0.95,"reason":"Open app"}' } };
+        },
+      };
+    },
+  });
+  await gate.initialize();
+  const fakePcm = Buffer.alloc(6400);
+  const g1 = await gate.evaluateAudioUtterance(fakePcm);
+  assert.equal(g1.addressed_to_ai, true);
+  assert.equal(g1.language, 'en', 'Mis-tagged Swedish Whisper result on English command must resolve to en');
+  assert.equal(g1.languageName, 'English');
+
+  const g2 = await gate.evaluateAudioUtterance(fakePcm);
+  assert.equal(g2.addressed_to_ai, true);
+  assert.equal(g2.language, 'sv');
+  assert.equal(g2.languageName, 'Swedish');
 });

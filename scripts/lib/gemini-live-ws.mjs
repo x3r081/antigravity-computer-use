@@ -23,6 +23,183 @@ export function normalizeTalkbackMode(mode) {
   return 'full';
 }
 
+const LANGUAGE_FALLBACK_NAMES = {
+  en: 'English',
+  sv: 'Swedish',
+  no: 'Norwegian',
+  nb: 'Norwegian',
+  nn: 'Norwegian',
+  da: 'Danish',
+  fi: 'Finnish',
+  de: 'German',
+  fr: 'French',
+  es: 'Spanish',
+  it: 'Italian',
+  pt: 'Portuguese',
+  nl: 'Dutch',
+  pl: 'Polish',
+  tr: 'Turkish',
+  ru: 'Russian',
+  uk: 'Ukrainian',
+  ja: 'Japanese',
+  ko: 'Korean',
+  zh: 'Chinese',
+  ar: 'Arabic',
+  hi: 'Hindi',
+};
+
+const LANGUAGE_NAME_TO_CODE = Object.fromEntries(
+  Object.entries(LANGUAGE_FALLBACK_NAMES).map(([code, name]) => [name.toLowerCase(), code === 'nb' || code === 'nn' ? 'no' : code]),
+);
+
+let _langDisplayNames = null;
+function getLangDisplayNames() {
+  if (_langDisplayNames !== null) return _langDisplayNames;
+  try {
+    _langDisplayNames = new Intl.DisplayNames(['en'], { type: 'language' });
+  } catch {
+    _langDisplayNames = false;
+  }
+  return _langDisplayNames;
+}
+
+/**
+ * Normalize an ISO-639-1 language code (e.g. "en", "en-US", "sv") or English language name
+ * (e.g. "English", "Swedish") into `{ code, name }`, or `null` for `"auto"` / empty / invalid.
+ */
+export function resolveLanguageMeta(input) {
+  if (!input) return null;
+  if (typeof input === 'object' && input.code) {
+    return resolveLanguageMeta(input.code);
+  }
+  const raw = String(input).trim().toLowerCase();
+  if (!raw || raw === 'auto' || raw === 'default' || raw === 'match' || raw === 'same') {
+    return null;
+  }
+  let code = LANGUAGE_NAME_TO_CODE[raw] || raw.split(/[-_]/)[0];
+  if (code === 'nb' || code === 'nn') code = 'no';
+  if (!/^[a-z]{2,3}$/.test(code)) return null;
+
+  let name = LANGUAGE_FALLBACK_NAMES[code] || '';
+  if (!name) {
+    const dn = getLangDisplayNames();
+    if (dn) {
+      try {
+        const resolved = dn.of(code);
+        if (resolved && resolved.toLowerCase() !== code) {
+          name = resolved;
+        }
+      } catch {}
+    }
+  }
+  if (!name) return null;
+  return { code, name };
+}
+
+const NEUTRAL_SHORT_TOKENS = new Set(['ok', 'okay', 'hmm', 'hm', 'uh', 'um', 'mm', 'ah', 'oh', 'nova']);
+
+const STRONG_ENGLISH_WORDS = new Set([
+  'the', 'this', 'that', 'these', 'those', 'what', 'whats', 'which', 'where', 'when', 'why', 'how', 'who',
+  'please', 'could', 'would', 'should', 'can', 'you', 'your', 'my', 'me', 'help', 'create', 'change', 'open',
+  'close', 'click', 'type', 'write', 'add', 'remove', 'delete', 'save', 'search', 'find', 'show', 'tell',
+  'read', 'explain', 'make', 'set', 'put', 'get', 'go', 'back', 'next', 'product', 'sales', 'customer',
+  'quantity', 'price', 'invoice', 'window', 'file', 'font', 'size', 'draw', 'circle', 'square', 'select',
+  'copy', 'paste', 'undo', 'redo', 'scroll', 'down', 'up', 'left', 'right', 'yes', 'no', 'thank', 'thanks',
+  'with', 'from', 'into', 'for', 'to', 'is', 'are', 'do', 'does', 'not', 'it', 'there', 'here', 'all', 'new',
+  'edit', 'confirm', 'submit', 'cancel', 'wait', 'stop', 'mute', 'unmute', 'automate', 'every', 'time',
+  'increase', 'decrease', 'bigger', 'smaller', 'speak', 'talk', 'reply', 'english', 'question', 'answer',
+]);
+
+const STRONG_SWEDISH_WORDS = new Set([
+  'jag', 'du', 'han', 'hon', 'vi', 'ni', 'dom', 'mig', 'dig', 'oss', 'min', 'mitt', 'mina', 'din', 'ditt',
+  'dina', 'vad', 'varför', 'hur', 'vem', 'var', 'när', 'vilken', 'vilket', 'vilka', 'kan', 'skulle', 'kunna',
+  'hjälp', 'hjälpa', 'skapa', 'ändra', 'öppna', 'stäng', 'stänga', 'klicka', 'tryck', 'skriv', 'skriva',
+  'lägg', 'bort', 'spara', 'sök', 'söka', 'hitta', 'visa', 'berätta', 'läs', 'förklara', 'gör', 'göra',
+  'sätt', 'gå', 'tillbaka', 'nästa', 'produkt', 'säljorder', 'kund', 'antal', 'pris', 'faktura', 'fönster',
+  'fil', 'teckenstorlek', 'rita', 'cirkel', 'markera', 'kopiera', 'klistra', 'ångra', 'skrolla', 'ner', 'upp',
+  'vänster', 'höger', 'ja', 'nej', 'tack', 'och', 'att', 'det', 'den', 'ett', 'på', 'för', 'med', 'till',
+  'från', 'av', 'som', 'är', 'inte', 'har', 'här', 'där', 'alla', 'ny', 'nytt', 'nya', 'redigera', 'bekräfta',
+  'skicka', 'avbryt', 'vänta', 'stoppa', 'snälla', 'svenska', 'svara', 'fråga', 'större', 'mindre',
+]);
+
+const NON_SWEDISH_DIACRITIC_LANGS = new Set(['de', 'fi', 'tr', 'hu', 'et', 'is', 'da', 'no', 'nb', 'nn']);
+
+/**
+ * Determine which language Nova should reply in for a given user utterance.
+ *
+ * - Default mode (`preferredLanguage = 'auto'`): mirrors the user's spoken language per turn
+ *   (combining Whisper/cloud STT language + fast lexical verification so accented short English
+ *   utterances aren't misclassified as Swedish, while Swedish commands quoting English UI labels
+ *   still resolve to Swedish).
+ * - Numeric / neutral follow-ups ("3", "16", "ok") inherit `fallbackLanguage` from the prior turn.
+ */
+export function detectReplyLanguage(
+  text,
+  { sttLanguage = null, sttLanguageProb = null, preferredLanguage = 'auto', fallbackLanguage = null } = {},
+) {
+  const pinned = resolveLanguageMeta(preferredLanguage);
+  if (pinned) return pinned;
+
+  const fallback = resolveLanguageMeta(fallbackLanguage);
+  const sttMeta = resolveLanguageMeta(sttLanguage);
+  const sttProb = sttLanguageProb === null || sttLanguageProb === undefined ? null : Number(sttLanguageProb);
+  const raw = String(text || '').trim();
+
+  if (!raw) {
+    return sttMeta && (sttProb === null || sttProb >= 0.65) ? sttMeta : fallback;
+  }
+
+  // Non-Latin script signals (always unambiguous regardless of OS locale)
+  if (/[\u3040-\u30ff]/.test(raw)) return resolveLanguageMeta('ja');
+  if (/[\uac00-\ud7af]/.test(raw)) return resolveLanguageMeta('ko');
+  if (/[\u4e00-\u9fff]/.test(raw)) return sttMeta?.code === 'ja' ? sttMeta : resolveLanguageMeta('zh');
+  if (/[\u0600-\u06ff]/.test(raw)) return resolveLanguageMeta('ar');
+  if (/[\u0900-\u097f]/.test(raw)) return resolveLanguageMeta('hi');
+  if (/[\u0400-\u04ff]/.test(raw)) return sttMeta && ['ru', 'uk', 'bg', 'sr'].includes(sttMeta.code) ? sttMeta : resolveLanguageMeta('ru');
+
+  const tokens = (raw.toLowerCase().replace(/['’]/g, '').match(/\p{L}+/gu) || []);
+  const meaningfulTokens = tokens.filter((t) => !NEUTRAL_SHORT_TOKENS.has(t));
+  if (meaningfulTokens.length === 0) {
+    // Pure numbers/punctuation ("3", "16", "ok") — preserve prior turn's language!
+    return fallback || (sttMeta && (sttProb === null || sttProb >= 0.75) ? sttMeta : null);
+  }
+
+  let enScore = 0;
+  let svScore = 0;
+  for (let i = 0; i < meaningfulTokens.length; i++) {
+    const tok = meaningfulTokens[i];
+    const weight = i === 0 ? 1.5 : 1;
+    if (STRONG_ENGLISH_WORDS.has(tok)) enScore += weight;
+    if (STRONG_SWEDISH_WORDS.has(tok)) svScore += weight;
+  }
+
+  // Swedish diacritic boost (only when STT didn't confidently identify another umlaut language like German/Finnish)
+  const highConfOtherDiacritic =
+    sttMeta && NON_SWEDISH_DIACRITIC_LANGS.has(sttMeta.code) && (sttProb === null || sttProb >= 0.65);
+  if (!highConfOtherDiacritic && /[åäö]/i.test(raw) && !/[üßøæ]/i.test(raw)) {
+    svScore += 1.5;
+  }
+
+  if (svScore >= 1 && svScore > enScore) {
+    return resolveLanguageMeta('sv');
+  }
+  if (enScore >= 1 && enScore > svScore) {
+    return resolveLanguageMeta('en');
+  }
+
+  // Tie-break or other languages (German, French, Spanish, Norwegian, etc.): trust STT language when confident
+  if (sttMeta && (sttProb === null || sttProb >= 0.6)) {
+    return sttMeta;
+  }
+  if (fallback) {
+    return fallback;
+  }
+  if (sttMeta && (sttProb === null || sttProb >= 0.4)) {
+    return sttMeta;
+  }
+  return null;
+}
+
 /**
  * Lightweight bilingual (English + Swedish) heuristic distinguishing pure questions
  * (where the user expects a spoken answer, e.g. "What's 9 times 8?", "What error is on screen?",
@@ -399,7 +576,15 @@ export function buildTalkbackInstruction(talkbackMode = 'full') {
   return '6. NO REPETITION & CONCISE SPEECH: Never repeat an acknowledgment, status update, or completion sentence you already spoke. Stay silent during intermediate steps in a multi-step workflow and speak ONE brief, verified confirmation only after the task is visibly complete. Use `annotate_screen` to highlight elements visually when guiding the user.';
 }
 
-export function buildLiveSystemInstruction(width = 1920, height = 1080, { talkbackMode = 'full' } = {}) {
+export function buildLanguageInstruction(language = 'auto') {
+  const pinned = resolveLanguageMeta(language);
+  if (pinned) {
+    return `7. LANGUAGE (PINNED): Always speak and reply strictly in ${pinned.name}, regardless of on-screen text, emails, customer names, or OS/app UI language. Never read bracketed directives like [Reply in ${pinned.name}] aloud.`;
+  }
+  return '7. LANGUAGE MATCHING (STRICT): Always speak and reply in the EXACT SAME language as the user\'s latest spoken request or question — NEVER switch languages because of on-screen text, emails, person/customer names, window titles, browser menus, or OS/app UI language (e.g. if the user asks in English while viewing Swedish emails, Swedish names, or a Swedish Windows/ERP interface, reply strictly in English; if the user asks in Swedish on an English app, reply strictly in Swedish). Switch languages immediately whenever the user switches. If a user message begins with a directive like [Reply in English] or a tool response contains `replyLanguage`, obey that language strictly and NEVER read the bracketed tag aloud.';
+}
+
+export function buildLiveSystemInstruction(width = 1920, height = 1080, { talkbackMode = 'full', language = 'auto' } = {}) {
   return [
     'You are Nova (Antigravity Computer Use Live) — a fast, accurate, collaborative real-time desktop & web-app co-pilot. You continuously see the user\'s active screen as a live video stream overlaid with a labeled cyan 0..1000 coordinate grid, and interact with the user in real time.',
     '',
@@ -411,8 +596,9 @@ export function buildLiveSystemInstruction(width = 1920, height = 1080, { talkba
     '4. NEVER GUESS NUMERIC `hwnd` HANDLES: Omit `hwnd` in `inspect_ui` to inspect the active foreground window immediately, or copy exact hex handles from `list_windows`.',
     '5. SMART VIEW ZOOM: On ultrawide displays, the stream automatically zooms into the active window for crisp accuracy. Call `set_view(scope="display")` if you need to see the whole monitor or taskbar, and `set_view(scope="auto")` to zoom back in.',
     buildTalkbackInstruction(talkbackMode),
-    '7. WORKFLOW AUTOMATIONS: When the user asks to automate what you just did (e.g. "every time I open Word, do this"), call `create_automation(...)` with clear instructions + trigger processName. It generates an editable `.mjs` script in pending_approval state; tell the user briefly to review & click Approve in the Control Center.',
-    '8. SAFETY FIRST: Pause and ask the user verbally before destructive or externally visible actions (deleting files, sending messages/emails, submitting payments, changing security settings, or touching password managers/credential prompts). If any tool returns USER_STOPPED, FAILSAFE_TRIGGERED, USER_ACTIVE, WINDOW_FOCUS_CHANGED, or PROTECTED_WINDOW, stop immediately and tell the user briefly.',
+    buildLanguageInstruction(language),
+    '8. WORKFLOW AUTOMATIONS: When the user asks to automate what you just did (e.g. "every time I open Word, do this"), call `create_automation(...)` with clear instructions + trigger processName. It generates an editable `.mjs` script in pending_approval state; tell the user briefly to review & click Approve in the Control Center.',
+    '9. SAFETY FIRST: Pause and ask the user verbally before destructive or externally visible actions (deleting files, sending messages/emails, submitting payments, changing security settings, or touching password managers/credential prompts). If any tool returns USER_STOPPED, FAILSAFE_TRIGGERED, USER_ACTIVE, WINDOW_FOCUS_CHANGED, or PROTECTED_WINDOW, stop immediately and tell the user briefly.',
   ].join('\n');
 }
 
@@ -424,6 +610,7 @@ export function buildLiveSetupMessage({
   thinkingLevel = 'minimal',
   proactiveVideo = false,
   talkbackMode = 'full',
+  language = 'auto',
   resumptionHandle = null,
 } = {}) {
   const modelName = model.startsWith('models/') ? model : `models/${model}`;
@@ -457,7 +644,7 @@ export function buildLiveSetupMessage({
     model: modelName,
     generationConfig,
     systemInstruction: {
-      parts: [{ text: buildLiveSystemInstruction(width, height, { talkbackMode }) }],
+      parts: [{ text: buildLiveSystemInstruction(width, height, { talkbackMode, language }) }],
     },
     tools: [{ functionDeclarations: buildLiveToolDeclarations({ behavior: toolBehavior }) }],
     inputAudioTranscription: {},
@@ -485,6 +672,7 @@ export class GeminiLiveSocket {
     thinkingLevel = 'minimal',
     proactiveVideo = false,
     talkbackMode = 'full',
+    language = 'auto',
     onEvent = null,
     onAudioOut = null,
     onInterrupted = null,
@@ -497,6 +685,9 @@ export class GeminiLiveSocket {
     this.thinkingLevel = thinkingLevel;
     this.proactiveVideo = Boolean(proactiveVideo);
     this.talkbackMode = normalizeTalkbackMode(talkbackMode);
+    this.preferredLanguage = resolveLanguageMeta(language);
+    this.currentTurnLanguage = null;
+    this.lastUserLanguage = this.preferredLanguage;
     this.onEvent = onEvent;
     this.onAudioOut = onAudioOut;
     this.onInterrupted = onInterrupted;
@@ -524,7 +715,12 @@ export class GeminiLiveSocket {
       this.onInterrupted();
     }
     if (changed && this.isOpen()) {
-      this.updateSystemInstruction(buildLiveSystemInstruction(this.width, this.height, { talkbackMode: next }));
+      this.updateSystemInstruction(
+        buildLiveSystemInstruction(this.width, this.height, {
+          talkbackMode: next,
+          language: this.preferredLanguage?.code || 'auto',
+        }),
+      );
     }
     return this.talkbackMode;
   }
@@ -631,6 +827,7 @@ export class GeminiLiveSocket {
           thinkingLevel: this.thinkingLevel,
           proactiveVideo: this.proactiveVideo,
           talkbackMode: this.talkbackMode,
+          language: this.preferredLanguage?.code || 'auto',
           resumptionHandle: this.resumptionHandle,
         });
         ws.send(JSON.stringify(setupMsg));
@@ -750,11 +947,20 @@ export class GeminiLiveSocket {
         this.userTurnSeq++;
         this.suppressCurrentTurnAudio = false;
         this.transcripts.push('user', sc.inputTranscription.text);
+        const uttBuf = this.transcripts.buffers.user;
         if (!this.explicitTurnIntent) {
-          const inferred = classifyUtteranceIntent(this.transcripts.buffers.user);
+          const inferred = classifyUtteranceIntent(uttBuf);
           if (inferred !== 'unknown') {
             this.currentTurnIntent = inferred;
           }
+        }
+        const detected = detectReplyLanguage(uttBuf, {
+          preferredLanguage: this.preferredLanguage,
+          fallbackLanguage: this.lastUserLanguage,
+        });
+        if (detected) {
+          this.currentTurnLanguage = detected;
+          this.lastUserLanguage = detected;
         }
       }
 
@@ -793,6 +999,7 @@ export class GeminiLiveSocket {
         this.explicitTurnIntent = false;
         this.currentTurnUsedTools = false;
         this.currentTurnHasFailure = false;
+        this.currentTurnLanguage = null;
         this.#emit({ event: 'idle' });
       }
     }
@@ -863,27 +1070,50 @@ export class GeminiLiveSocket {
     });
   }
 
-  sendText(text, { intent = null } = {}) {
+  sendText(text, { intent = null, language = null } = {}) {
     if (!this.isOpen() || !text) return false;
+    const rawText = String(text);
     this.userTurnSeq++;
     this.suppressCurrentTurnAudio = false;
     if (intent === 'action' || intent === 'question') {
       this.setTurnIntent(intent, { explicit: true });
     } else {
-      this.setTurnIntent(classifyUtteranceIntent(text), { explicit: false });
+      this.setTurnIntent(classifyUtteranceIntent(rawText), { explicit: false });
     }
-    return this.#sendJson({ realtimeInput: { text: String(text) } });
+    const sttCode = typeof language === 'string' ? language : language?.code || null;
+    const sttProb = typeof language === 'object' && language ? (language.prob ?? null) : null;
+    const detected = detectReplyLanguage(rawText, {
+      sttLanguage: sttCode,
+      sttLanguageProb: sttProb,
+      preferredLanguage: this.preferredLanguage,
+      fallbackLanguage: this.lastUserLanguage,
+    });
+    if (detected) {
+      this.currentTurnLanguage = detected;
+      this.lastUserLanguage = detected;
+    }
+    const alreadyTagged = /^\[Reply in [^\]]+\]/i.test(rawText.trim());
+    const wireText = detected && !alreadyTagged ? `[Reply in ${detected.name}] ${rawText}` : rawText;
+    return this.#sendJson({ realtimeInput: { text: wireText } });
   }
 
   sendToolResponses(items) {
     if (!this.isOpen() || !Array.isArray(items) || items.length === 0) return false;
     // BLOCKING mode (minimal default) and extended thinking (low/medium/high) both omit
     // FunctionResponse.scheduling so each tool response resumes one single clean turn.
-    const functionResponses = items.map((item) => ({
-      id: item.id,
-      name: item.name,
-      response: item.response && typeof item.response === 'object' ? item.response : { result: item.response },
-    }));
+    const replyLang = this.currentTurnLanguage?.name || this.preferredLanguage?.name || null;
+    const functionResponses = items.map((item) => {
+      const base = item.response && typeof item.response === 'object' ? item.response : { result: item.response };
+      const response =
+        replyLang && base && !Array.isArray(base) && !base.replyLanguage
+          ? { ...base, replyLanguage: replyLang }
+          : base;
+      return {
+        id: item.id,
+        name: item.name,
+        response,
+      };
+    });
     return this.#sendJson({ toolResponse: { functionResponses } });
   }
 

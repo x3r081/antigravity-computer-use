@@ -32,6 +32,7 @@ function parseArgs(argv) {
     ollamaModel: process.env.COMPUTER_USE_OLLAMA_MODEL || '',
     whisperModel: process.env.COMPUTER_USE_WHISPER_MODEL || 'base',
     wakeWord: process.env.COMPUTER_USE_WAKE_WORD ?? 'Nova',
+    language: process.env.COMPUTER_USE_LANGUAGE || 'auto',
     initialPrompt: '',
     dryRun: false,
   };
@@ -50,6 +51,7 @@ function parseArgs(argv) {
     else if (a === '--ollama-model' && argv[i + 1]) opts.ollamaModel = argv[++i];
     else if (a === '--whisper-model' && argv[i + 1]) opts.whisperModel = argv[++i];
     else if (a === '--wake-word' && argv[i + 1]) opts.wakeWord = argv[++i];
+    else if (a === '--language' && argv[i + 1]) opts.language = argv[++i];
     else if (a === '--fps' && argv[i + 1]) opts.fps = Number(argv[++i]);
     else if (a === '--display' && argv[i + 1]) opts.displayIndex = Number(argv[++i]);
     else if (a === '--initial-prompt' && argv[i + 1]) opts.initialPrompt = argv[++i];
