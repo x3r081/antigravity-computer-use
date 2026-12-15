@@ -222,3 +222,84 @@ export function computeScaledDimensions(srcWidth, srcHeight, maxWidth = 1600, ma
 function clamp(val, min, max) {
   return Math.max(min, Math.min(max, val));
 }
+
+const UI_ALIAS_GROUPS = [
+  ['0', 'zero', 'noll', 'num0button'],
+  ['1', 'one', 'ett', 'num1button'],
+  ['2', 'two', 'två', 'num2button'],
+  ['3', 'three', 'tre', 'num3button'],
+  ['4', 'four', 'fyra', 'num4button'],
+  ['5', 'five', 'fem', 'num5button'],
+  ['6', 'six', 'sex', 'num6button'],
+  ['7', 'seven', 'sju', 'num7button'],
+  ['8', 'eight', 'åtta', 'num8button'],
+  ['9', 'nine', 'nio', 'num9button'],
+  ['*', 'x', '×', 'multiply', 'multiply by', 'times', 'multiplicera', 'multiplicera med', 'multiplybutton'],
+  ['+', 'plus', 'add', 'plusbutton'],
+  ['-', '−', 'minus', 'subtract', 'minusbutton'],
+  ['/', '÷', 'divide', 'divide by', 'dividera', 'dividera med', 'dividebutton'],
+  ['=', 'equals', 'equal', 'lika med', 'equalbutton'],
+  ['clear', 'clear entry', 'rensa', 'clearbutton', 'clearentrybutton'],
+  ['.', ',', 'decimal', 'decimal separator', 'decimalkomma', 'decimalseparatorbutton'],
+];
+
+const UI_ALIAS_LOOKUP = new Map();
+for (const group of UI_ALIAS_GROUPS) {
+  const set = new Set(group);
+  for (const token of group) {
+    UI_ALIAS_LOOKUP.set(token, set);
+  }
+}
+
+/**
+ * Find the highest-scoring interactive UI element matching a semantic name,
+ * localized alias, AutomationId, or multi-word filename substring.
+ */
+export function findBestUiElement(elements, queryName, controlType = '') {
+  if (!Array.isArray(elements) || !queryName) return null;
+  const q = String(queryName).trim().toLowerCase();
+  if (!q) return null;
+  const ctFilter = String(controlType || '').trim().toLowerCase();
+  const aliasSet = UI_ALIAS_LOOKUP.get(q) || null;
+  const words = q.split(/[\s._-]+/).filter((w) => w.length >= 2);
+
+  let best = null;
+  let bestScore = 0;
+
+  for (const el of elements) {
+    if (!el) continue;
+    const name = String(el.name || '').trim().toLowerCase();
+    const autoId = String(el.automationId || '').trim().toLowerCase();
+    const ct = String(el.controlType || '').trim().toLowerCase();
+
+    let score = 0;
+    if (name === q || autoId === q) {
+      score = 100;
+    } else if (aliasSet && (aliasSet.has(name) || aliasSet.has(autoId))) {
+      score = 95;
+    } else if (q.length >= 2 && (name.startsWith(q) || autoId.startsWith(q))) {
+      score = 85;
+    } else if (q.length >= 2 && (name.includes(q) || autoId.includes(q))) {
+      score = 75;
+    } else if (words.length >= 2 && words.every((w) => name.includes(w) || autoId.includes(w))) {
+      score = 65;
+    } else if (aliasSet && [...aliasSet].some((a) => a.length >= 3 && (name === a || name.startsWith(`${a} `) || autoId === a))) {
+      score = 80;
+    }
+
+    if (score <= 0) continue;
+
+    if (ctFilter) {
+      if (ct === ctFilter || ct.includes(ctFilter)) score += 10;
+      else score -= 20;
+    }
+    if (el.enabled !== false) score += 5;
+
+    if (score > bestScore) {
+      bestScore = score;
+      best = el;
+    }
+  }
+
+  return bestScore >= 50 ? best : null;
+}

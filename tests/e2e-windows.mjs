@@ -504,7 +504,18 @@ async function main() {
     assert.equal(annClear.isError, false);
     console.log('[PASS] annotate_screen: draw by ref + clear succeeded cleanly');
 
-    // Verify Tier 2 Gemini 4 Live dry_run readiness through the MCP tool (SDK, config, 14 NON_BLOCKING tools, audio devices)
+    // Verify semantic click_by_name finds & invokes "Run Submit" cleanly with zero-pixel error!
+    const byNameRes = await client.callTool('click_by_name', { hwnd: win.hwnd, name: 'Run Submit', settleMs: 40 });
+    assert.equal(byNameRes.isError, false, `click_by_name failed: ${JSON.stringify(byNameRes.meta)}`);
+    assert.equal(byNameRes.meta.ok, true);
+    assert.ok(byNameRes.meta.matched.name.includes('Run Submit'));
+    const byNameMiss = await client.callTool('click_by_name', { hwnd: win.hwnd, name: 'DefinitelyMissingBtn', settleMs: 0 });
+    assert.equal(byNameMiss.meta.ok, false);
+    assert.equal(byNameMiss.meta.error, 'ELEMENT_NOT_FOUND');
+    assert.ok(byNameMiss.meta.availableControls.length >= 3);
+    console.log(`[PASS] click_by_name: zero-pixel UIA invoke matched "${byNameRes.meta.matched.name}" & miss listed ${byNameMiss.meta.availableControls.length} controls`);
+
+    // Verify Tier 2 Gemini 4 Live dry_run readiness through the MCP tool (SDK, config, 16 NON_BLOCKING tools, audio devices)
     const liveDry = await client.callTool('live_session', {
       action: 'dry_run',
       voice: 'Aoede',
@@ -514,7 +525,7 @@ async function main() {
     assert.equal(liveDry.isError, false, `live_session(dry_run) failed: ${JSON.stringify(liveDry.meta)}`);
     assert.equal(liveDry.meta.ready.dryRun, true);
     assert.equal(liveDry.meta.ready.model, 'gemini-4-live');
-    assert.equal(liveDry.meta.ready.toolCount, 14);
+    assert.equal(liveDry.meta.ready.toolCount, 16);
     assert.ok(liveDry.meta.ready.audioDevices && typeof liveDry.meta.ready.audioDevices.inputCount === 'number');
     console.log(`[PASS] live_session(dry_run): model=${liveDry.meta.ready.model}, tools=${liveDry.meta.ready.toolCount} NON_BLOCKING, audioIn=${liveDry.meta.ready.audioDevices.inputCount}, audioOut=${liveDry.meta.ready.audioDevices.outputCount}`);
 

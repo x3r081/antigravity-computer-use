@@ -94,6 +94,10 @@ export class LiveSessionManager {
     this.frameBusy = false;
     this.frameGate = new AdaptiveFrameGate();
     this.latestStreamCaptureId = null;
+    this.latestStreamView = { scope: 'display', windowTitle: null, width: 1920, height: 1080 };
+    this.viewMode = 'auto';
+    this.lastClick = null;
+    this.toolQueue = Promise.resolve();
     this.cancelledCallIds = new Set();
     this.framesSent = 0;
   }
@@ -152,41 +156,86 @@ export class LiveSessionManager {
     return { width: 1920, height: 1080 };
   }
 
+  async #resolveStreamScope() {
+    const mode = this.viewMode || 'auto';
+    if (mode === 'display') return 'display';
+    if (mode === 'active_window') return 'active_window';
+
+    // In "auto" mode: on ultrawide monitors (aspect > 2.2, e.g. 3840x1080),
+    // automatically zoom the live stream onto the active app window so small
+    // buttons and menus stay razor-sharp instead of crushed into a 1280x360 strip.
+    const ds = this.config?.displaySize || { width: 1920, height: 1080 };
+    const isUltrawide = ds.width > 0 && ds.height > 0 && ds.width / ds.height > 2.2;
+    if (!isUltrawide) return 'display';
+
+    try {
+      const fg = await this.backend?.getForegroundWindow?.();
+      const b = fg?.bounds;
+      const proc = String(fg?.processName || '').toLowerCase();
+      const title = String(fg?.title || '').toLowerCase();
+      const isDesktopShell = !fg?.hwnd || title === 'program manager' || (proc === 'explorer' && !title);
+      if (!isDesktopShell && b && b.width >= 200 && b.height >= 150) {
+        return 'active_window';
+      }
+    } catch {}
+    return 'display';
+  }
+
   async #captureAndStreamFrame(force = false) {
     if (!this.isRunning() || this.frameBusy || !this.backend || typeof this.backend.screenshot !== 'function') {
       return;
     }
     this.frameBusy = true;
     try {
+      const scope = await this.#resolveStreamScope();
+      const activeLastClick =
+        this.lastClick && Date.now() - this.lastClick.ts < 4500
+          ? { x: this.lastClick.x, y: this.lastClick.y }
+          : null;
+
       const shot = await this.backend.screenshot({
-        scope: 'display',
+        scope,
         displayIndex: this.config?.displayIndex ?? 0,
         maxWidth: 1280,
         maxHeight: 720,
         format: 'jpeg',
-        quality: 68,
-        annotate: 'none',
+        quality: 74,
+        annotate: this.config?.showGrid === false ? 'none' : 'grid',
         drawCursor: false,
+        lastClick: activeLastClick,
       });
       if (!shot?.buffer || !this.isRunning()) return;
 
+      const prevViewKey = `${this.latestStreamView.scope}:${this.latestStreamView.windowTitle || ''}`;
+      const nextViewKey = `${shot.scope}:${shot.windowTitle || ''}`;
+      const viewChanged = prevViewKey !== nextViewKey;
+
       if (this.captures) {
         const rec = this.captures.register({
-          scope: 'display',
+          scope: shot.scope,
           originX: shot.originX,
           originY: shot.originY,
           captureWidth: shot.captureWidth,
           captureHeight: shot.captureHeight,
           imageWidth: shot.imageWidth,
           imageHeight: shot.imageHeight,
-          windowHandle: null,
-          windowTitle: null,
+          windowHandle: shot.windowHandle ?? null,
+          windowTitle: shot.windowTitle ?? null,
+          processName: shot.processName ?? null,
           filePath: null,
         });
         this.latestStreamCaptureId = rec.captureId;
       }
 
-      const decision = this.frameGate.shouldSend(shot.buffer, { force });
+      this.latestStreamView = {
+        scope: shot.scope,
+        windowHandle: shot.windowHandle ?? null,
+        windowTitle: shot.windowTitle ?? null,
+        width: shot.captureWidth,
+        height: shot.captureHeight,
+      };
+
+      const decision = this.frameGate.shouldSend(shot.buffer, { force: force || viewChanged });
       if (decision.send && this.isRunning()) {
         this.#sendCommand({ cmd: 'video_frame', jpegBase64: shot.buffer.toString('base64') });
         this.framesSent++;
@@ -248,11 +297,56 @@ export class LiveSessionManager {
     return args;
   }
 
+  #recordLastClick(name, response) {
+    if (!response || response.ok === false) return;
+    if (response.resolved && typeof response.resolved.x === 'number' && typeof response.resolved.y === 'number') {
+      this.lastClick = { x: response.resolved.x, y: response.resolved.y, ts: Date.now() };
+    } else if (response.matched?.center && typeof response.matched.center.x === 'number') {
+      this.lastClick = { x: response.matched.center.x, y: response.matched.center.y, ts: Date.now() };
+    } else if ((name === 'click' || name === 'click_element') && typeof response.x === 'number' && typeof response.y === 'number') {
+      this.lastClick = { x: response.x, y: response.y, ts: Date.now() };
+    }
+  }
+
+  #enqueueLiveToolCall(ev) {
+    // Execute desktop tool calls strictly sequentially (FIFO) so bursts of NON_BLOCKING
+    // calls (e.g. click "2", click "×", click "2", click "=") never race on the OS cursor!
+    this.toolQueue = this.toolQueue
+      .then(() => this.#handleLiveToolCall(ev))
+      .catch(() => {});
+  }
+
   async #handleLiveToolCall(ev) {
     const callId = ev.id;
     const name = ev.name;
     const rawArgs = ev.args || {};
     const started = Date.now();
+
+    if (this.cancelledCallIds.has(callId)) {
+      this.cancelledCallIds.delete(callId);
+      return;
+    }
+
+    if (name === 'set_view') {
+      const requested = String(rawArgs.scope || 'auto').toLowerCase();
+      if (!['auto', 'active_window', 'display'].includes(requested)) {
+        this.#sendCommand({
+          cmd: 'tool_response',
+          id: callId,
+          name,
+          response: { ok: false, error: 'INVALID_VIEW', message: 'Use scope "auto", "active_window", or "display".' },
+        });
+        return;
+      }
+      this.viewMode = requested;
+      await this.#captureAndStreamFrame(true);
+      const resp = { ok: true, viewMode: this.viewMode, activeView: this.latestStreamView };
+      this.#emit({ event: 'tool_result', id: callId, name, ok: true, error: null, durationMs: Date.now() - started });
+      if (this.isRunning()) {
+        this.#sendCommand({ cmd: 'tool_response', id: callId, name, response: resp });
+      }
+      return;
+    }
 
     if (typeof this.invokeTool !== 'function') {
       this.#sendCommand({
@@ -286,6 +380,8 @@ export class LiveSessionManager {
       };
     }
 
+    this.#recordLastClick(name, response);
+
     this.#emit({
       event: 'tool_result',
       id: callId,
@@ -301,10 +397,17 @@ export class LiveSessionManager {
     }
 
     if (this.isRunning()) {
-      this.#sendCommand({ cmd: 'tool_response', id: callId, name, response });
+      const enriched =
+        response && typeof response === 'object'
+          ? { ...response, activeView: this.latestStreamView }
+          : response;
+      this.#sendCommand({ cmd: 'tool_response', id: callId, name, response: enriched });
       if (name !== 'list_windows' && name !== 'inspect_ui') {
-        // Trigger an immediate fresh desktop frame so Gemini sees the UI update quickly.
-        setTimeout(() => this.#captureAndStreamFrame(true).catch(() => {}), 80).unref?.();
+        // Trigger an immediate fresh desktop frame (with lastClick crosshair) so Gemini sees the result right away.
+        setTimeout(() => this.#captureAndStreamFrame(true).catch(() => {}), 60).unref?.();
+        if (name === 'launch_app' || name === 'focus_window') {
+          setTimeout(() => this.#captureAndStreamFrame(true).catch(() => {}), 650).unref?.();
+        }
       }
     }
   }
@@ -355,6 +458,9 @@ export class LiveSessionManager {
     this.stdoutBuf = '';
     this.muted = false;
     this.framesSent = 0;
+    this.viewMode = opts.viewScope || 'auto';
+    this.lastClick = null;
+    this.toolQueue = Promise.resolve();
     this.frameGate = new AdaptiveFrameGate();
     this.cancelledCallIds.clear();
     this.startedAt = new Date().toISOString();
@@ -368,6 +474,8 @@ export class LiveSessionManager {
       displaySize,
       enableAudio,
       proactiveVideo: Boolean(opts.proactiveVideo),
+      viewScope: this.viewMode,
+      showGrid: opts.showGrid !== false,
       dryRun,
     };
 
@@ -421,7 +529,7 @@ export class LiveSessionManager {
             this.#startFrameLoop(fps);
             this.backend?.overlayControl?.({ action: 'show', message: 'Live • Listening...' }).catch(() => {});
           } else if (ev.event === 'tool_call') {
-            this.#handleLiveToolCall(ev).catch(() => {});
+            this.#enqueueLiveToolCall(ev);
           } else if (ev.event === 'tool_call_cancellation') {
             for (const cid of ev.ids || []) {
               this.cancelledCallIds.add(cid);

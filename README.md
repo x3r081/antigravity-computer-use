@@ -9,7 +9,8 @@ Give Antigravity DPI-aware desktop vision, OS UI Automation element targeting, m
 - **Three Coordinate Spaces**: Every pointer action supports `"screen"` (physical virtual-desktop pixels), `"screenshot"` (pixel coordinates inside the latest or referenced `captureId`), and `"normalized"` (`0..1000` relative coordinates) — eliminating DPI and multi-monitor offset errors.
 - **Reliable Input & Window Control**: Hardware-level mouse clicking, double/triple clicks, smooth drags, vertical/horizontal scrolling, Unicode keyboard typing (works across international keyboard layouts), key chords (`ctrl+shift+p`, `win+r`, `alt+tab`), window focus/resize/minimize/maximize/close, clipboard read/write, and app launching.
 - **Real-Time Voice + Live Video Mode (`live_session` / `scripts/live-cli.mjs`)**:
-  - Powered by **Gemini 4 Live (`gemini-4-live`, Live API `v1beta`)** over bidirectional WebSockets — speak naturally while the agent continuously watches an adaptive frame-diffed live desktop video stream (up to 1 FPS, zero disk retention) and executes `NON_BLOCKING` UIA/mouse/keyboard/annotation tools in real time.
+  - Powered by **Gemini 4 Live (`gemini-4-live`, Live API `v1beta`)** over bidirectional WebSockets — speak naturally while the agent continuously watches an adaptive frame-diffed live video stream (auto-zooming onto the active window on ultrawide monitors with a subtle `0..1000` cyan grid + magenta last-click crosshair, zero disk retention) and executes `NON_BLOCKING` tools through a strict serial FIFO queue.
+  - Prioritizes zero-pixel-error **`click_by_name`** (semantic UIA matching across English/localized labels, Calculator buttons, and Word/Explorer filenames) before falling back to calibrated grid coordinates.
   - Supports instant spoken barge-in interruption (flushes queued audio immediately), sliding-window context compression for unlimited sessions, transparent `GoAway` session resumption, and a floating Live HUD bar with **Mic On/Off**, **Stop**, **End**, and **`Ctrl+Alt+Esc`** emergency kill switch.
   - Routes every tool call directly through our cross-platform MCP tools and `SafetyManager` (fail-safe corner, multi-target protected-app guard, read-only mode, rate limiting, and redacted audit logging — works on Windows, macOS, and Linux!). Requires `GEMINI_API_KEY` in your environment (headphones recommended to avoid speaker echo).
 - **Low-Latency Turbo Execution (`batch` + `observeAfter` + Single-IPC Preflight)**:
@@ -44,7 +45,7 @@ Give Antigravity DPI-aware desktop vision, OS UI Automation element targeting, m
 
 | Component | Name / Path | Purpose |
 | --- | --- | --- |
-| **MCP Server** | `computer-use_desktop` (`mcp_config.json`) | Local stdio MCP server exposing 24 desktop tools (7 core tools loaded eagerly; 17 secondary tools loaded lazily). |
+| **MCP Server** | `computer-use_desktop` (`mcp_config.json`) | Local stdio MCP server exposing 25 desktop tools (7 core tools loaded eagerly; 18 secondary tools loaded lazily). |
 | **Skill** | `/computer-use` (`skills/computer-use/SKILL.md`) | Teaches the *Orient → Inspect → Act → Verify* loop, coordinate spaces, shortcuts, and troubleshooting. |
 | **Custom Agent** | `desktop-operator` (`agents/desktop-operator.md`) | Dedicated primary/subagent persona for multi-step native desktop GUI tasks. |
 | **Rules** | `rules/AGENTS.md` | Always-on safety guardrails while the plugin is enabled. |
@@ -71,6 +72,7 @@ Give Antigravity DPI-aware desktop vision, OS UI Automation element targeting, m
 - `scroll` — Vertical and horizontal wheel scrolling.
 - `mouse_button` — Low-level button press (`down`) / release (`up`).
 - `set_element_value` — Set control value via UI Automation `ValuePattern` or click-and-type fallback.
+- `click_by_name` — Find and click/invoke an interactive control in the active window by visible label, localized alias (e.g. `"2"`/`"Två"`, `"×"`/`"Multiply"`, filenames), or AutomationId with zero-pixel coordinate error.
 - `clipboard_get` / `clipboard_set` — Read or write plain clipboard text.
 - `launch_app` — Launch an executable, file, or OS URI.
 - `wait` — Sleep or poll until a target window appears.

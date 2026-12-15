@@ -11,6 +11,7 @@ import {
   CaptureRegistry,
   ElementRegistry,
   computeScaledDimensions,
+  findBestUiElement,
   resolvePoint,
   toWin32VirtualAbsolute,
 } from '../scripts/lib/coordinates.mjs';
@@ -326,7 +327,7 @@ test('MCP stdio server handles initialize, ping, tools/list, eager config parity
 
     const list = await session.rpc('tools/list');
     const toolNames = new Set(list.result.tools.map((t) => t.name));
-    assert.equal(list.result.tools.length, 24);
+    assert.equal(list.result.tools.length, 25);
 
     // Every eager tool declared in mcp_config.json must exist on the server.
     const mcpCfg = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'mcp_config.json'), 'utf8'));
@@ -1048,6 +1049,95 @@ test('live_session MCP tool manages lifecycle cleanly and enforces MISSING_API_K
     assert.equal(gate.shouldSend(frameA, { force: true, now: 2500 }).send, true);
     assert.equal(gate.shouldSend(frameA, { now: 13000 }).send, true);
     assert.equal(gate.shouldSend(frameB, { now: 13500 }).send, true);
+  } finally {
+    inp.end();
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});
+
+// =============================================================================
+// 10. Semantic click_by_name Matcher (Localized Calculator, Word, Protection)
+// =============================================================================
+test('findBestUiElement and click_by_name match localized buttons/filenames accurately and enforce protected-app guard', async () => {
+  const calcControls = [
+    { ref: 'e1', controlType: 'Button', name: 'Noll', automationId: 'num0Button', enabled: true, center: { x: 100, y: 400 }, patterns: ['Invoke'] },
+    { ref: 'e2', controlType: 'Button', name: 'Två', automationId: 'num2Button', enabled: true, center: { x: 100, y: 340 }, patterns: ['Invoke'] },
+    { ref: 'e3', controlType: 'Button', name: 'Multiplicera med', automationId: 'multiplyButton', enabled: true, center: { x: 220, y: 260 }, patterns: ['Invoke'] },
+    { ref: 'e4', controlType: 'Button', name: 'Lika med', automationId: 'equalButton', enabled: true, center: { x: 220, y: 400 }, patterns: ['Invoke'] },
+    { ref: 'e5', controlType: 'ListItem', name: 'Q3_Budget_Report_2026.docx', enabled: true, center: { x: 300, y: 220 }, patterns: ['SelectionItem'] },
+  ];
+
+  // English / symbol queries match Swedish Windows Calculator & multi-word Word filenames cleanly!
+  assert.equal(findBestUiElement(calcControls, '2')?.ref, 'e2');
+  assert.equal(findBestUiElement(calcControls, 'Two')?.ref, 'e2');
+  assert.equal(findBestUiElement(calcControls, '×')?.ref, 'e3');
+  assert.equal(findBestUiElement(calcControls, 'Multiply')?.ref, 'e3');
+  assert.equal(findBestUiElement(calcControls, '=')?.ref, 'e4');
+  assert.equal(findBestUiElement(calcControls, 'Q3 budget')?.ref, 'e5');
+  assert.equal(findBestUiElement(calcControls, 'NonExistent'), null);
+
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'cu-click-name-'));
+  let activeWin = { hwnd: '0x10', processName: 'ApplicationFrameHost', title: 'Kalkylatorn' };
+  const clicked = [];
+  const mockBackend = {
+    async close() {},
+    async listDisplays() { return { displays: [{ index: 0, bounds: { x: 0, y: 0, width: 3840, height: 1080 } }], virtualBounds: { x: 0, y: 0, width: 3840, height: 1080 } }; },
+    async getCursor() { return { x: 400, y: 400 }; },
+    async getForegroundWindow() { return activeWin; },
+    async listWindows() { return { windows: [activeWin] }; },
+    async inspectUi() {
+      return { windowHandle: activeWin.hwnd, windowTitle: activeWin.title, processName: activeWin.processName, isElevated: false, elements: calcControls };
+    },
+    async clickElement(p) { clicked.push(p.element.ref); return { ok: true, ref: p.element.ref, method: 'uia_invoke' }; },
+  };
+
+  const inp = new PassThrough();
+  const out = new PassThrough();
+  const safety = new SafetyManager({ PLUGIN_DATA: tmpData, COMPUTER_USE_MAX_ACTIONS_PER_SEC: '100' });
+  const { server } = createComputerUseServer({ backend: mockBackend, safety });
+  server.start(inp, out);
+
+  let buf = '';
+  const waiters = new Map();
+  out.on('data', (chunk) => {
+    buf += chunk.toString('utf8');
+    let nl;
+    while ((nl = buf.indexOf('\n')) !== -1) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      const w = waiters.get(msg.id);
+      if (w) { waiters.delete(msg.id); w(msg); }
+    }
+  });
+  let seq = 1;
+  const call = async (name, args = {}) => {
+    const id = seq++;
+    const res = await new Promise((resolve) => {
+      waiters.set(id, resolve);
+      inp.write(`${JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } })}\n`);
+    });
+    assert.ok(!res.error);
+    return { isError: Boolean(res.result.isError), meta: JSON.parse(res.result.content[0].text) };
+  };
+
+  try {
+    const r1 = await call('click_by_name', { name: '2', settleMs: 0 });
+    assert.equal(r1.isError, false);
+    assert.equal(r1.meta.matched.ref, 'e2');
+    assert.deepEqual(clicked, ['e2']);
+
+    const miss = await call('click_by_name', { name: 'Missing Button', settleMs: 0 });
+    assert.equal(miss.meta.ok, false);
+    assert.equal(miss.meta.error, 'ELEMENT_NOT_FOUND');
+    assert.ok(Array.isArray(miss.meta.availableControls) && miss.meta.availableControls.length >= 4);
+
+    // Protected app blocks click_by_name cleanly
+    activeWin = { hwnd: '0x99', processName: '1Password', title: '1Password Vault' };
+    const prot = await call('click_by_name', { name: '2', settleMs: 0 });
+    assert.equal(prot.isError, true);
+    assert.equal(prot.meta.error, 'PROTECTED_WINDOW');
   } finally {
     inp.end();
     fs.rmSync(tmpData, { recursive: true, force: true });

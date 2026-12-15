@@ -25,6 +25,8 @@ function parseArgs(argv) {
     fps: 1.0,
     displayIndex: 0,
     enableAudio: true,
+    viewScope: 'auto',
+    showGrid: true,
     initialPrompt: '',
     dryRun: false,
   };
@@ -32,10 +34,12 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a === '--dry-run') opts.dryRun = true;
     else if (a === '--no-audio') opts.enableAudio = false;
+    else if (a === '--no-grid') opts.showGrid = false;
     else if (a === '--proactive-video') opts.proactiveVideo = true;
     else if (a === '--model' && argv[i + 1]) opts.model = argv[++i];
     else if (a === '--voice' && argv[i + 1]) opts.voice = argv[++i];
     else if (a === '--thinking' && argv[i + 1]) opts.thinkingLevel = argv[++i];
+    else if (a === '--view' && argv[i + 1]) opts.viewScope = argv[++i];
     else if (a === '--fps' && argv[i + 1]) opts.fps = Number(argv[++i]);
     else if (a === '--display' && argv[i + 1]) opts.displayIndex = Number(argv[++i]);
     else if (a === '--initial-prompt' && argv[i + 1]) opts.initialPrompt = argv[++i];

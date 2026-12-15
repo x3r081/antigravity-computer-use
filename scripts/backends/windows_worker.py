@@ -562,14 +562,17 @@ def inspect_ui(
     max_elements: int = 100,
     query: str = "",
 ) -> dict:
-    target = _parse_hwnd(hwnd_str) or int(auto.GetForegroundWindow() or 0)
-    if not target:
+    fg = int(auto.GetForegroundWindow() or 0)
+    target = _parse_hwnd(hwnd_str) or fg
+    root = auto.ControlFromHandle(target) if target else None
+    # Gracefully fall back to the active foreground window if an invalid/stale hwnd was supplied.
+    if not root and fg and target != fg:
+        target = fg
+        root = auto.ControlFromHandle(target)
+    if not target or not root:
         raise RuntimeError("No foreground window available to inspect.")
 
-    win_info = _describe_hwnd(target, int(auto.GetForegroundWindow() or 0))
-    root = auto.ControlFromHandle(target)
-    if not root:
-        raise RuntimeError("Unable to attach UI Automation to target window.")
+    win_info = _describe_hwnd(target, fg)
 
     ELEMENT_CACHE.clear()
     results = []
@@ -839,6 +842,7 @@ def capture_screenshot(
     quality: int = 85,
     annotate: str = "none",
     draw_cursor: bool = True,
+    last_click=None,
 ) -> dict:
     disp_data = list_displays(use_cache=True)
     displays = disp_data["displays"]
@@ -945,7 +949,13 @@ def capture_screenshot(
     if out_w != w or out_h != h:
         img = img.resize((out_w, out_h), Image.Resampling.BILINEAR)
 
-    if ann != "none" or draw_cursor:
+    has_last_click = (
+        isinstance(last_click, dict)
+        and last_click.get("x") is not None
+        and last_click.get("y") is not None
+    )
+
+    if ann != "none" or draw_cursor or has_last_click:
         overlay = img.convert("RGBA")
         draw = ImageDraw.Draw(overlay)
         font = _load_font(12)
@@ -957,15 +967,15 @@ def capture_screenshot(
             for n in range(100, 1000, 100):
                 gx = round(n / 1000.0 * out_w)
                 gy = round(n / 1000.0 * out_h)
-                for y_dash in range(0, out_h, 10):
-                    draw.line([(gx, y_dash), (gx, min(out_h, y_dash + 5))], fill=(56, 189, 248, 120), width=1)
-                for x_dash in range(0, out_w, 10):
-                    draw.line([(x_dash, gy), (min(out_w, x_dash + 5), gy)], fill=(56, 189, 248, 120), width=1)
+                for y_dash in range(0, out_h, 12):
+                    draw.line([(gx, y_dash), (gx, min(out_h, y_dash + 5))], fill=(56, 189, 248, 95), width=1)
+                for x_dash in range(0, out_w, 12):
+                    draw.line([(x_dash, gy), (min(out_w, x_dash + 5), gy)], fill=(56, 189, 248, 95), width=1)
                 lbl = str(n)
-                draw.rectangle([gx - 14, 2, gx + 14, 17], fill=(15, 23, 42, 200))
-                draw.text((gx - 12, 2), lbl, fill=(56, 189, 248, 250), font=font)
-                draw.rectangle([2, gy - 8, 30, gy + 7], fill=(15, 23, 42, 200))
-                draw.text((4, gy - 8), lbl, fill=(56, 189, 248, 250), font=font)
+                draw.rectangle([gx - 14, 2, gx + 14, 17], fill=(15, 23, 42, 210))
+                draw.text((gx - 12, 2), lbl, fill=(56, 189, 248, 255), font=font)
+                draw.rectangle([2, gy - 8, 30, gy + 7], fill=(15, 23, 42, 210))
+                draw.text((4, gy - 8), lbl, fill=(56, 189, 248, 255), font=font)
 
         # Optional Set-of-Mark UI Automation badges.
         if ann in ("ui", "both") and ui_elements:
@@ -1005,6 +1015,20 @@ def capture_screenshot(
             draw.line([(cx + 4, cy), (cx + 14, cy)], fill=(244, 63, 94, 245), width=2)
             draw.line([(cx, cy - 14), (cx, cy - 4)], fill=(244, 63, 94, 245), width=2)
             draw.line([(cx, cy + 4), (cx, cy + 14)], fill=(244, 63, 94, 245), width=2)
+
+        # Optional last-click marker for closed-loop visual calibration in Live Mode.
+        if has_last_click:
+            lx_raw, ly_raw = int(last_click["x"]), int(last_click["y"])
+            if x <= lx_raw < x + w and y <= ly_raw < y + h:
+                lcx = round((lx_raw - x) * sx)
+                lcy = round((ly_raw - y) * sy)
+                draw.ellipse([lcx - 13, lcy - 13, lcx + 13, lcy + 13], outline=(15, 23, 42, 240), width=4)
+                draw.ellipse([lcx - 13, lcy - 13, lcx + 13, lcy + 13], outline=(236, 72, 153, 255), width=2)
+                draw.ellipse([lcx - 3, lcy - 3, lcx + 3, lcy + 3], fill=(236, 72, 153, 255))
+                draw.line([(lcx - 18, lcy), (lcx - 6, lcy)], fill=(236, 72, 153, 255), width=2)
+                draw.line([(lcx + 6, lcy), (lcx + 18, lcy)], fill=(236, 72, 153, 255), width=2)
+                draw.line([(lcx, lcy - 18), (lcx, lcy - 6)], fill=(236, 72, 153, 255), width=2)
+                draw.line([(lcx, lcy + 6), (lcx, lcy + 18)], fill=(236, 72, 153, 255), width=2)
 
         img = overlay.convert("RGB")
 
@@ -1498,6 +1522,7 @@ def handle_command(cmd: str, p: dict):
             quality=p.get("quality", 85),
             annotate=p.get("annotate", "none"),
             draw_cursor=bool(p.get("drawCursor", True)),
+            last_click=p.get("lastClick"),
         )
     if cmd == "inspect_ui":
         _ensure_overlay()

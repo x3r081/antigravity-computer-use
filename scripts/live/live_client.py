@@ -165,11 +165,22 @@ def build_live_tool_declarations() -> list[types.FunctionDeclaration]:
 
     return [
         fn(
-            "click",
-            "Click on the desktop using 0..1000 normalized coordinates matching the live video stream (0,0 = top-left; 1000,1000 = bottom-right).",
+            "click_by_name",
+            'PREFERRED for clicking any named button, digit, operator, menu item, tab, link, or recent document in native apps (Calculator, Word, Explorer, Settings, browsers). Uses OS UI Automation for 0-pixel-error precision across localized labels (e.g. "2", "Multiply", "Equals", "Save", "Report.docx"). If not found, returns availableControls so you can see exact control labels.',
             {
-                "x": {"type": "NUMBER", "description": "Normalized X coordinate (0..1000)."},
-                "y": {"type": "NUMBER", "description": "Normalized Y coordinate (0..1000)."},
+                "name": {"type": "STRING", "description": 'Visible control label, partial name, or symbol (e.g. "2", "×", "Equals", "Save", "Budget.docx").'},
+                "controlType": {"type": "STRING", "description": 'Optional hint: "Button", "ListItem", "MenuItem", "TabItem", "Edit".'},
+                "clicks": {"type": "INTEGER", "description": "1=single, 2=double (default 1)."},
+                "method": {"type": "STRING", "description": "auto (default, background UIA first), click, or invoke."},
+            },
+            ["name"],
+        ),
+        fn(
+            "click",
+            "Click on a visual coordinate using 0..1000 normalized coordinates matching the cyan 0..1000 grid drawn on the live video frame (0,0 = top-left; 1000,1000 = bottom-right). Prefer click_by_name first for named controls; after clicking, check the magenta crosshair on the next frame to verify where your click landed.",
+            {
+                "x": {"type": "NUMBER", "description": "Normalized X coordinate (0..1000) read from the cyan grid."},
+                "y": {"type": "NUMBER", "description": "Normalized Y coordinate (0..1000) read from the cyan grid."},
                 "button": {"type": "STRING", "description": "left, right, or middle (default left)."},
                 "clicks": {"type": "INTEGER", "description": "1=single, 2=double, 3=triple."},
                 "modifiers": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Optional modifiers: ctrl, shift, alt, meta."},
@@ -220,10 +231,10 @@ def build_live_tool_declarations() -> list[types.FunctionDeclaration]:
         ),
         fn(
             "inspect_ui",
-            "Inspect native UI Automation controls of the active window (or target hwnd) to obtain live ref IDs (e1, e2, ...) for background click_element / set_element_value.",
+            "Inspect native UI Automation controls of the active foreground window to obtain exact control labels and ref IDs (e1, e2, ...). Always OMIT hwnd unless you copied an exact hex handle from list_windows.",
             {
                 "query": {"type": "STRING", "description": "Optional case-insensitive filter."},
-                "hwnd": {"type": "STRING"},
+                "hwnd": {"type": "STRING", "description": "Optional exact hex handle from list_windows; omit to inspect the active window."},
             },
         ),
         fn(
@@ -309,8 +320,16 @@ def build_live_tool_declarations() -> list[types.FunctionDeclaration]:
             },
         ),
         fn(
+            "set_view",
+            'Switch the live video stream between "auto" (zooms sharply onto the active window on ultrawide monitors), "active_window" (always zoom onto active window), and "display" (show full monitor including taskbar and side-by-side windows).',
+            {
+                "scope": {"type": "STRING", "description": '"auto", "active_window", or "display".'},
+            },
+            ["scope"],
+        ),
+        fn(
             "batch",
-            "Execute 1..10 ordered desktop actions rapidly in sequence (each step has an 'action' name plus its arguments).",
+            "Execute 1..10 ordered desktop actions sequentially (each step has an 'action' name plus its arguments, e.g. click_by_name, click, type_text, press_keys).",
             {
                 "steps": {
                     "type": "ARRAY",
@@ -324,18 +343,15 @@ def build_live_tool_declarations() -> list[types.FunctionDeclaration]:
 
 def build_system_instruction(width: int, height: int) -> str:
     return (
-        "You are Antigravity Computer Use Live — a fast, calm, collaborative real-time desktop co-pilot. "
-        f"You continuously see the user's desktop display ({width}x{height} px) as a live video stream and speak with them in real time.\n\n"
-        "Operating guidelines:\n"
-        "1. Keep spoken responses brief, natural, and direct (1 short sentence while acting; no long monologues).\n"
-        "2. All coordinates in click/drag/scroll/annotate_screen are 0..1000 normalized to the live video stream "
-        "(0,0 = top-left, 1000,1000 = bottom-right). For native apps and forms, prefer inspect_ui + click_element / set_element_value "
-        "for instant background UIA precision; chain deterministic steps with batch.\n"
-        "3. Use annotate_screen to highlight UI elements visually whenever guiding the user.\n"
-        "4. SAFETY FIRST: Always pause and ask the user verbally before destructive or externally visible actions "
-        "(deleting files, sending messages/emails, submitting purchases/payments, modifying security settings, or touching password managers/credential prompts). "
-        "If any tool returns USER_STOPPED, FAILSAFE_TRIGGERED, USER_ACTIVE, WINDOW_FOCUS_CHANGED, or PROTECTED_WINDOW, stop immediately and inform the user briefly.\n"
-        "5. If the user interrupts you by speaking, immediately adapt to their new instruction."
+        "You are Antigravity Computer Use Live — a fast, accurate, collaborative real-time desktop co-pilot. "
+        f"You continuously see the user's screen (monitor {width}x{height} px) as a live video stream overlaid with a labeled cyan 0..1000 coordinate grid, and speak with the user in real time.\n\n"
+        "CRITICAL ACCURACY RULES:\n"
+        "1. ALWAYS PREFER SEMANTIC UIA OVER RAW PIXEL CLICKS: Whenever clicking any named button, calculator key, menu item, tab, link, or Word/Explorer filename, call `click_by_name(name=...)` FIRST (or `batch` of `click_by_name` steps). It uses OS UI Automation for 0-pixel-error accuracy across English and localized apps. If `click_by_name` returns `availableControls`, pick the exact control name from that list!\n"
+        "2. USE THE GRID & LAST-CLICK CROSSHAIR FOR VISUAL CLICKS: When using `click(x, y)`, read (x, y) carefully from the labeled cyan 0..1000 grid lines on the live video frame (0..1000 ALWAYS matches the exact image you currently see — whether zoomed onto the active window or full display). After clicking, look at the magenta crosshair marker drawn on the next frame to verify where your click actually landed — never blindly repeat the exact same missed coordinates; adjust using the grid or switch to `click_by_name` / `inspect_ui`!\n"
+        "3. NEVER GUESS NUMERIC `hwnd` HANDLES: Omit `hwnd` in `inspect_ui` to inspect the active foreground window immediately, or copy exact hex handles from `list_windows`.\n"
+        "4. SMART VIEW ZOOM: On ultrawide displays, the stream automatically zooms into the active window for crisp accuracy. Call `set_view(scope=\"display\")` if you need to see the whole monitor or taskbar, and `set_view(scope=\"auto\")` to zoom back in.\n"
+        "5. Keep spoken responses brief and natural (1 short sentence while acting). Use `annotate_screen` to highlight elements visually when guiding the user.\n"
+        "6. SAFETY FIRST: Pause and ask the user verbally before destructive or externally visible actions (deleting files, sending messages/emails, submitting payments, changing security settings, or touching password managers/credential prompts). If any tool returns USER_STOPPED, FAILSAFE_TRIGGERED, USER_ACTIVE, WINDOW_FOCUS_CHANGED, or PROTECTED_WINDOW, stop immediately and tell the user briefly."
     )
 
 

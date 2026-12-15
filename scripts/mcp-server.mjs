@@ -11,7 +11,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
 import { McpStdioServer, textResult } from './lib/mcp-protocol.mjs';
-import { CaptureRegistry, ElementRegistry, resolvePoint } from './lib/coordinates.mjs';
+import { CaptureRegistry, ElementRegistry, findBestUiElement, resolvePoint } from './lib/coordinates.mjs';
 import { SafetyManager } from './lib/safety.mjs';
 import { LiveSessionManager } from './lib/live-manager.mjs';
 import { createBackend } from './backends/index.mjs';
@@ -53,6 +53,7 @@ const BATCH_ALLOWED_ACTIONS = new Set([
   'manage_window',
   'click',
   'click_element',
+  'click_by_name',
   'set_element_value',
   'type_text',
   'press_keys',
@@ -870,6 +871,135 @@ export function createComputerUseServer(options = {}) {
             const el = elements.get(args.ref);
             return el?.windowHandle && !el.processName && !el.windowTitle ? { hwnd: el.windowHandle } : {};
           },
+        ),
+    },
+
+    {
+      name: 'click_by_name',
+      description:
+        'Find an interactive UI control in the active (or target) window by its visible label, localized alias (e.g. "2"/"Two"/"Två", "×"/"Multiply", "Save", or a filename in Word/Explorer), or AutomationId and click/invoke it with zero-pixel coordinate error. Prefers background UIA Invoke/Toggle/SelectionItem and falls back to physical click on the exact live center.',
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      inputSchema: {
+        type: 'object',
+        properties: {
+          name: {
+            type: 'string',
+            description: 'Visible label, partial name, AutomationId, or button symbol (e.g. "2", "Multiply", "Equals", "Save", "Report.docx").',
+          },
+          controlType: {
+            type: 'string',
+            description: 'Optional control type hint (e.g. "Button", "ListItem", "MenuItem", "TabItem", "Edit").',
+          },
+          hwnd: {
+            type: 'string',
+            description: 'Optional window handle (omit to target the active foreground window).',
+          },
+          method: {
+            type: 'string',
+            enum: ['auto', 'click', 'invoke'],
+            default: 'auto',
+          },
+          clicks: {
+            type: 'integer',
+            minimum: 1,
+            maximum: 3,
+            default: 1,
+          },
+          settleMs: {
+            type: 'integer',
+            minimum: 0,
+            maximum: 5000,
+            default: 40,
+          },
+          allowProtected: { type: 'boolean', default: false },
+          ...OBSERVE_AFTER_PROPS,
+        },
+        required: ['name'],
+      },
+      handler: (args) =>
+        runGuardedInput(
+          'click_by_name',
+          args,
+          async ({ guardContext }) => {
+            const ui = guardContext?.ui;
+            if (!ui) {
+              throw new Error('Unable to inspect UI Automation tree for the active window.');
+            }
+            const matched = findBestUiElement(ui.elements || [], args.name, args.controlType || '');
+            const el = matched ? (elements.get(matched.ref) || matched) : null;
+            if (!el) {
+              const available = (ui.elements || [])
+                .filter((e) => e.name)
+                .slice(0, 30)
+                .map((e) => `${e.controlType}: "${e.name}" (${e.ref})`);
+              return {
+                ok: false,
+                error: 'ELEMENT_NOT_FOUND',
+                message: `No UI element matching "${args.name}" was found in "${ui.windowTitle || ui.processName}".`,
+                windowTitle: ui.windowTitle ?? '',
+                availableControls: available,
+              };
+            }
+            const method = args.method ?? 'auto';
+            const clicks = args.clicks ?? 1;
+            const canBgInvoke =
+              safety.backgroundFirst &&
+              method !== 'click' &&
+              clicks === 1 &&
+              Array.isArray(el.patterns) &&
+              el.patterns.some((p) => p === 'Invoke' || p === 'Toggle' || p === 'SelectionItem');
+
+            if (!canBgInvoke && method !== 'invoke' && el.windowHandle) {
+              await backend.focusWindow({ hwnd: el.windowHandle }).catch(() => {});
+              await sleep(25);
+            }
+            const res = await backend.clickElement({
+              element: el,
+              method,
+              button: 'left',
+              clicks,
+            });
+            return {
+              ...res,
+              matched: {
+                ref: el.ref,
+                name: el.name,
+                controlType: el.controlType,
+                center: el.center,
+              },
+            };
+          },
+          async ({ foregroundWindow, preflight }) => {
+            const ui = await backend.inspectUi({
+              hwnd: args.hwnd ?? null,
+              interactiveOnly: true,
+              maxDepth: 12,
+              maxElements: 120,
+              query: '',
+            });
+            elements.replace(ui.elements || [], ui.windowHandle ?? args.hwnd ?? null, {
+              windowTitle: ui.windowTitle ?? null,
+              processName: ui.processName ?? null,
+            });
+            const targetWindows = [];
+            if (needsProtectedTargetCheck(args)) {
+              targetWindows.push({
+                role: 'target UI element window',
+                hwnd: ui.windowHandle ?? args.hwnd ?? null,
+                title: ui.windowTitle ?? '',
+                processName: ui.processName ?? '',
+              });
+              if (args.hwnd) {
+                const win = await resolveWindowByHandle(args.hwnd, foregroundWindow, preflight);
+                if (win) targetWindows.push({ ...win, role: 'target window' });
+              }
+            }
+            return {
+              targetWindows,
+              context: { ui },
+            };
+          },
+          () => (args.hwnd ? { hwnd: args.hwnd } : {}),
         ),
     },
 
@@ -2012,6 +2142,17 @@ export function createComputerUseServer(options = {}) {
             default: true,
             description: 'Enable real-time microphone input and speaker playback (set false for text + live video mode).',
           },
+          viewScope: {
+            type: 'string',
+            enum: ['auto', 'active_window', 'display'],
+            default: 'auto',
+            description: '"auto" zooms onto the active app window on ultrawide displays (>2.2 aspect) for crisp accuracy; "active_window" always zooms onto the active window; "display" streams the entire monitor.',
+          },
+          showGrid: {
+            type: 'boolean',
+            default: true,
+            description: 'Draw a subtle labeled 0..1000 cyan grid and magenta last-click crosshair on streamed Live video frames for visual click calibration.',
+          },
           initialPrompt: {
             type: 'string',
             description: 'Optional initial instruction sent immediately once the Live session connects.',
@@ -2037,6 +2178,8 @@ export function createComputerUseServer(options = {}) {
               fps: args.fps,
               displayIndex: args.displayIndex,
               enableAudio: args.enableAudio !== false,
+              viewScope: args.viewScope ?? 'auto',
+              showGrid: args.showGrid !== false,
               initialPrompt: args.initialPrompt,
               dryRun: act === 'dry_run',
             });
@@ -2061,7 +2204,7 @@ export function createComputerUseServer(options = {}) {
 
   const server = new McpStdioServer({
     name: 'computer-use-desktop',
-    version: '1.2.0',
+    version: '1.2.1',
     instructions: SERVER_INSTRUCTIONS,
     tools,
     onClose: async () => {
