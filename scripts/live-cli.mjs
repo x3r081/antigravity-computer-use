@@ -49,9 +49,23 @@ function parseArgs(argv) {
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
+  if (!opts.dryRun) {
+    console.log(
+      `[LIVE] Starting Computer Use Live (model=${opts.model}, voice=${opts.voice || 'default'}, view=${opts.viewScope}, grid=${opts.showGrid ? 'on' : 'off'})...`,
+    );
+  }
+
+  let rl = null;
+  let shuttingDown = false;
+  let shutdown = async () => {
+    process.exit(0);
+  };
+
   const { backend, liveManager } = createComputerUseServer({
     onLiveEvent: (ev) => {
-      if (ev.event === 'transcript') {
+      if (ev.event === 'ready' && !opts.dryRun) {
+        console.log('[LIVE] Audio & client ready — connecting to Gemini 4 Live...');
+      } else if (ev.event === 'transcript') {
         const who = ev.role === 'user' ? 'You' : 'AI';
         console.log(`[${who}] ${ev.text}`);
       } else if (ev.event === 'tool_call') {
@@ -59,12 +73,28 @@ async function main() {
       } else if (ev.event === 'tool_result') {
         console.log(`[Result] ${ev.name} -> ${ev.ok ? 'OK' : `BLOCKED/${ev.error}`} (${ev.durationMs}ms)`);
       } else if (ev.event === 'connected') {
-        console.log(`[LIVE] Connected to ${ev.model} (${ev.resumed ? 'resumed' : 'new session'}). Speak naturally or type commands (/mute, /unmute, /quit).`);
-      } else if (ev.event === 'reconnecting' || ev.event === 'error' || ev.event === 'ended') {
+        console.log(
+          `[LIVE] Connected to ${ev.model} (${ev.resumed ? 'resumed' : 'new session'}). Speak naturally or type commands (/mute, /unmute, /quit).`,
+        );
+      } else if (ev.event === 'reconnecting' || ev.event === 'error' || ev.event === 'status') {
         console.log(`[${ev.event.toUpperCase()}] ${ev.message || JSON.stringify(ev)}`);
+      } else if (ev.event === 'ended') {
+        console.log(`[ENDED] ${ev.message || 'Live session ended.'}`);
+        if (!opts.dryRun && !shuttingDown) {
+          shutdown();
+        }
       }
     },
   });
+
+  shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    try { rl?.close(); } catch {}
+    await liveManager.stop().catch(() => {});
+    await backend.close().catch(() => {});
+    process.exit(0);
+  };
 
   try {
     const res = await liveManager.start(opts);
@@ -74,13 +104,7 @@ async function main() {
       return;
     }
 
-    const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: false });
-    const shutdown = async () => {
-      rl.close();
-      await liveManager.stop().catch(() => {});
-      await backend.close().catch(() => {});
-      process.exit(0);
-    };
+    rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: false });
     process.on('SIGINT', shutdown);
     process.on('SIGTERM', shutdown);
 

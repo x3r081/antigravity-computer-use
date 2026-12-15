@@ -100,6 +100,7 @@ export class LiveSessionManager {
     this.captures = captures;
     this.invokeTool = invokeTool;
     this.onEvent = onEvent;
+    this.onExit = null;
 
     this.proc = null;
     this.config = null;
@@ -453,6 +454,13 @@ export class LiveSessionManager {
     const displayIndex = Math.max(0, Number.parseInt(opts.displayIndex ?? 0, 10) || 0);
     const displaySize = await this.#resolveDisplaySize(displayIndex);
     const launcher = resolveLiveClientLauncher();
+    if (!fs.existsSync(LIVE_CLIENT_SCRIPT)) {
+      const err = new Error(
+        `Missing Live client script at "${LIVE_CLIENT_SCRIPT}". Re-sync or reinstall the plugin (or check Windows Security quarantine).`,
+      );
+      err.code = 'MISSING_LIVE_CLIENT';
+      throw err;
+    }
 
     const model = opts.model || this.env.COMPUTER_USE_LIVE_MODEL || 'gemini-4-live';
     const thinkingLevel = opts.thinkingLevel || 'minimal';
@@ -601,6 +609,14 @@ export class LiveSessionManager {
           } else {
             reject(new Error(`Gemini 4 Live client exited early (code=${code}). ${stderrLog.trim()}`));
           }
+        } else if (!dryRun) {
+          this.#emit({
+            event: 'ended',
+            code,
+            message: stderrLog.trim()
+              ? `Live client exited (code=${code}): ${stderrLog.trim()}`
+              : `Live client exited (code=${code}).`,
+          });
         }
       });
     });
