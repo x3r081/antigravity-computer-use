@@ -110,6 +110,13 @@ export class WindowsBackend {
     this.seq = 0;
     this.closed = false;
     this.launcher = null;
+    this.overlayListeners = new Set();
+  }
+
+  onOverlayEvent(listener) {
+    if (typeof listener !== 'function') return () => {};
+    this.overlayListeners.add(listener);
+    return () => this.overlayListeners.delete(listener);
   }
 
   async #ensureStarted() {
@@ -168,6 +175,15 @@ export class WindowsBackend {
             ready = true;
             clearTimeout(startTimer);
             resolve(msg);
+            continue;
+          }
+
+          if (msg.notification === 'overlay_event') {
+            for (const listener of this.overlayListeners) {
+              try {
+                listener(msg);
+              } catch {}
+            }
             continue;
           }
 

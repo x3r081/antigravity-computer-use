@@ -409,6 +409,29 @@ async function main() {
 
     const resumeRes = await client.callTool('overlay', { action: 'resume' });
     assert.equal(resumeRes.meta.overlay.userStopped, false);
+    assert.equal(resumeRes.meta.overlay.endRequested, false);
+
+    // Verify overlay(action="end") stops completely (userStopped + endRequested + hidden) and halts mutations
+    const endRes = await client.callTool('overlay', { action: 'end', message: 'E2E stop completely test' });
+    assert.equal(endRes.meta.ok, true);
+    assert.equal(endRes.meta.overlay.userStopped, true);
+    assert.equal(endRes.meta.overlay.endRequested, true);
+    assert.equal(endRes.meta.overlay.visible, false);
+    const haltedAfterEnd = await client.callTool('click_element', { ref: submitBtn.ref, method: 'auto' });
+    assert.equal(haltedAfterEnd.isError, true);
+    assert.equal(haltedAfterEnd.meta.error, 'USER_STOPPED');
+    const resumeAfterEnd = await client.callTool('overlay', { action: 'resume' });
+    assert.equal(resumeAfterEnd.meta.overlay.userStopped, false);
+    assert.equal(resumeAfterEnd.meta.overlay.endRequested, false);
+    console.log('[PASS] overlay(end) stopped completely, hid overlay, halted mutations, and resume restored cleanly');
+
+    // Verify MCP App Control Center resource & entrypoint work live over stdio
+    const resRead = await client.rpc('resources/read', { uri: 'ui://computer-use/control-center.html' });
+    assert.ok(!resRead.error && resRead.result.contents[0].mimeType === 'text/html;profile=mcp-app');
+    const ccOpen = await client.callTool('open_control_center', {});
+    assert.equal(ccOpen.isError, false);
+    assert.equal(ccOpen.meta.ok, true);
+    console.log('[PASS] MCP App Control Center (ui://computer-use/control-center.html + open_control_center) verified live');
 
     // Verify protected-app guard blocks background UIA, manage_window, focus_window, and coordinate click against a protected target
     const protClient = startMcpClient({
@@ -418,7 +441,7 @@ async function main() {
     try {
       await protClient.rpc('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'e2e-prot', version: '1' } });
       const protUi = await protClient.callTool('inspect_ui', { hwnd: win.hwnd, interactiveOnly: true });
-      assert.equal(protUi.isError, false);
+      assert.equal(protUi.isError, false, `protUi failed: ${JSON.stringify(protUi.meta)}`);
       const protBtn = protUi.meta.elements.find((e) => e.controlType === 'Button' && e.name.includes('Run Submit'));
       assert.ok(protBtn, 'Missing submit button in protected client UIA tree');
 

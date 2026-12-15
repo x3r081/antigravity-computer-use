@@ -26,6 +26,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 if hasattr(sys.stdin, "reconfigure"):
@@ -67,7 +68,27 @@ RESTORE_CURSOR = _env_bool("COMPUTER_USE_RESTORE_CURSOR", True)
 BACKGROUND_FIRST = _env_bool("COMPUTER_USE_BACKGROUND_FIRST", True)
 USER_YIELD_MS = _env_int("COMPUTER_USE_USER_YIELD_MS", 1200, 0, 15000)
 
-OVERLAY = OverlayClient(enabled=OVERLAY_ENABLED, exclude_from_capture=OVERLAY_EXCLUDE_CAPTURE)
+_STDOUT_LOCK = threading.Lock()
+
+
+def write_msg(obj):
+    with _STDOUT_LOCK:
+        sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+
+
+def _on_overlay_event(ev):
+    try:
+        write_msg({"notification": "overlay_event", **(ev or {})})
+    except Exception:
+        pass
+
+
+OVERLAY = OverlayClient(
+    enabled=OVERLAY_ENABLED,
+    exclude_from_capture=OVERLAY_EXCLUDE_CAPTURE,
+    on_event=_on_overlay_event,
+)
 _OVERLAY_STARTED = False
 
 
@@ -1425,11 +1446,6 @@ def launch_app(target: str = "", args=None) -> dict:
 # =============================================================================
 # JSON-Lines Command Loop
 # =============================================================================
-def write_msg(obj):
-    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
-
-
 def overlay_annotate(annotations=None, duration_ms: int = 4000, clear: bool = False) -> dict:
     items = list(annotations or [])
     OVERLAY.set_annotations(items, duration_ms=int(duration_ms or 0), clear=bool(clear))
@@ -1454,11 +1470,25 @@ def overlay_control(action: str = "status", message: str = "") -> dict:
     elif act == "stop":
         _ensure_overlay()
         OVERLAY.set_user_stopped(True, message or "Stopped via overlay control")
+    elif act == "end":
+        _ensure_overlay()
+        OVERLAY.end_completely(message or "Stopped completely")
     elif act == "resume":
         _ensure_overlay()
         OVERLAY.set_user_stopped(False)
         if message:
             OVERLAY.set_status(message, "active")
+    elif act == "live_on":
+        _ensure_overlay()
+        OVERLAY.set_user_stopped(False)
+        OVERLAY.set_live_mode(True)
+        OVERLAY.show()
+        OVERLAY.set_status(message or "Live • Listening...", "active")
+    elif act == "live_off":
+        OVERLAY.set_live_mode(False)
+        OVERLAY.hide()
+    elif act in ("mute", "unmute"):
+        OVERLAY.set_muted(act == "mute")
     elif act != "status":
         raise ValueError(f"Unsupported overlay action: {action}")
     return {"ok": True, "overlay": OVERLAY.get_state()}

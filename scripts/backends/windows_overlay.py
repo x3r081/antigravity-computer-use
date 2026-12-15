@@ -165,7 +165,10 @@ class OverlayClient:
                     with self._lock:
                         self._end_requested = True
                         self._user_stopped = True
-                        self._stop_reason = "Live session ended via top control bar"
+                        self._visible = False
+                        self._mode = "stopped"
+                        self._stop_reason = ev.get("reason") or "Stopped completely via top control bar"
+                        self._status_text = "Computer Use • STOPPED"
                 if self._on_event is not None and etype in ("stopped", "resumed", "mute_toggled", "end_session"):
                     try:
                         self._on_event(ev)
@@ -220,9 +223,26 @@ class OverlayClient:
             self._muted = bool(muted)
         self._send({"cmd": "muted", "muted": bool(muted)})
 
+    def set_live_mode(self, enabled: bool):
+        with self._lock:
+            self.live_mode = bool(enabled)
+        self._send({"cmd": "live_mode", "enabled": bool(enabled)})
+
+    def end_completely(self, reason: str = "Stopped completely via overlay control"):
+        with self._lock:
+            self._end_requested = True
+            self._user_stopped = True
+            self._visible = False
+            self._mode = "stopped"
+            self._stop_reason = reason
+            self._status_text = "Computer Use • STOPPED"
+        self._send({"cmd": "end_completely", "text": self._status_text})
+
     def set_user_stopped(self, stopped: bool, reason: str = "Stopped by user"):
         with self._lock:
             self._user_stopped = bool(stopped)
+            if not stopped:
+                self._end_requested = False
             self._stop_reason = reason if stopped else None
             self._mode = "stopped" if stopped else "active"
             self._status_text = "Computer Use • STOPPED" if stopped else "Computer Use • Active"
@@ -324,6 +344,7 @@ class OverlayClient:
                 "running": bool(self._proc and self._proc.poll() is None),
                 "visible": self._visible,
                 "userStopped": self._user_stopped,
+                "endRequested": self._end_requested,
                 "muted": self._muted,
                 "liveMode": self.live_mode,
                 "stopReason": self._stop_reason,
@@ -433,8 +454,14 @@ def _run_overlay_process(cfg: dict):
         _configure_hwnd(_get_win32_hwnd(w), click_through=True, exclude_capture=exclude_capture)
         borders.append(w)
 
-    # 2. Top-center floating control pill with clickable Stop / Resume (and Mute/End in Live Mode)
-    pill_w, pill_h = (560, 40) if live_mode else (410, 38)
+    # 2. Top-center floating control pill with Pause/Resume, End (stop completely), and Live Mic toggle
+    live_flag = [live_mode]
+    pill_h = 40
+
+    def _compute_bar_width() -> int:
+        return 580 if live_flag[0] else 470
+
+    pill_w = _compute_bar_width()
     pill_x = mx + (mw - pill_w) // 2
     pill_y = my + border_px + 6
 
@@ -496,7 +523,7 @@ def _run_overlay_process(cfg: dict):
             bw.configure(bg=color)
         bar.configure(bg=color)
         dot_canvas.itemconfig(dot_id, fill=color)
-        max_chars = 60 if live_mode else 46
+        max_chars = 48 if live_flag[0] else 42
         status_lbl.configure(text=text[:max_chars])
         ptr_canvas.itemconfig(ptr_arrow, outline=color)
         ptr_canvas.itemconfig(ptr_badge_bg, outline=color)
@@ -505,23 +532,19 @@ def _run_overlay_process(cfg: dict):
         if mode == "stopped":
             stop_btn.configure(text="▶  Resume", bg="#16A34A", activebackground="#15803D")
         else:
-            stop_btn.configure(text="■  Stop", bg="#DC2626", activebackground="#B91C1C")
+            stop_btn.configure(text="⏸  Pause", bg="#D97706", activebackground="#B45309")
 
     def on_stop_click():
         if state["stopped"]:
             state["stopped"] = False
-            apply_theme("active", "Computer Use • Live" if live_mode else "Computer Use • Active")
+            apply_theme("active", "Computer Use • Live" if live_flag[0] else "Computer Use • Active")
             _emit({"event": "resumed"})
         else:
             state["stopped"] = True
-            apply_theme("stopped", "Computer Use • STOPPED")
-            _emit({"event": "stopped", "reason": "Stopped manually via top control bar"})
-
-    mute_btn = None
+            apply_theme("stopped", "Computer Use • PAUSED")
+            _emit({"event": "stopped", "reason": "Paused manually via top control bar"})
 
     def update_mute_btn():
-        if mute_btn is None:
-            return
         if state["muted"]:
             mute_btn.configure(text="Mic Off", bg="#475569", activebackground="#334155")
         else:
@@ -534,60 +557,76 @@ def _run_overlay_process(cfg: dict):
 
     def on_end_click():
         state["stopped"] = True
-        _emit({"event": "end_session"})
+        apply_theme("stopped", "Computer Use • STOPPED")
+        set_visible(False)
+        _emit({"event": "end_session", "reason": "Stopped completely via top control bar"})
 
-    if live_mode:
-        end_btn = tk.Button(
-            inner,
-            text="End",
-            command=on_end_click,
-            bg="#334155",
-            fg="#FFFFFF",
-            activebackground="#1E293B",
-            activeforeground="#FFFFFF",
-            relief=tk.FLAT,
-            bd=0,
-            padx=10,
-            pady=2,
-            cursor="hand2",
-            font=("Segoe UI", 9, "bold"),
-        )
-        end_btn.pack(side=tk.RIGHT, padx=(4, 6), pady=3)
-
-    stop_btn = tk.Button(
+    end_btn = tk.Button(
         inner,
-        text="■  Stop",
-        command=on_stop_click,
+        text="✕  End",
+        command=on_end_click,
         bg="#DC2626",
         fg="#FFFFFF",
         activebackground="#B91C1C",
         activeforeground="#FFFFFF",
         relief=tk.FLAT,
         bd=0,
-        padx=12,
+        padx=10,
         pady=2,
         cursor="hand2",
         font=("Segoe UI", 9, "bold"),
     )
-    stop_btn.pack(side=tk.RIGHT, padx=(4, 6 if not live_mode else 2), pady=3)
+    end_btn.pack(side=tk.RIGHT, padx=(4, 6), pady=3)
+
+    stop_btn = tk.Button(
+        inner,
+        text="⏸  Pause",
+        command=on_stop_click,
+        bg="#D97706",
+        fg="#FFFFFF",
+        activebackground="#B45309",
+        activeforeground="#FFFFFF",
+        relief=tk.FLAT,
+        bd=0,
+        padx=10,
+        pady=2,
+        cursor="hand2",
+        font=("Segoe UI", 9, "bold"),
+    )
+    stop_btn.pack(side=tk.RIGHT, padx=(4, 2), pady=3)
+
+    mute_btn = tk.Button(
+        inner,
+        text="Mic On",
+        command=on_mute_click,
+        bg="#0284C7",
+        fg="#FFFFFF",
+        activebackground="#0369A1",
+        activeforeground="#FFFFFF",
+        relief=tk.FLAT,
+        bd=0,
+        padx=10,
+        pady=2,
+        cursor="hand2",
+        font=("Segoe UI", 9, "bold"),
+    )
+    mute_packed = [False]
+
+    def apply_live_mode(enabled: bool):
+        live_flag[0] = bool(enabled)
+        if live_flag[0] and not mute_packed[0]:
+            mute_btn.pack(side=tk.RIGHT, padx=(6, 2), pady=3)
+            mute_packed[0] = True
+        elif not live_flag[0] and mute_packed[0]:
+            mute_btn.pack_forget()
+            mute_packed[0] = False
+        new_w = _compute_bar_width()
+        new_x = mx + (mw - new_w) // 2
+        bar.geometry(f"{new_w}x{pill_h}+{new_x}+{pill_y}")
+        inner.place(x=2, y=2, width=new_w - 4, height=pill_h - 4)
 
     if live_mode:
-        mute_btn = tk.Button(
-            inner,
-            text="Mic On",
-            command=on_mute_click,
-            bg="#0284C7",
-            fg="#FFFFFF",
-            activebackground="#0369A1",
-            activeforeground="#FFFFFF",
-            relief=tk.FLAT,
-            bd=0,
-            padx=10,
-            pady=2,
-            cursor="hand2",
-            font=("Segoe UI", 9, "bold"),
-        )
-        mute_btn.pack(side=tk.RIGHT, padx=(6, 2), pady=3)
+        apply_live_mode(True)
 
     # 3. Artificial AI Mouse Pointer (glowing arrow + "AI" pill badge, click-through)
     ptr_w, ptr_h = 84, 52
@@ -830,6 +869,12 @@ def _run_overlay_process(cfg: dict):
             elif cmd == "muted":
                 state["muted"] = bool(msg.get("muted", False))
                 update_mute_btn()
+            elif cmd == "live_mode":
+                apply_live_mode(bool(msg.get("enabled", False)))
+            elif cmd == "end_completely":
+                state["stopped"] = True
+                apply_theme("stopped", msg.get("text", "Computer Use • STOPPED"))
+                set_visible(False)
             elif cmd == "annotate":
                 render_annotations(
                     msg.get("annotations") or [],

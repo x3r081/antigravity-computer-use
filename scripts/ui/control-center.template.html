@@ -1,0 +1,618 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Computer Use — Control Center</title>
+    <style>
+      :root {
+        --bg-1: var(--color-background-primary, #0f172a);
+        --bg-2: var(--color-background-secondary, #162033);
+        --bg-3: var(--color-background-tertiary, #1e293b);
+        --fg-1: var(--color-text-primary, #f1f5f9);
+        --fg-2: var(--color-text-secondary, #94a3b8);
+        --fg-3: var(--color-text-tertiary, #64748b);
+        --bd-1: var(--color-border-primary, rgba(148, 163, 184, 0.22));
+        --bd-2: var(--color-border-secondary, rgba(148, 163, 184, 0.14));
+        --accent: var(--color-text-info, #38bdf8);
+        --accent-bg: var(--color-background-info, rgba(56, 189, 248, 0.14));
+        --success: var(--color-text-success, #22c55e);
+        --success-bg: var(--color-background-success, rgba(34, 197, 94, 0.14));
+        --warn: var(--color-text-warning, #f59e0b);
+        --warn-bg: var(--color-background-warning, rgba(245, 158, 11, 0.14));
+        --danger: var(--color-text-danger, #ef4444);
+        --danger-bg: var(--color-background-danger, rgba(239, 68, 68, 0.14));
+        --font: var(--font-sans, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif);
+        --radius: 10px;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        background: var(--bg-1);
+        color: var(--fg-1);
+        font-family: var(--font);
+        font-size: 13px;
+        line-height: 1.45;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      .shell {
+        max-width: 820px;
+        margin: 0 auto;
+        padding: 16px;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+
+      /* Header */
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        flex-wrap: wrap;
+      }
+
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        min-width: 0;
+      }
+
+      .brand-icon {
+        width: 32px;
+        height: 32px;
+        border-radius: 8px;
+        background: linear-gradient(135deg, #0ea5e9, #6366f1);
+        display: grid;
+        place-items: center;
+        color: #fff;
+        flex-shrink: 0;
+      }
+
+      .brand-title {
+        font-size: 15px;
+        font-weight: 650;
+        letter-spacing: -0.01em;
+        margin: 0;
+      }
+
+      .brand-sub {
+        font-size: 11.5px;
+        color: var(--fg-2);
+        margin: 0;
+      }
+
+      .header-right {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 4px 10px;
+        border-radius: 999px;
+        font-size: 11.5px;
+        font-weight: 600;
+        border: 1px solid var(--bd-1);
+        background: var(--bg-2);
+        color: var(--fg-1);
+        white-space: nowrap;
+      }
+
+      .pill .dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: var(--fg-3);
+      }
+
+      .pill.live {
+        border-color: rgba(34, 197, 94, 0.45);
+        background: var(--success-bg);
+        color: var(--success);
+      }
+      .pill.live .dot {
+        background: var(--success);
+        box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.25);
+      }
+
+      .pill.active {
+        border-color: rgba(56, 189, 248, 0.45);
+        background: var(--accent-bg);
+        color: var(--accent);
+      }
+      .pill.active .dot {
+        background: var(--accent);
+      }
+
+      .pill.paused {
+        border-color: rgba(245, 158, 11, 0.5);
+        background: var(--warn-bg);
+        color: var(--warn);
+      }
+      .pill.paused .dot {
+        background: var(--warn);
+      }
+
+      .pill.stopped {
+        border-color: rgba(239, 68, 68, 0.5);
+        background: var(--danger-bg);
+        color: var(--danger);
+      }
+      .pill.stopped .dot {
+        background: var(--danger);
+      }
+
+      /* Cards */
+      .card {
+        background: var(--bg-2);
+        border: 1px solid var(--bd-1);
+        border-radius: var(--radius);
+        padding: 14px;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+
+      .card-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+
+      .card-title {
+        font-size: 13px;
+        font-weight: 650;
+        margin: 0;
+        display: flex;
+        align-items: center;
+        gap: 7px;
+      }
+
+      .card-hint {
+        font-size: 11.5px;
+        color: var(--fg-2);
+      }
+
+      /* Buttons */
+      .btn-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+
+      button {
+        font-family: inherit;
+        font-size: 12.5px;
+        font-weight: 600;
+        border-radius: 8px;
+        border: 1px solid var(--bd-1);
+        background: var(--bg-3);
+        color: var(--fg-1);
+        padding: 8px 13px;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        transition: opacity 0.12s ease, transform 0.08s ease, border-color 0.12s ease;
+      }
+
+      button:hover:not(:disabled) {
+        opacity: 0.92;
+        border-color: var(--accent);
+      }
+
+      button:active:not(:disabled) {
+        transform: translateY(1px);
+      }
+
+      button:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
+
+      button.primary {
+        background: #0284c7;
+        border-color: #0284c7;
+        color: #ffffff;
+      }
+
+      button.success {
+        background: #16a34a;
+        border-color: #16a34a;
+        color: #ffffff;
+      }
+
+      button.warn {
+        background: #d97706;
+        border-color: #d97706;
+        color: #ffffff;
+      }
+
+      button.danger {
+        background: #dc2626;
+        border-color: #dc2626;
+        color: #ffffff;
+      }
+
+      button.ghost {
+        background: transparent;
+        border-color: var(--bd-1);
+        color: var(--fg-2);
+        padding: 5px 9px;
+        font-size: 12px;
+      }
+
+      button.grow {
+        flex: 1 1 140px;
+      }
+
+      /* Controls grid */
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+        gap: 8px;
+      }
+
+      .field {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+
+      .field label {
+        font-size: 11px;
+        font-weight: 600;
+        color: var(--fg-2);
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+      }
+
+      select,
+      input[type="text"] {
+        font-family: inherit;
+        font-size: 12.5px;
+        color: var(--fg-1);
+        background: var(--bg-1);
+        border: 1px solid var(--bd-1);
+        border-radius: 7px;
+        padding: 6px 9px;
+        outline: none;
+      }
+
+      select:focus,
+      input[type="text"]:focus {
+        border-color: var(--accent);
+      }
+
+      .checks {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 14px;
+        align-items: center;
+      }
+
+      .check {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 12px;
+        color: var(--fg-2);
+        cursor: pointer;
+        user-select: none;
+      }
+
+      .check input {
+        accent-color: #0284c7;
+        cursor: pointer;
+      }
+
+      .steer-row {
+        display: flex;
+        gap: 8px;
+      }
+
+      .steer-row input {
+        flex: 1;
+        min-width: 0;
+      }
+
+      /* Banner */
+      .banner {
+        border-radius: 8px;
+        padding: 9px 11px;
+        font-size: 12px;
+        border: 1px solid var(--bd-1);
+        display: none;
+      }
+
+      .banner.show {
+        display: block;
+      }
+
+      .banner.warn {
+        background: var(--warn-bg);
+        border-color: rgba(245, 158, 11, 0.4);
+        color: var(--fg-1);
+      }
+
+      .banner.error {
+        background: var(--danger-bg);
+        border-color: rgba(239, 68, 68, 0.45);
+        color: var(--fg-1);
+      }
+
+      .banner.info {
+        background: var(--accent-bg);
+        border-color: rgba(56, 189, 248, 0.4);
+        color: var(--fg-1);
+      }
+
+      /* Meta grid */
+      .kv-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+        gap: 8px;
+      }
+
+      .kv {
+        background: var(--bg-1);
+        border: 1px solid var(--bd-2);
+        border-radius: 8px;
+        padding: 8px 10px;
+        min-width: 0;
+      }
+
+      .kv-label {
+        font-size: 10.5px;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--fg-2);
+        margin-bottom: 2px;
+      }
+
+      .kv-val {
+        font-size: 12.5px;
+        font-weight: 600;
+        color: var(--fg-1);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      /* Event feed */
+      .feed {
+        background: var(--bg-1);
+        border: 1px solid var(--bd-2);
+        border-radius: 8px;
+        max-height: 200px;
+        overflow-y: auto;
+        padding: 8px 10px;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        font-size: 12px;
+      }
+
+      .feed-empty {
+        color: var(--fg-3);
+        font-style: italic;
+        padding: 6px 2px;
+      }
+
+      .feed-item {
+        display: flex;
+        align-items: baseline;
+        gap: 8px;
+        line-height: 1.4;
+      }
+
+      .tag {
+        font-size: 10px;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.03em;
+        padding: 1px 6px;
+        border-radius: 4px;
+        flex-shrink: 0;
+        background: var(--bg-3);
+        color: var(--fg-2);
+      }
+
+      .tag.user {
+        background: var(--accent-bg);
+        color: var(--accent);
+      }
+      .tag.model {
+        background: rgba(168, 85, 247, 0.16);
+        color: #c084fc;
+      }
+      .tag.tool {
+        background: var(--success-bg);
+        color: var(--success);
+      }
+      .tag.err {
+        background: var(--danger-bg);
+        color: var(--danger);
+      }
+
+      .feed-text {
+        color: var(--fg-1);
+        word-break: break-word;
+      }
+
+      .hidden {
+        display: none !important;
+      }
+
+      .svg-ico {
+        width: 14px;
+        height: 14px;
+        flex-shrink: 0;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="shell">
+      <header class="header">
+        <div class="brand">
+          <div class="brand-icon" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2" y="3" width="20" height="14" rx="2"></rect>
+              <path d="M8 21h8"></path>
+              <path d="M12 17v4"></path>
+            </svg>
+          </div>
+          <div>
+            <h1 class="brand-title">Computer Use</h1>
+            <p class="brand-sub">Desktop Automation &amp; Gemini 4 Live Control Center</p>
+          </div>
+        </div>
+        <div class="header-right">
+          <span id="statusPill" class="pill"><span class="dot"></span><span id="statusPillText">Connecting…</span></span>
+          <button id="refreshBtn" class="ghost" title="Refresh status">↻ Refresh</button>
+        </div>
+      </header>
+
+      <div id="alertBanner" class="banner" role="status"></div>
+
+      <!-- Primary Safety & Master Stop Bar -->
+      <section class="card">
+        <div class="card-head">
+          <h2 class="card-title">Master Control &amp; Safety</h2>
+          <span class="card-hint">Hotkey: Ctrl+Alt+Esc • Fail-safe: top-left corner</span>
+        </div>
+        <div class="btn-row">
+          <button id="pauseResumeBtn" class="warn grow">⏸ Pause</button>
+          <button id="stopCompletelyBtn" class="danger grow">✕ Stop Completely</button>
+          <button id="overlayToggleBtn">Hide Screen Frame</button>
+        </div>
+      </section>
+
+      <!-- Gemini 4 Live Voice + Video Control -->
+      <section class="card">
+        <div class="card-head">
+          <h2 class="card-title">Gemini 4 Live Voice + Video</h2>
+          <span id="apiKeyBadge" class="pill">Checking API key…</span>
+        </div>
+
+        <div class="btn-row">
+          <button id="liveStartStopBtn" class="primary grow">🎙 Start Live Voice + Video</button>
+          <button id="muteBtn" class="hidden">🔇 Mute Mic</button>
+          <button id="dryRunBtn" class="ghost" title="Verify local audio devices, WebSocket config, and screen capture without connecting">Check Setup</button>
+        </div>
+
+        <div id="liveOptions">
+          <div class="grid">
+            <div class="field">
+              <label for="voiceSelect">Voice</label>
+              <select id="voiceSelect">
+                <option value="Aoede" selected>Aoede</option>
+                <option value="Kore">Kore</option>
+                <option value="Puck">Puck</option>
+                <option value="Charon">Charon</option>
+                <option value="Fenrir">Fenrir</option>
+                <option value="">Default</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="viewSelect">Video Framing</label>
+              <select id="viewSelect">
+                <option value="auto" selected>Auto (Zoom Active Window)</option>
+                <option value="active_window">Always Active Window</option>
+                <option value="display">Full Monitor</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="thinkingSelect">Thinking</label>
+              <select id="thinkingSelect">
+                <option value="minimal" selected>Minimal (Fastest)</option>
+                <option value="low">Low</option>
+                <option value="medium">Medium</option>
+              </select>
+            </div>
+          </div>
+          <div class="checks" style="margin-top: 10px">
+            <label class="check"><input id="audioCheck" type="checkbox" checked /> Voice microphone &amp; speaker</label>
+            <label class="check"><input id="gridCheck" type="checkbox" checked /> 0..1000 calibration grid</label>
+            <label class="check"><input id="proactiveCheck" type="checkbox" /> Proactive video</label>
+          </div>
+        </div>
+
+        <div id="steerWrap" class="steer-row hidden">
+          <input id="steerInput" type="text" placeholder="Type an instruction to steer the Live session…" />
+          <button id="steerSendBtn" class="primary">Send</button>
+        </div>
+      </section>
+
+      <!-- Desktop Telemetry -->
+      <section class="card">
+        <div class="card-head">
+          <h2 class="card-title">Desktop Environment</h2>
+          <span id="platformHint" class="card-hint">—</span>
+        </div>
+        <div class="kv-grid">
+          <div class="kv">
+            <div class="kv-label">Active Window</div>
+            <div id="kvWindow" class="kv-val">—</div>
+          </div>
+          <div class="kv">
+            <div class="kv-label">Displays</div>
+            <div id="kvDisplays" class="kv-val">—</div>
+          </div>
+          <div class="kv">
+            <div class="kv-label">Live Video Frames</div>
+            <div id="kvFrames" class="kv-val">0</div>
+          </div>
+          <div class="kv">
+            <div class="kv-label">Guardrails</div>
+            <div id="kvSafety" class="kv-val">—</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Recent Live Events & Transcripts -->
+      <section class="card">
+        <div class="card-head">
+          <h2 class="card-title">Activity &amp; Transcripts</h2>
+          <span id="feedMeta" class="card-hint">Live feed</span>
+        </div>
+        <div id="feedList" class="feed">
+          <div class="feed-empty">No recent Live events yet. Click “Start Live Voice + Video” above to begin.</div>
+        </div>
+      </section>
+
+      <!-- Conversation Shortcuts (shown only in side pane / inline where host supports message) -->
+      <section id="chatActionsCard" class="card hidden">
+        <div class="card-head">
+          <h2 class="card-title">Quick Agent Tasks</h2>
+          <span class="card-hint">Sends a prompt to the active conversation</span>
+        </div>
+        <div class="btn-row">
+          <button class="chat-prompt-btn" data-prompt="Take a UI-annotated screenshot of my active window and list its interactive controls.">Inspect Active Window</button>
+          <button class="chat-prompt-btn" data-prompt="List my open desktop windows and displays.">List Windows</button>
+          <button class="chat-prompt-btn" data-prompt="Check Computer Use desktop status and active safety guardrails.">Check Status</button>
+        </div>
+      </section>
+    </div>
+
+    <script type="module">
+/* __BUNDLED_APP_JS__ */
+    </script>
+  </body>
+</html>

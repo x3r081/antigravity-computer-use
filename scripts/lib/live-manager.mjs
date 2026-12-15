@@ -148,6 +148,7 @@ export class LiveSessionManager {
     this.audioProc = null;
     this.audioStopping = false;
     this.micPending = Buffer.alloc(0);
+    this.unsubOverlay = null;
 
     this.config = null;
     this.startedAt = null;
@@ -612,11 +613,27 @@ export class LiveSessionManager {
     }
   }
 
+  #handleOverlayEvent(ev) {
+    if (!this.isRunning()) return;
+    if (ev?.event === 'end_session') {
+      const reason = ev.reason || 'Stopped completely via top control bar.';
+      this.stop()
+        .then(() => this.#emit({ event: 'ended', message: reason }))
+        .catch(() => {});
+      return;
+    }
+    if (ev?.event === 'mute_toggled') {
+      try {
+        this.setMuted(Boolean(ev.muted), { fromOverlay: true });
+      } catch {}
+    }
+  }
+
   #handleSocketEvent(ev) {
     if (ev.event === 'connected') {
       this.state = 'connected';
       this.#startFrameLoop(this.config?.fps ?? 1.0);
-      this.backend?.overlayControl?.({ action: 'show', message: 'Live • Listening...' }).catch(() => {});
+      this.backend?.overlayControl?.({ action: 'live_on', message: 'Live • Listening...' }).catch(() => {});
       this.#emit(ev);
       return;
     }
@@ -650,8 +667,10 @@ export class LiveSessionManager {
       this.active = false;
       this.state = 'idle';
       this.#stopFrameLoop();
+      this.unsubOverlay?.();
+      this.unsubOverlay = null;
       this.#stopAudioBridge().catch(() => {});
-      this.backend?.overlayControl?.({ action: 'hide' }).catch(() => {});
+      this.backend?.overlayControl?.({ action: 'live_off' }).catch(() => {});
       this.#emit(ev);
       return;
     }
@@ -817,12 +836,16 @@ export class LiveSessionManager {
     });
 
     this.active = true;
+    this.unsubOverlay?.();
+    this.unsubOverlay = this.backend?.onOverlayEvent?.((ev) => this.#handleOverlayEvent(ev)) || null;
     try {
       await this.socket.connect(15000);
     } catch (err) {
       this.active = false;
       this.state = 'idle';
       this.lastError = err?.message || String(err);
+      this.unsubOverlay?.();
+      this.unsubOverlay = null;
       this.socket?.close();
       this.socket = null;
       await this.#stopAudioBridge().catch(() => {});
@@ -852,7 +875,7 @@ export class LiveSessionManager {
     return { ok: true, sent: true, length: str.length };
   }
 
-  setMuted(muted) {
+  setMuted(muted, { fromOverlay = false } = {}) {
     if (!this.isRunning()) {
       const err = new Error('No Gemini 4 Live session is currently running.');
       err.code = 'LIVE_NOT_RUNNING';
@@ -863,12 +886,17 @@ export class LiveSessionManager {
     if (this.muted) {
       this.socket?.sendAudioStreamEnd();
     }
+    if (!fromOverlay) {
+      this.backend?.overlayControl?.({ action: this.muted ? 'mute' : 'unmute' }).catch(() => {});
+    }
     this.#emit({ event: 'status', message: this.muted ? 'Microphone muted.' : 'Microphone unmuted.' });
     return { ok: true, muted: this.muted };
   }
 
   async stop() {
     this.#stopFrameLoop();
+    this.unsubOverlay?.();
+    this.unsubOverlay = null;
     const wasRunning = this.active || Boolean(this.socket) || Boolean(this.audioProc);
     this.active = false;
     this.state = 'idle';
@@ -881,7 +909,7 @@ export class LiveSessionManager {
     await this.#stopAudioBridge().catch(() => {});
 
     if (wasRunning) {
-      await this.backend?.overlayControl?.({ action: 'hide' }).catch(() => {});
+      await this.backend?.overlayControl?.({ action: 'live_off' }).catch(() => {});
     }
     return { ok: true, stopped: true, wasRunning };
   }

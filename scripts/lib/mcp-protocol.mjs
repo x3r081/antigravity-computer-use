@@ -12,10 +12,11 @@ const SUPPORTED_PROTOCOL_VERSIONS = new Set([
 ]);
 
 export class McpStdioServer {
-  constructor({ name, version, instructions = '', tools = [], onClose = null }) {
+  constructor({ name, version, instructions = '', tools = [], resources = [], onClose = null }) {
     this.serverInfo = { name, version };
     this.instructions = instructions;
     this.tools = new Map();
+    this.resources = new Map();
     this.onClose = onClose;
     this.framing = 'ndjson';
     this.buffer = Buffer.alloc(0);
@@ -24,10 +25,17 @@ export class McpStdioServer {
     for (const tool of tools) {
       this.registerTool(tool);
     }
+    for (const resource of resources) {
+      this.registerResource(resource);
+    }
   }
 
   registerTool(tool) {
     this.tools.set(tool.name, tool);
+  }
+
+  registerResource(resource) {
+    this.resources.set(resource.uri, resource);
   }
 
   start(input = process.stdin, output = process.stdout) {
@@ -150,6 +158,7 @@ export class McpStdioServer {
           protocolVersion,
           capabilities: {
             tools: { listChanged: false },
+            ...(this.resources.size > 0 ? { resources: { listChanged: false } } : {}),
           },
           serverInfo: this.serverInfo,
           ...(this.instructions ? { instructions: this.instructions } : {}),
@@ -168,9 +177,11 @@ export class McpStdioServer {
       for (const tool of this.tools.values()) {
         list.push({
           name: tool.name,
+          ...(tool.title ? { title: tool.title } : {}),
           description: tool.description,
           inputSchema: tool.inputSchema,
           ...(tool.annotations ? { annotations: tool.annotations } : {}),
+          ...(tool._meta ? { _meta: tool._meta } : {}),
         });
       }
       this.#send({ jsonrpc: '2.0', id, result: { tools: list } });
@@ -178,7 +189,54 @@ export class McpStdioServer {
     }
 
     if (method === 'resources/list') {
-      this.#send({ jsonrpc: '2.0', id, result: { resources: [] } });
+      const list = [];
+      for (const res of this.resources.values()) {
+        list.push({
+          uri: res.uri,
+          name: res.name,
+          ...(res.description ? { description: res.description } : {}),
+          mimeType: res.mimeType,
+          ...(res._meta ? { _meta: res._meta } : {}),
+        });
+      }
+      this.#send({ jsonrpc: '2.0', id, result: { resources: list } });
+      return;
+    }
+
+    if (method === 'resources/read') {
+      const uri = params?.uri;
+      const resource = uri ? this.resources.get(uri) : null;
+      if (!resource) {
+        this.#send({
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32602, message: `Unknown resource URI: ${uri}` },
+        });
+        return;
+      }
+      try {
+        const text = typeof resource.read === 'function' ? await resource.read() : String(resource.text || '');
+        this.#send({
+          jsonrpc: '2.0',
+          id,
+          result: {
+            contents: [
+              {
+                uri: resource.uri,
+                mimeType: resource.mimeType,
+                text,
+                ...(resource._meta ? { _meta: resource._meta } : {}),
+              },
+            ],
+          },
+        });
+      } catch (err) {
+        this.#send({
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32603, message: err?.message || String(err) },
+        });
+      }
       return;
     }
 
@@ -245,6 +303,17 @@ export function textResult(data) {
   const text = typeof data === 'string' ? data : JSON.stringify(data, null, 2);
   return {
     content: [{ type: 'text', text }],
+  };
+}
+
+export function appResult(structuredContent, textSummary = null) {
+  const text =
+    typeof textSummary === 'string'
+      ? textSummary
+      : JSON.stringify(structuredContent, null, 2);
+  return {
+    content: [{ type: 'text', text }],
+    structuredContent,
   };
 }
 

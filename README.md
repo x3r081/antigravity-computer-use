@@ -17,9 +17,15 @@ Give Antigravity DPI-aware desktop vision, OS UI Automation element targeting, m
   - **Compound `batch` tool**: Execute 1–15 ordered desktop actions in a **single LLM turn** with per-step safety enforcement and instant halt on the first error — slashing multi-step round-trip latency by 3×–5×.
   - **Inline post-action observation (`observeAfter`)**: Pass `observeAfter: "screenshot"`, `"screenshot_ui"`, or `"ui"` directly on `batch`, `click`, `click_element`, `type_text`, `press_keys`, or `set_element_value` to receive the updated JPEG frame or refreshed UIA refs in the same tool response.
   - **Fast local Windows pipeline**: Persistent `mss` capture handle, fast `compress_level=1` PNG / compact JPEG encoding, PID metadata caching, single-IPC `preflight` checks, and targeted COM UIA pattern queries.
+- **Native Antigravity Control Center UI (`open_control_center` — Sidebar & Side Pane MCP App)**:
+  - Open **Computer Use** directly from Antigravity's **left sidebar** or **side pane `+` menu** — no prompt required!
+  - One-click **Start Live Voice + Video**, **End Live Session**, **Mute / Unmute Mic**, **Pause / Resume**, **Stop Completely**, **Show / Hide Screen Frame**, quick text steering, and a real-time transcript & tool activity feed themed natively to Antigravity light/dark mode.
 - **Visual Overlay, Artificial AI Pointer, On-Screen Annotations & Instant Stop (Windows)**:
-  - **Subtle glowing screen frame** around your monitor whenever Computer Use is active (cyan = active, emerald = background UIA, amber = yielding to your input, red = stopped).
-  - **Top-center Stop bar + `Ctrl+Alt+Esc` emergency hotkey** (`Computer Use • Active | [■ Stop]`) lets you halt all automation instantly (`USER_STOPPED`) without installing any global keyboard hook (`RegisterHotKey`), and toggle **Resume** when ready.
+  - **Subtle glowing screen frame** around your monitor whenever Computer Use is active (cyan = active, emerald = background UIA, amber = yielding to your input, red = paused/stopped).
+  - **Top-center control bar + `Ctrl+Alt+Esc` emergency hotkey** (`Computer Use • Active | [⏸ Pause] [✕ End]`, plus `[Mic On/Off]` during Live Mode):
+    - **`⏸ Pause` / `▶ Resume`**: halts automation immediately (`USER_STOPPED`) while keeping the bar ready to resume.
+    - **`✕ End` (Stop Completely)**: halts automation, terminates any active Gemini 4 Live session (closing WebSocket & audio immediately), and dismisses the entire screen overlay.
+    - **`Ctrl+Alt+Esc`** registered via Win32 `RegisterHotKey` — zero global keyboard hooks.
   - **Artificial AI mouse pointer, click ripples & `annotate_screen` callouts**: Show exactly where the agent is pointing/clicking, and draw temporary highlight boxes, arrows, or labels directly on your screen (automatically excluded from agent screenshots via `WDA_EXCLUDEFROMCAPTURE`).
 - **Non-Intrusive Background Mode & Anti-Interference Safeguards**:
   - **Background UIA-first**: On Windows, `click_element(method="auto")` and `set_element_value` prefer native UI Automation patterns (`Invoke`, `Toggle`, `SelectionItem`, `Value`) that act on native apps **without moving your real mouse cursor or stealing focus**.
@@ -45,7 +51,7 @@ Give Antigravity DPI-aware desktop vision, OS UI Automation element targeting, m
 
 | Component | Name / Path | Purpose |
 | --- | --- | --- |
-| **MCP Server** | `computer-use_desktop` (`mcp_config.json`) | Local stdio MCP server exposing 25 desktop tools (7 core tools loaded eagerly; 18 secondary tools loaded lazily). |
+| **MCP Server** | `computer-use_desktop` (`mcp_config.json`) | Local stdio MCP server exposing 27 desktop & UI tools (7 core tools loaded eagerly; Control Center MCP App accessible from sidebar & side pane `+` menu). |
 | **Skill** | `/computer-use` (`skills/computer-use/SKILL.md`) | Teaches the *Orient → Inspect → Act → Verify* loop, coordinate spaces, shortcuts, and troubleshooting. |
 | **Custom Agent** | `desktop-operator` (`agents/desktop-operator.md`) | Dedicated primary/subagent persona for multi-step native desktop GUI tasks. |
 | **Rules** | `rules/AGENTS.md` | Always-on safety guardrails while the plugin is enabled. |
@@ -76,9 +82,10 @@ Give Antigravity DPI-aware desktop vision, OS UI Automation element targeting, m
 - `clipboard_get` / `clipboard_set` — Read or write plain clipboard text.
 - `launch_app` — Launch an executable, file, or OS URI.
 - `wait` — Sleep or poll until a target window appears.
-- `overlay` — Inspect or control the on-screen active border, top Stop/Resume bar, and artificial AI mouse pointer (`status`, `show`, `hide`, `stop`, `resume`).
+- `overlay` — Inspect or control the on-screen active border, top Pause/Resume/End bar, and artificial AI mouse pointer (`status`, `show`, `hide`, `stop`, `resume`, `end`).
 - `annotate_screen` — Draw temporary click-through highlight boxes, callout arrows, or floating labels on the user's screen (by UI element `ref` or coordinates).
 - `live_session` — Launch, steer, mute/unmute, dry-run verify, or stop a real-time **Gemini 4 Live** voice + live-video desktop session (`status`, `start`, `send_text`, `mute`, `unmute`, `stop`, `dry_run`).
+- `open_control_center` — Open the interactive **Computer Use Control Center** MCP App (also pinned in Antigravity's left sidebar and side pane `+` menu for one-click Start Live, Pause/Resume, and Stop Completely).
 
 ## Safety Configuration
 

@@ -327,7 +327,7 @@ test('MCP stdio server handles initialize, ping, tools/list, eager config parity
 
     const list = await session.rpc('tools/list');
     const toolNames = new Set(list.result.tools.map((t) => t.name));
-    assert.equal(list.result.tools.length, 25);
+    assert.equal(list.result.tools.length, 27);
 
     // Every eager tool declared in mcp_config.json must exist on the server.
     const mcpCfg = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'mcp_config.json'), 'utf8'));
@@ -1169,6 +1169,176 @@ test('findBestUiElement and click_by_name match localized buttons/filenames accu
     const prot = await call('click_by_name', { name: '2', settleMs: 0 });
     assert.equal(prot.isError, true);
     assert.equal(prot.meta.error, 'PROTECTED_WINDOW');
+  } finally {
+    inp.end();
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});
+
+// =============================================================================
+// 11. Antigravity MCP App Control Center (Resources, Entrypoints, Stop Completely)
+// =============================================================================
+test('MCP App Control Center exposes sidebar/aux_pane entrypoints, ui:// resource, and stop_completely control', async () => {
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'cu-mcp-app-'));
+  let liveRunning = false;
+  let muted = false;
+  let overlayState = { enabled: true, visible: false, userStopped: false, endRequested: false };
+  const overlayCalls = [];
+
+  const mockLiveManager = {
+    getStatus() {
+      return {
+        ok: true,
+        running: liveRunning,
+        state: liveRunning ? 'connected' : 'idle',
+        muted,
+        hasApiKey: true,
+        framesSent: liveRunning ? 5 : 0,
+        recentEvents: [],
+      };
+    },
+    async start(opts) {
+      if (opts?.dryRun) {
+        return {
+          ok: true,
+          ready: { dryRun: true, model: 'gemini-4-live', toolCount: 16, audioDevices: { ok: true, inputCount: 1, outputCount: 1 } },
+        };
+      }
+      liveRunning = true;
+      return this.getStatus();
+    },
+    sendText(text) {
+      return { ok: true, sent: true, length: text.length };
+    },
+    setMuted(m) {
+      muted = Boolean(m);
+      return { ok: true, muted };
+    },
+    async stop() {
+      const was = liveRunning;
+      liveRunning = false;
+      return { ok: true, stopped: true, wasRunning: was };
+    },
+    async close() {
+      liveRunning = false;
+    },
+  };
+
+  const mockBackend = {
+    async close() {},
+    async getStatus() {
+      return {
+        platform: 'win32',
+        backend: 'mock',
+        dpiMode: 'per_monitor',
+        displayCount: 1,
+        virtualBounds: { x: 0, y: 0, width: 3840, height: 1080 },
+        foregroundWindow: { hwnd: '0x10', processName: 'notepad', title: 'Notes' },
+        overlay: overlayState,
+      };
+    },
+    async overlayControl({ action }) {
+      overlayCalls.push(action);
+      if (action === 'show') overlayState = { ...overlayState, visible: true };
+      else if (action === 'hide') overlayState = { ...overlayState, visible: false };
+      else if (action === 'stop') overlayState = { ...overlayState, userStopped: true };
+      else if (action === 'resume') overlayState = { ...overlayState, userStopped: false, endRequested: false };
+      else if (action === 'end') overlayState = { ...overlayState, userStopped: true, endRequested: true, visible: false };
+      return { ok: true, overlay: overlayState };
+    },
+  };
+
+  const inp = new PassThrough();
+  const out = new PassThrough();
+  const safety = new SafetyManager({ PLUGIN_DATA: tmpData });
+  const { server } = createComputerUseServer({ backend: mockBackend, safety, liveManager: mockLiveManager });
+  server.start(inp, out);
+
+  let buf = '';
+  const waiters = new Map();
+  out.on('data', (chunk) => {
+    buf += chunk.toString('utf8');
+    let nl;
+    while ((nl = buf.indexOf('\n')) !== -1) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      const w = waiters.get(msg.id);
+      if (w) { waiters.delete(msg.id); w(msg); }
+    }
+  });
+  let seq = 1;
+  const rpc = (method, params = {}) =>
+    new Promise((resolve) => {
+      const id = seq++;
+      waiters.set(id, resolve);
+      inp.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    });
+
+  try {
+    // 1. Server declares resources capability
+    const init = await rpc('initialize', { protocolVersion: '2025-03-26' });
+    assert.ok(init.result.capabilities.resources, 'MCP server must declare resources capability for MCP Apps');
+
+    // 2. tools/list exposes open_control_center with aux_pane + global entrypoints and app-only control_center_action
+    const toolsList = await rpc('tools/list');
+    const openTool = toolsList.result.tools.find((t) => t.name === 'open_control_center');
+    const actionTool = toolsList.result.tools.find((t) => t.name === 'control_center_action');
+    assert.ok(openTool, 'open_control_center missing from tools/list');
+    assert.equal(openTool._meta?.ui?.resourceUri, 'ui://computer-use/control-center.html');
+    const eps = openTool._meta?.['com.google.antigravity/ui']?.entrypoints || [];
+    assert.deepEqual(eps.map((e) => e.type).sort(), ['aux_pane', 'global']);
+    assert.ok(actionTool, 'control_center_action missing from tools/list');
+    assert.deepEqual(actionTool._meta?.ui?.visibility, ['app']);
+
+    // 3. resources/list and resources/read serve valid bundled MCP App HTML
+    const resList = await rpc('resources/list');
+    assert.equal(resList.result.resources.length, 1);
+    assert.equal(resList.result.resources[0].uri, 'ui://computer-use/control-center.html');
+    assert.equal(resList.result.resources[0].mimeType, 'text/html;profile=mcp-app');
+
+    const resRead = await rpc('resources/read', { uri: 'ui://computer-use/control-center.html' });
+    assert.ok(!resRead.error);
+    assert.equal(resRead.result.contents[0].mimeType, 'text/html;profile=mcp-app');
+    const html = resRead.result.contents[0].text;
+    assert.ok(html.includes('<!doctype html>') && html.includes('Stop Completely'));
+    assert.ok(Buffer.byteLength(html, 'utf8') < 10 * 1024 * 1024);
+
+    // 4. Entrypoint launch with empty {} returns structuredContent snapshot
+    const opened = await rpc('tools/call', { name: 'open_control_center', arguments: {} });
+    assert.ok(!opened.result.isError);
+    assert.equal(opened.result.structuredContent.ok, true);
+    assert.equal(opened.result.structuredContent.live.running, false);
+
+    // 5. App actions: start_live -> mute -> stop_completely halts Live & ends overlay
+    const started = await rpc('tools/call', {
+      name: 'control_center_action',
+      arguments: { action: 'start_live', voice: 'Aoede' },
+    });
+    assert.equal(started.result.structuredContent.live.running, true);
+
+    const mutedRes = await rpc('tools/call', {
+      name: 'control_center_action',
+      arguments: { action: 'mute' },
+    });
+    assert.equal(mutedRes.result.structuredContent.live.muted, true);
+
+    const ended = await rpc('tools/call', {
+      name: 'control_center_action',
+      arguments: { action: 'stop_completely' },
+    });
+    assert.equal(ended.result.structuredContent.live.running, false);
+    assert.equal(ended.result.structuredContent.overlay.userStopped, true);
+    assert.equal(ended.result.structuredContent.overlay.endRequested, true);
+    assert.equal(ended.result.structuredContent.overlay.visible, false);
+    assert.ok(overlayCalls.includes('end'));
+
+    // 6. Direct overlay(action="end") also stops any running Live session
+    liveRunning = true;
+    const ovEnd = await rpc('tools/call', { name: 'overlay', arguments: { action: 'end' } });
+    assert.ok(!ovEnd.result.isError);
+    assert.equal(liveRunning, false);
   } finally {
     inp.end();
     fs.rmSync(tmpData, { recursive: true, force: true });

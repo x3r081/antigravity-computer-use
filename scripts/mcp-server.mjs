@@ -9,8 +9,24 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
-import { pathToFileURL } from 'node:url';
-import { McpStdioServer, textResult } from './lib/mcp-protocol.mjs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { McpStdioServer, appResult, textResult } from './lib/mcp-protocol.mjs';
+
+const __mcpDir = path.dirname(fileURLToPath(import.meta.url));
+const CONTROL_CENTER_URI = 'ui://computer-use/control-center.html';
+const CONTROL_CENTER_HTML_PATH = path.resolve(__mcpDir, 'ui', 'control-center.html');
+const CONTROL_CENTER_META = {
+  ui: {
+    resourceUri: CONTROL_CENTER_URI,
+    visibility: ['model', 'app'],
+  },
+  'com.google.antigravity/ui': {
+    entrypoints: [
+      { type: 'aux_pane', title: 'Computer Use' },
+      { type: 'global', title: 'Computer Use' },
+    ],
+  },
+};
 import { CaptureRegistry, ElementRegistry, findBestUiElement, resolvePoint } from './lib/coordinates.mjs';
 import { SafetyManager } from './lib/safety.mjs';
 import { LiveSessionManager } from './lib/live-manager.mjs';
@@ -1938,9 +1954,9 @@ export function createComputerUseServer(options = {}) {
         properties: {
           action: {
             type: 'string',
-            enum: ['status', 'show', 'hide', 'stop', 'resume'],
+            enum: ['status', 'show', 'hide', 'stop', 'resume', 'end'],
             default: 'status',
-            description: '"status" reads current overlay & Stop state; "show"/"hide" toggles visibility; "stop" halts automation; "resume" clears manual stop ONLY when explicitly requested by the user.',
+            description: '"status" reads current overlay & Stop state; "show"/"hide" toggles visibility; "stop" pauses automation while keeping the Resume bar visible; "resume" clears manual stop ONLY when explicitly requested by the user; "end" stops completely (halts automation, ends any active Live session, and dismisses the overlay).',
           },
           message: {
             type: 'string',
@@ -1950,11 +1966,23 @@ export function createComputerUseServer(options = {}) {
       },
       handler: (args) =>
         runReadOnly('overlay', args, async () => {
+          const act = String(args.action ?? 'status').toLowerCase();
+          if (act === 'end') {
+            await liveManager.stop().catch(() => {});
+          }
           if (typeof backend.overlayControl !== 'function') {
-            return textResult({ ok: true, overlay: { enabled: false, visible: false, userStopped: false } });
+            return textResult({
+              ok: true,
+              overlay: {
+                enabled: false,
+                visible: false,
+                userStopped: act === 'stop' || act === 'end',
+                endRequested: act === 'end',
+              },
+            });
           }
           const res = await backend.overlayControl({
-            action: args.action ?? 'status',
+            action: act,
             message: args.message ?? '',
           });
           return textResult(res);
@@ -2198,15 +2226,203 @@ export function createComputerUseServer(options = {}) {
           throw new Error(`Unsupported live_session action: ${act}`);
         }),
     },
+    {
+      name: 'open_control_center',
+      title: 'Computer Use',
+      description:
+        'Open the interactive Computer Use Control Center UI (available from the Antigravity sidebar, side pane "+" menu, or inline in chat) for one-click Start Live Voice + Video, Pause/Resume, Stop Completely, overlay toggle, and live transcripts.',
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      _meta: CONTROL_CENTER_META,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          tab: {
+            type: 'string',
+            enum: ['live', 'desktop'],
+            description: 'Optional initial section focus (all arguments optional for one-click sidebar/side-pane launch).',
+          },
+        },
+      },
+      handler: (args) =>
+        runReadOnly('open_control_center', args, async () => {
+          const snap = await buildControlCenterSnapshot();
+          return appResult(snap);
+        }),
+    },
+    {
+      name: 'control_center_action',
+      title: 'Computer Use Control Center Action',
+      description: 'App-only action bridge backing the Computer Use Control Center UI.',
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      _meta: { ui: { visibility: ['app'] } },
+      inputSchema: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: [
+              'status',
+              'start_live',
+              'stop_live',
+              'mute',
+              'unmute',
+              'send_text',
+              'pause',
+              'resume',
+              'stop_completely',
+              'show_overlay',
+              'hide_overlay',
+              'dry_run',
+            ],
+            default: 'status',
+          },
+          voice: { type: 'string' },
+          thinkingLevel: { type: 'string', enum: ['minimal', 'low', 'medium', 'high'] },
+          viewScope: { type: 'string', enum: ['auto', 'active_window', 'display'] },
+          showGrid: { type: 'boolean' },
+          enableAudio: { type: 'boolean' },
+          proactiveVideo: { type: 'boolean' },
+          initialPrompt: { type: 'string' },
+          text: { type: 'string' },
+        },
+      },
+      handler: (args) =>
+        runReadOnly('control_center_action', args, async () => {
+          const act = String(args?.action || 'status').toLowerCase();
+          let notice = '';
+          let noticeKind = 'info';
+
+          if (act === 'start_live') {
+            if (typeof backend.overlayControl === 'function') {
+              await backend.overlayControl({ action: 'resume', message: 'Starting Live…' }).catch(() => {});
+            }
+            await liveManager.start({
+              voice: args.voice,
+              thinkingLevel: args.thinkingLevel || 'minimal',
+              viewScope: args.viewScope || 'auto',
+              showGrid: args.showGrid !== false,
+              enableAudio: args.enableAudio !== false,
+              proactiveVideo: Boolean(args.proactiveVideo),
+              initialPrompt: args.initialPrompt,
+            });
+            notice = 'Gemini 4 Live session connected — speak naturally or click End to stop.';
+          } else if (act === 'stop_live') {
+            await liveManager.stop();
+            notice = 'Gemini 4 Live session ended.';
+          } else if (act === 'mute' || act === 'unmute') {
+            liveManager.setMuted(act === 'mute');
+            notice = act === 'mute' ? 'Microphone muted.' : 'Microphone unmuted.';
+          } else if (act === 'send_text') {
+            if (!args.text) throw new Error('Enter a message to send to the Live session.');
+            liveManager.sendText(args.text);
+            notice = 'Sent steering instruction to Live session.';
+          } else if (act === 'pause') {
+            if (typeof backend.overlayControl === 'function') {
+              await backend.overlayControl({ action: 'stop', message: 'Paused via Control Center' });
+            }
+            notice = 'Automation paused. Click Resume Automation when ready to continue.';
+            noticeKind = 'warn';
+          } else if (act === 'resume') {
+            if (typeof backend.overlayControl === 'function') {
+              await backend.overlayControl({ action: 'resume', message: 'Computer Use • Active' });
+            }
+            notice = 'Automation resumed.';
+          } else if (act === 'stop_completely') {
+            await liveManager.stop().catch(() => {});
+            if (typeof backend.overlayControl === 'function') {
+              await backend.overlayControl({ action: 'end', message: 'Stopped completely' });
+            }
+            notice = 'Stopped completely — automation halted, Live session ended, and overlay dismissed.';
+            noticeKind = 'warn';
+          } else if (act === 'show_overlay') {
+            if (typeof backend.overlayControl === 'function') {
+              await backend.overlayControl({ action: 'show', message: 'Computer Use • Active' });
+            }
+          } else if (act === 'hide_overlay') {
+            if (typeof backend.overlayControl === 'function') {
+              await backend.overlayControl({ action: 'hide' });
+            }
+          } else if (act === 'dry_run') {
+            const dry = await liveManager.start({
+              voice: args.voice,
+              thinkingLevel: args.thinkingLevel || 'minimal',
+              enableAudio: args.enableAudio !== false,
+              dryRun: true,
+            });
+            const ad = dry?.ready?.audioDevices;
+            notice = `Setup OK — ${dry?.ready?.model || 'gemini-4-live'}, ${dry?.ready?.toolCount || 16} tools, ${ad?.inputCount ?? 0} mic(s), ${ad?.outputCount ?? 0} speaker(s).`;
+          } else if (act !== 'status') {
+            throw new Error(`Unsupported control_center_action: ${act}`);
+          }
+
+          const snap = await buildControlCenterSnapshot(notice ? { notice, noticeKind } : {});
+          return appResult(snap);
+        }),
+    },
   ];
+
+  async function buildControlCenterSnapshot(extra = {}) {
+    const live = liveManager.getStatus();
+    let desktopStatus = null;
+    try {
+      if (typeof backend.getStatus === 'function') {
+        desktopStatus = await backend.getStatus();
+      }
+    } catch {}
+    let overlay = desktopStatus?.overlay || null;
+    if (!overlay && typeof backend.overlayControl === 'function') {
+      try {
+        const ovRes = await backend.overlayControl({ action: 'status' });
+        overlay = ovRes?.overlay || null;
+      } catch {}
+    }
+    const safetyCfg = typeof safety.getConfig === 'function' ? safety.getConfig() : {};
+    return {
+      ok: true,
+      live,
+      overlay: overlay || { enabled: false, visible: false, userStopped: false, endRequested: false },
+      desktop: desktopStatus
+        ? {
+            platform: desktopStatus.platform,
+            backend: desktopStatus.backend,
+            dpiMode: desktopStatus.dpiMode,
+            displayCount: desktopStatus.displayCount,
+            virtualBounds: desktopStatus.virtualBounds,
+            foregroundWindow: desktopStatus.foregroundWindow,
+          }
+        : { platform: process.platform },
+      safety: {
+        readOnly: Boolean(safetyCfg.readOnly),
+        failsafe: safetyCfg.failsafe !== false,
+        protectedAppsCount: Array.isArray(safetyCfg.protectedApps) ? safetyCfg.protectedApps.length : 0,
+        maxActionsPerSec: safetyCfg.maxActionsPerSec ?? 20,
+      },
+      ...extra,
+    };
+  }
 
   toolByName = new Map(tools.map((t) => [t.name, t]));
 
+  const resources = [
+    {
+      uri: CONTROL_CENTER_URI,
+      name: 'Computer Use Control Center',
+      description: 'Interactive Antigravity MCP App for starting, pausing, resuming, and completely stopping Computer Use and Gemini 4 Live.',
+      mimeType: 'text/html;profile=mcp-app',
+      _meta: { ui: { prefersBorder: false } },
+      read: () => {
+        const htmlPath = process.env.COMPUTER_USE_APP_HTML || CONTROL_CENTER_HTML_PATH;
+        return fs.readFileSync(htmlPath, 'utf8');
+      },
+    },
+  ];
+
   const server = new McpStdioServer({
     name: 'computer-use-desktop',
-    version: '1.2.2',
+    version: '1.3.0',
     instructions: SERVER_INSTRUCTIONS,
     tools,
+    resources,
     onClose: async () => {
       await liveManager.close().catch(() => {});
       await backend.close();
