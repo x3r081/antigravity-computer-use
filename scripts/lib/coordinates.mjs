@@ -168,6 +168,15 @@ export function resolvePoint({
       );
     }
 
+    if (x < 0 || x > 1000 || y < 0 || y > 1000) {
+      const err = new Error(
+        `OUT_OF_RANGE_COORDINATE: Normalized coordinate (${x}, ${y}) is outside the valid 0..1000 range! ` +
+          'Do NOT pass raw monitor pixel coordinates (e.g. 1480) — read x (0..1000) and y (0..1000) directly from the cyan 0..1000 grid labels drawn on the live image, or prefer click_by_name.',
+      );
+      err.code = 'OUT_OF_RANGE_COORDINATE';
+      throw err;
+    }
+
     const nx = clamp(x, 0, 1000);
     const ny = clamp(y, 0, 1000);
     const physX = Math.round(ref.originX + (nx / 1000) * Math.max(1, ref.captureWidth - 1));
@@ -295,6 +304,15 @@ const UI_ALIAS_GROUPS = [
   ['review', 'granska'],
   ['find', 'search', 'sök'],
   ['replace', 'ersätt'],
+  // Web / ERP / CRM workflows (Odoo, Dynamics, Salesforce — English <-> Swedish)
+  ['create', 'new', 'add', 'skapa', 'ny', 'lägg till'],
+  ['confirm', 'submit', 'bekräfta', 'skicka'],
+  ['cancel', 'discard', 'avbryt', 'kassera'],
+  ['delete', 'remove', 'ta bort', 'radera'],
+  ['sales', 'försäljning'],
+  ['orders', 'order', 'ordrar'],
+  ['customer', 'kund'],
+  ['product', 'produkt'],
 ];
 
 const UI_ALIAS_LOOKUP = new Map();

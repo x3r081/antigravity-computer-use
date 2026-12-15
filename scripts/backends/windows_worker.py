@@ -642,6 +642,34 @@ def manage_window(hwnd_str: str = "", action: str = "", x=None, y=None, width=No
 # =============================================================================
 # Windows UI Automation Tree Inspection & Element Interaction
 # =============================================================================
+_WEB_HOST_PROCESSES = {
+    "chrome", "msedge", "brave", "firefox", "opera", "vivaldi", "arc",
+    "electron", "code", "ms-teams", "teams", "slack", "discord",
+}
+
+
+def _find_active_web_document(root):
+    """Fast native UIA lookup of the largest visible web DocumentControl inside Chromium/Edge/Firefox/Electron."""
+    best_doc = None
+    best_area = 0
+    for idx in range(1, 5):
+        try:
+            doc = root.DocumentControl(searchDepth=12, foundIndex=idx)
+            if not doc or not doc.Exists(0, 0):
+                break
+            if doc.IsOffscreen:
+                continue
+            br = doc.BoundingRectangle
+            if br and br.width() >= 180 and br.height() >= 120:
+                area = br.width() * br.height()
+                if area > best_area:
+                    best_area = area
+                    best_doc = doc
+        except Exception:
+            break
+    return best_doc
+
+
 def inspect_ui(
     hwnd_str: str = "",
     interactive_only: bool = True,
@@ -660,17 +688,43 @@ def inspect_ui(
         raise RuntimeError("No foreground window available to inspect.")
 
     win_info = _describe_hwnd(target, fg)
+    proc_low = (win_info.get("processName") or "").lower().removesuffix(".exe")
+    is_web_host = proc_low in _WEB_HOST_PROCESSES
 
     ELEMENT_CACHE.clear()
     results = []
     q = (query or "").strip().lower()
-    queue = [(root, 0)]
-    visited = 0
-    deadline = time.monotonic() + 3.5
+    effective_depth = max(int(max_depth), 26 if (is_web_host or q) else int(max_depth))
+    visit_limit = 5500 if (is_web_host or q) else 2500
 
-    while queue and len(results) < max_elements and visited < 2500 and time.monotonic() < deadline:
+    # For browsers/Electron (Odoo, Dynamics, Gmail, etc.), search inside the active web
+    # DocumentControl FIRST so web page controls aren't crowded out by 80+ browser tab/toolbar nodes!
+    queue = []
+    web_doc_runtime_id = None
+    if is_web_host:
+        doc = _find_active_web_document(root)
+        if doc is not None:
+            try:
+                web_doc_runtime_id = tuple(doc.GetRuntimeId() or ())
+            except Exception:
+                web_doc_runtime_id = None
+            queue.append((doc, 0))
+    queue.append((root, 0))
+
+    visited = 0
+    deadline = time.monotonic() + (4.2 if (is_web_host or q) else 3.2)
+
+    while queue and len(results) < max_elements and visited < visit_limit and time.monotonic() < deadline:
         ctrl, depth = queue.pop(0)
         visited += 1
+
+        # Avoid re-traversing the web DocumentControl subtree a second time when walking from root
+        if web_doc_runtime_id and depth > 0:
+            try:
+                if tuple(ctrl.GetRuntimeId() or ()) == web_doc_runtime_id:
+                    continue
+            except Exception:
+                pass
 
         if depth > 0:
             try:
@@ -782,7 +836,7 @@ def inspect_ui(
             except Exception:
                 pass
 
-        if depth < max_depth:
+        if depth < effective_depth:
             try:
                 children = ctrl.GetChildren()
                 for child in children[:200]:

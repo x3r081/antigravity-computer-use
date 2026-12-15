@@ -106,6 +106,17 @@ test('resolvePoint maps screen, screenshot, and normalized coordinates accuratel
   assert.equal(oldPt.x, 3839);
   assert.equal(oldPt.y, 1079);
 
+  // Out-of-range normalized coordinates (e.g. raw monitor pixels like x=1480 on 3840x1080) MUST throw
+  // OUT_OF_RANGE_COORDINATE instead of silently clamping to the far right edge!
+  assert.throws(
+    () => resolvePoint({ x: 1480, y: 280, coordinateSpace: 'normalized', captureRegistry: registry }),
+    (err) => err.code === 'OUT_OF_RANGE_COORDINATE',
+  );
+  assert.throws(
+    () => resolvePoint({ x: -10, y: 500, coordinateSpace: 'normalized', captureRegistry: registry }),
+    (err) => err.code === 'OUT_OF_RANGE_COORDINATE',
+  );
+
   // Physical screen pass-through
   const direct = resolvePoint({ x: -120.4, y: 450.6, coordinateSpace: 'screen' });
   assert.equal(direct.x, -120);
@@ -1312,6 +1323,14 @@ test('findBestUiElement and click_by_name match localized buttons/filenames accu
     assert.equal(rVal.meta.method, 'click_and_type');
     assert.equal(inspectCalls, 1);
     assert.deepEqual(clicked, ['e2', 'e3', 'e2', 'e4', 'set:e2=16:true']);
+
+    // ERP / web-app bilingual aliases (Odoo "Create" <-> "New" <-> "Skapa" <-> "Ny")
+    const erpElements = [
+      { ref: 'e1', controlType: 'Button', name: 'New', enabled: true, center: { x: 120, y: 180 } },
+      { ref: 'e2', controlType: 'Button', name: 'Bekräfta', enabled: true, center: { x: 220, y: 180 } },
+    ];
+    assert.equal(findBestUiElement(erpElements, 'Create')?.ref, 'e1');
+    assert.equal(findBestUiElement(erpElements, 'Confirm')?.ref, 'e2');
 
     const miss = await call('click_by_name', { name: 'Missing Button', settleMs: 0 });
     assert.equal(miss.meta.ok, false);

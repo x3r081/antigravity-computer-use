@@ -1033,12 +1033,44 @@ export function createComputerUseServer(options = {}) {
           'click_by_name',
           args,
           async ({ guardContext }) => {
-            const ui = guardContext?.ui;
+            let ui = guardContext?.ui;
             if (!ui) {
               throw new Error('Unable to inspect UI Automation tree for the active window.');
             }
-            const matched = findBestUiElement(ui.elements || [], args.name, args.controlType || '');
-            const el = matched ? (elements.get(matched.ref) || matched) : null;
+            let matched = findBestUiElement(ui.elements || [], args.name, args.controlType || '');
+            let el = matched ? (elements.get(matched.ref) || matched) : null;
+
+            // Phase 2 deep targeted lookup: on deep web apps / ERPs (Odoo, Dynamics, Chrome/Edge)
+            // or stale cache, run one deep filtered query directly for args.name before failing!
+            if (!el && typeof backend.inspectUi === 'function') {
+              const deepQueries = [String(args.name || '').trim()];
+              const lowQ = deepQueries[0].toLowerCase();
+              if (lowQ === 'create') deepQueries.push('New');
+              else if (lowQ === 'new') deepQueries.push('Create');
+              for (const dq of deepQueries) {
+                if (!dq) continue;
+                const deepUi = await backend.inspectUi({
+                  hwnd: args.hwnd ?? null,
+                  interactiveOnly: true,
+                  maxDepth: 28,
+                  maxElements: 60,
+                  query: dq,
+                }).catch(() => null);
+                if (deepUi && Array.isArray(deepUi.elements) && deepUi.elements.length > 0) {
+                  elements.replace(deepUi.elements, deepUi.windowHandle ?? args.hwnd ?? null, {
+                    windowTitle: deepUi.windowTitle ?? null,
+                    processName: deepUi.processName ?? null,
+                  });
+                  matched = findBestUiElement(deepUi.elements, args.name, args.controlType || '');
+                  el = matched ? (elements.get(matched.ref) || matched) : null;
+                  if (el) {
+                    ui = deepUi;
+                    break;
+                  }
+                }
+              }
+            }
+
             if (!el) {
               const available = (ui.elements || [])
                 .filter((e) => e.name)
@@ -2887,7 +2919,7 @@ export function createComputerUseServer(options = {}) {
 
   const server = new McpStdioServer({
     name: 'computer-use-desktop',
-    version: '2.0.3',
+    version: '2.0.4',
     instructions: SERVER_INSTRUCTIONS,
     tools,
     resources,
