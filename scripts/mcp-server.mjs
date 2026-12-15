@@ -2879,7 +2879,7 @@ export function createComputerUseServer(options = {}) {
 
   const server = new McpStdioServer({
     name: 'computer-use-desktop',
-    version: '2.0.1',
+    version: '2.0.2',
     instructions: SERVER_INSTRUCTIONS,
     tools,
     resources,

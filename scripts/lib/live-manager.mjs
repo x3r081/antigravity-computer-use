@@ -12,6 +12,7 @@ import {
 import {
   IntentGatekeeper,
   VoiceActivitySegmenter,
+  computePcm16Rms,
   detectOllamaStatus,
   normalizeListenMode,
 } from './intent-gatekeeper.mjs';
@@ -95,6 +96,12 @@ function probeAudioDevices(launcher, env) {
   }
 }
 
+export function advanceAudioPlaybackWindow({ currentEndMs = 0, nowMs = Date.now(), pcmBytes = 0, tailMs = 180 } = {}) {
+  const chunkMs = Math.ceil(Math.max(0, pcmBytes) / 48); // 24kHz 16-bit mono = 48 bytes/ms
+  const audioEndMs = Math.max(currentEndMs, nowMs) + chunkMs;
+  return { audioEndMs, speakingUntilMs: audioEndMs + tailMs };
+}
+
 /**
  * Pure, fast frame-diff gate: skips transmitting identical static desktop frames
  * while always transmitting on visual change, post-action refresh, or heartbeat.
@@ -174,6 +181,7 @@ export class LiveSessionManager {
     this.frameTimer = null;
     this.frameBusy = false;
     this.frameInFlight = null;
+    this.aiAudioEndMs = 0;
     this.aiSpeakingUntilMs = 0;
     this.frameGate = new AdaptiveFrameGate();
     this.latestStreamCaptureId = null;
@@ -382,13 +390,21 @@ export class LiveSessionManager {
   #playAudioOut(pcmBuf) {
     if (!pcmBuf || pcmBuf.length === 0) return;
     if (this.talkbackMode === 'off') return;
-    // Track playback window (24kHz 16-bit mono = 48 bytes/ms) so local VAD ignores AI self-echo
-    const chunkMs = Math.ceil(pcmBuf.length / 48);
-    this.aiSpeakingUntilMs = Math.max(this.aiSpeakingUntilMs, Date.now()) + chunkMs + 350;
+    // Track actual queued audio playback end (24kHz 16-bit mono = 48 bytes/ms)
+    // and add a SINGLE 180ms echo tail — never accumulate tail per chunk!
+    const next = advanceAudioPlaybackWindow({
+      currentEndMs: this.aiAudioEndMs,
+      nowMs: Date.now(),
+      pcmBytes: pcmBuf.length,
+      tailMs: 180,
+    });
+    this.aiAudioEndMs = next.audioEndMs;
+    this.aiSpeakingUntilMs = next.speakingUntilMs;
     this.#writeAudioPacket('A', pcmBuf);
   }
 
   #clearAudioOut() {
+    this.aiAudioEndMs = 0;
     this.aiSpeakingUntilMs = 0;
     this.#writeAudioPacket('C');
   }
@@ -422,9 +438,14 @@ export class LiveSessionManager {
         const frame = this.micPending.subarray(0, MIC_CHUNK_BYTES);
         this.micPending = this.micPending.subarray(MIC_CHUNK_BYTES);
         if (this.listenMode !== 'always_on' && this.vad) {
-          // Suppress local VAD while AI is speaking out loud so speaker playback never re-triggers Whisper!
+          // Suppress low-level echo while AI is speaking, but allow loud direct user barge-in!
           if (Date.now() < this.aiSpeakingUntilMs) {
-            continue;
+            const rms = computePcm16Rms(frame);
+            if (rms < 1900) {
+              continue;
+            }
+            // Loud barge-in: immediately clear AI audio so user's follow-up is captured cleanly
+            this.#clearAudioOut();
           }
           this.vad.push(frame);
         } else if (this.socket?.isOpen()) {
@@ -804,6 +825,7 @@ export class LiveSessionManager {
       if (this.listenMode !== 'always_on') {
         this.gatekeeper?.touchAiActivity();
         this.#scheduleCloudSleep();
+        this.backend?.overlayControl?.({ action: 'show', message: 'Live • Listening' }).catch(() => {});
       }
       this.#emit(ev);
       return;
@@ -1042,6 +1064,8 @@ export class LiveSessionManager {
     this.talkbackMode = talkbackMode;
     this.listenMode = listenMode;
     this.framesSent = 0;
+    this.aiAudioEndMs = 0;
+    this.aiSpeakingUntilMs = 0;
     this.viewMode = opts.viewScope || 'auto';
     this.lastClick = null;
     this.toolQueue = Promise.resolve();
@@ -1329,6 +1353,8 @@ export class LiveSessionManager {
     const wasRunning = this.active || Boolean(this.socket) || Boolean(this.audioProc) || Boolean(this.gatekeeper);
     this.active = false;
     this.state = 'idle';
+    this.aiAudioEndMs = 0;
+    this.aiSpeakingUntilMs = 0;
     this.vad?.reset();
     this.vad = null;
 

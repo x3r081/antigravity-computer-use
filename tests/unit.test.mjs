@@ -29,6 +29,7 @@ import {
   pcm16ToWav,
   pickBestOllamaClassifierModel,
 } from '../scripts/lib/intent-gatekeeper.mjs';
+import { advanceAudioPlaybackWindow } from '../scripts/lib/live-manager.mjs';
 import {
   AutomationManager,
   WorkflowRecorder,
@@ -1616,6 +1617,27 @@ test('local VAD segmenter, Ollama intent gatekeeper, and cloud-lite fallback fil
   assert.equal(wav.toString('ascii', 0, 4), 'RIFF');
   assert.equal(wav.toString('ascii', 8, 12), 'WAVE');
   assert.equal(wav.length, 44 + utterances[0].pcm.length);
+
+  // Fast default VAD catches short 200ms 1-word follow-ups ("Undo") within 500ms silence
+  const shortUtts = [];
+  const fastVad = new VoiceActivitySegmenter({ onUtterance: (u) => shortUtts.push(u) });
+  for (let i = 0; i < 4; i++) fastVad.push(makeChunk(40));
+  for (let i = 0; i < 2; i++) fastVad.push(makeChunk(2600)); // 200ms word
+  for (let i = 0; i < 5; i++) fastVad.push(makeChunk(40));   // 500ms silence -> finalizes!
+  assert.equal(shortUtts.length, 1);
+
+  // Audio playback window must NOT accumulate echo tail per chunk across 30 streamed chunks!
+  let endMs = 0;
+  let speakUntil = 0;
+  const t0 = 100000;
+  for (let i = 0; i < 30; i++) {
+    // 30 chunks * 80ms (3840 bytes at 24kHz 16-bit mono) = 2400ms audio
+    const next = advanceAudioPlaybackWindow({ currentEndMs: endMs, nowMs: t0 + i * 10, pcmBytes: 3840, tailMs: 180 });
+    endMs = next.audioEndMs;
+    speakUntil = next.speakingUntilMs;
+  }
+  assert.equal(endMs - t0, 2400, 'Queued playback duration should be exact sum of audio chunks');
+  assert.equal(speakUntil - t0, 2580, 'Echo tail must be added ONCE (+180ms), never per chunk');
 
   // 2. pickBestOllamaClassifierModel chooses fast small model over 32B reasoning models
   const picked = pickBestOllamaClassifierModel([

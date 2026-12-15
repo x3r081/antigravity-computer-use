@@ -68,11 +68,11 @@ export function pcm16ToWav(pcmBuffer, sampleRate = 16000) {
 export class VoiceActivitySegmenter {
   constructor({
     chunkMs = 100,
-    minSpeechRms = 420,
-    snrMultiplier = 2.6,
-    preRollChunks = 5,
-    silenceEndMs = 650,
-    minSpeechMs = 280,
+    minSpeechRms = 400,
+    snrMultiplier = 2.5,
+    preRollChunks = 4,
+    silenceEndMs = 450,
+    minSpeechMs = 200,
     maxSpeechMs = 16000,
     onUtterance = null,
     onSpeechState = null,

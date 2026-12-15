@@ -105,7 +105,7 @@ def run_pipe():
         if chunk:
             rms = _chunk_rms(chunk)
             if rms > 120.0:
-                speaking_until[0] = time.monotonic() + 0.35
+                speaking_until[0] = time.monotonic() + 0.15
                 out_rms_level[0] = max(rms, out_rms_level[0] * 0.7)
             else:
                 out_rms_level[0] *= 0.7
