@@ -1,10 +1,28 @@
 import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const LIVE_CLIENT_SCRIPT = path.resolve(__dirname, '..', 'live', 'live_client.py');
+const DEFAULT_MCP_CONFIG_PATH = path.resolve(__dirname, '..', '..', 'mcp_config.json');
+
+function resolveApiKey(env, configPath = DEFAULT_MCP_CONFIG_PATH) {
+  if (env?.GEMINI_API_KEY) return { name: 'GEMINI_API_KEY', value: env.GEMINI_API_KEY };
+  if (env?.GOOGLE_API_KEY) return { name: 'GOOGLE_API_KEY', value: env.GOOGLE_API_KEY };
+  if (configPath) {
+    try {
+      if (fs.existsSync(configPath)) {
+        const cfg = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+        const cfgEnv = cfg?.mcpServers?.desktop?.env || {};
+        if (cfgEnv.GEMINI_API_KEY) return { name: 'GEMINI_API_KEY', value: cfgEnv.GEMINI_API_KEY };
+        if (cfgEnv.GOOGLE_API_KEY) return { name: 'GOOGLE_API_KEY', value: cfgEnv.GOOGLE_API_KEY };
+      }
+    } catch {}
+  }
+  return null;
+}
 
 export function resolveLiveClientLauncher() {
   const uvCheck = spawnSync('uv', ['--version'], { encoding: 'utf8', timeout: 4000, windowsHide: true });
@@ -75,8 +93,9 @@ export class AdaptiveFrameGate {
  *    every NON_BLOCKING tool call directly through our guarded MCP tool handlers (`SafetyManager`).
  */
 export class LiveSessionManager {
-  constructor({ env = process.env, backend = null, captures = null, invokeTool = null, onEvent = null } = {}) {
+  constructor({ env = process.env, backend = null, captures = null, invokeTool = null, onEvent = null, configPath = DEFAULT_MCP_CONFIG_PATH } = {}) {
     this.env = env;
+    this.configPath = configPath;
     this.backend = backend;
     this.captures = captures;
     this.invokeTool = invokeTool;
@@ -119,7 +138,7 @@ export class LiveSessionManager {
   }
 
   getStatus() {
-    const hasApiKey = Boolean(this.env.GEMINI_API_KEY || this.env.GOOGLE_API_KEY);
+    const hasApiKey = Boolean(resolveApiKey(this.env, this.configPath));
     return {
       ok: true,
       running: this.isRunning(),
@@ -422,7 +441,8 @@ export class LiveSessionManager {
     }
 
     const dryRun = Boolean(opts.dryRun);
-    if (!dryRun && !this.env.GEMINI_API_KEY && !this.env.GOOGLE_API_KEY) {
+    const resolvedKey = resolveApiKey(this.env, this.configPath);
+    if (!dryRun && !resolvedKey) {
       const err = new Error(
         'GEMINI_API_KEY environment variable is not set. Set GEMINI_API_KEY in your shell or mcp_config.json env to launch Gemini 4 Live voice + video mode.',
       );
@@ -479,10 +499,15 @@ export class LiveSessionManager {
       dryRun,
     };
 
+    const childEnv = { ...this.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' };
+    if (resolvedKey && !childEnv[resolvedKey.name]) {
+      childEnv[resolvedKey.name] = resolvedKey.value;
+    }
+
     const child = spawn(launcher.cmd, cliArgs, {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
-      env: { ...this.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
+      env: childEnv,
     });
     this.proc = child;
 
