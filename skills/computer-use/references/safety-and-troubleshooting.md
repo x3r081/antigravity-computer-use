@@ -14,7 +14,7 @@ All safety guardrails run inside the local MCP server and can be configured via 
 | `COMPUTER_USE_ACTION_DELAY_MS` | `0` | Optional mandatory pacing delay (ms) before every input action. |
 | `COMPUTER_USE_AUDIT_LOG` | `true` | Appends privacy-safe JSONL action records (redacting typed text and clipboard contents) to `${PLUGIN_DATA}/audit.jsonl`. |
 | `COMPUTER_USE_MAX_SAVED_SCREENSHOTS` | `20` | Maximum rotating screenshot files kept under `${PLUGIN_DATA}/screenshots/`. |
-| `COMPUTER_USE_OVERLAY` | `true` | (Windows) Displays a subtle 4-edge active border, top-center clickable **Stop / Resume** pill, artificial **AI** mouse pointer, and animated click ripples. |
+| `COMPUTER_USE_OVERLAY` | `true` | (Windows) Displays a subtle 4-edge active border, top-center clickable **Stop / Resume** pill (plus `Ctrl+Alt+Esc` global Stop hotkey), artificial **AI** mouse pointer, animated click ripples, and `annotate_screen` highlights. |
 | `COMPUTER_USE_OVERLAY_EXCLUDE_CAPTURE` | `true` | (Windows) Excludes the overlay HUD from screenshots via `WDA_EXCLUDEFROMCAPTURE` so agent vision stays unobstructed. |
 | `COMPUTER_USE_BACKGROUND_FIRST` | `true` | (Windows) Prefers background UI Automation (`Toggle`/`SelectionItem`/`Invoke`/`Value`) in `click_element(method="auto")` so your real mouse and window focus stay undisturbed on native apps. |
 | `COMPUTER_USE_RESTORE_CURSOR` | `true` | (Windows) Saves and restores your real physical cursor position immediately after synthetic clicks/drags/scrolls while keeping the artificial AI pointer visible at the target. |

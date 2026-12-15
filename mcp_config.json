@@ -24,6 +24,9 @@
         },
         "press_keys": {
           "eager": true
+        },
+        "batch": {
+          "eager": true
         }
       }
     }

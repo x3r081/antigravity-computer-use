@@ -185,9 +185,36 @@ def _parse_hwnd(hwnd_str) -> int:
     return int(s, 16) if s.lower().startswith("0x") else int(s, 10)
 
 
+# Persistent MSS capture instance + short TTL caches to avoid repeated OS handle churn.
+_SCT = None
+_DISPLAYS_CACHE = {"ts": 0.0, "data": None}
+_PID_CACHE: dict[int, tuple[str, bool, float]] = {}
+
+
+def _get_sct():
+    global _SCT
+    if _SCT is None:
+        _SCT = mss.MSS()
+    return _SCT
+
+
+def _reset_sct():
+    global _SCT
+    if _SCT is not None:
+        try:
+            _SCT.close()
+        except Exception:
+            pass
+        _SCT = None
+
+
 def _process_info(pid: int) -> tuple[str, bool]:
     if not pid or pid <= 0:
         return "", False
+    now = time.monotonic()
+    cached = _PID_CACHE.get(pid)
+    if cached is not None and (now - cached[2]) < 5.0:
+        return cached[0], cached[1]
     try:
         proc = psutil.Process(pid)
         name = os.path.splitext(proc.name())[0]
@@ -198,8 +225,12 @@ def _process_info(pid: int) -> tuple[str, bool]:
             is_elevated = True
         except Exception:
             pass
+        if len(_PID_CACHE) > 256:
+            _PID_CACHE.clear()
+        _PID_CACHE[pid] = (name, is_elevated, now)
         return name, is_elevated
     except psutil.AccessDenied:
+        _PID_CACHE[pid] = ("", True, now)
         return "", True
     except Exception:
         return "", False
@@ -267,7 +298,10 @@ def _describe_hwnd(hwnd: int, fg_hwnd: int) -> dict:
 # =============================================================================
 # Displays, Cursor & Windows
 # =============================================================================
-def list_displays() -> dict:
+def list_displays(use_cache: bool = False) -> dict:
+    now = time.monotonic()
+    if use_cache and _DISPLAYS_CACHE["data"] is not None and (now - _DISPLAYS_CACHE["ts"]) < 10.0:
+        return _DISPLAYS_CACHE["data"]
     with mss.MSS() as sct:
         mons = sct.monitors
         virtual = mons[0]
@@ -285,7 +319,7 @@ def list_displays() -> dict:
                     "height": int(m["height"]),
                 },
             })
-        return {
+        data = {
             "displays": displays,
             "virtualBounds": {
                 "x": int(virtual["left"]),
@@ -294,6 +328,9 @@ def list_displays() -> dict:
                 "height": int(virtual["height"]),
             },
         }
+        _DISPLAYS_CACHE["ts"] = now
+        _DISPLAYS_CACHE["data"] = data
+        return data
 
 
 def get_cursor() -> dict:
@@ -323,6 +360,20 @@ def describe_window(hwnd_str: str = ""):
 
 def window_at_point(x: int, y: int):
     px, py = int(x), int(y)
+    # Fast path (<1ms): front-to-back Z-order top-level window bounds hit-test via UIA root children.
+    # Avoids the ~200ms cross-process ControlFromPoint COM round-trip while accurately respecting Z-order.
+    try:
+        for w in list_windows("")["windows"]:
+            if w.get("isMinimized"):
+                continue
+            b = w.get("bounds") or {}
+            if b.get("width", 0) > 0 and b.get("height", 0) > 0:
+                if b["x"] <= px < b["x"] + b["width"] and b["y"] <= py < b["y"] + b["height"]:
+                    return w
+    except Exception:
+        pass
+
+    # Fallback: ControlFromPoint for non-standard/popup windows not listed as top-level children.
     fg = int(auto.GetForegroundWindow() or 0)
     own_pids = {os.getpid()}
     ov_pid = OVERLAY.overlay_pid()
@@ -344,19 +395,42 @@ def window_at_point(x: int, y: int):
                     return info
     except Exception:
         pass
-
-    # Fallback: Z-order top-level window bounds hit-test (works even on non-interactive desktops).
-    try:
-        for w in list_windows("")["windows"]:
-            if w.get("isMinimized"):
-                continue
-            b = w.get("bounds") or {}
-            if b.get("width", 0) > 0 and b.get("height", 0) > 0:
-                if b["x"] <= px < b["x"] + b["width"] and b["y"] <= py < b["y"] + b["height"]:
-                    return w
-    except Exception:
-        pass
     return None
+
+
+def preflight(points=None, hwnd_str: str = "") -> dict:
+    """Single-IPC preflight returning cursor, virtualBounds, foregroundWindow, targetWindow, and pointWindows."""
+    cur = get_cursor()
+    disp = list_displays(use_cache=True)
+    fg = get_foreground_window()
+    target_win = None
+    if hwnd_str:
+        if fg and str(fg.get("hwnd", "")).lower() == str(hwnd_str).lower():
+            target_win = fg
+        else:
+            target_win = describe_window(hwnd_str)
+
+    point_wins = []
+    if points:
+        seen_pts = set()
+        for pt in points:
+            if not isinstance(pt, dict):
+                continue
+            px, py = int(pt.get("x", 0)), int(pt.get("y", 0))
+            if (px, py) in seen_pts:
+                continue
+            seen_pts.add((px, py))
+            w = window_at_point(px, py)
+            if w:
+                point_wins.append({"x": px, "y": py, "window": w})
+
+    return {
+        "cursor": cur,
+        "virtualBounds": disp["virtualBounds"],
+        "foregroundWindow": fg,
+        "targetWindow": target_win,
+        "pointWindows": point_wins,
+    }
 
 
 def list_windows(query: str = "") -> dict:
@@ -520,66 +594,101 @@ def inspect_ui(
                         is_interactive = ct_full in INTERACTIVE_TYPES
 
                         if is_interactive or not interactive_only or ct_full == "CustomControl":
-                            patterns = []
-                            val = None
-                            is_pwd = bool(ctrl.IsPassword)
+                            # Fast early filter when query is specified so non-matching nodes skip COM pattern calls
+                            # while still allowing BFS below to traverse their children!
+                            query_match = (not q) or (q in name.lower()) or (q in ct_short.lower()) or (q in auto_id.lower())
+                            if query_match:
+                                patterns = []
+                                val = None
+                                is_pwd = bool(ctrl.IsPassword) if ct_full in ("EditControl", "DocumentControl", "CustomControl") else False
 
-                            inv = ctrl.GetPattern(auto.PatternId.InvokePattern)
-                            if inv:
-                                patterns.append("Invoke")
+                                # Query only relevant COM patterns for known standard control types (~55% fewer COM calls).
+                                check_all = ct_full not in (
+                                    "ButtonControl", "HyperlinkControl", "SplitButtonControl",
+                                    "EditControl", "DocumentControl", "CheckBoxControl",
+                                    "RadioButtonControl", "TabItemControl", "ListItemControl",
+                                    "TreeItemControl", "ComboBoxControl", "SliderControl",
+                                    "SpinnerControl", "MenuItemControl",
+                                )
+                                want_invoke = check_all or ct_full in (
+                                    "ButtonControl", "HyperlinkControl", "SplitButtonControl",
+                                    "CheckBoxControl", "RadioButtonControl", "TabItemControl",
+                                    "ListItemControl", "TreeItemControl", "ComboBoxControl",
+                                    "SliderControl", "SpinnerControl", "MenuItemControl",
+                                )
+                                want_value = check_all or ct_full in (
+                                    "EditControl", "DocumentControl", "ComboBoxControl",
+                                    "SliderControl", "SpinnerControl",
+                                )
+                                want_toggle = check_all or ct_full in (
+                                    "CheckBoxControl", "ButtonControl", "SplitButtonControl",
+                                    "MenuItemControl", "ListItemControl", "TreeItemControl",
+                                )
+                                want_select = check_all or ct_full in (
+                                    "RadioButtonControl", "TabItemControl", "ListItemControl",
+                                    "TreeItemControl",
+                                )
 
-                            vp = ctrl.GetPattern(auto.PatternId.ValuePattern)
-                            if vp:
-                                patterns.append("Value")
-                                if is_pwd:
+                                if want_invoke:
+                                    inv = ctrl.GetPattern(auto.PatternId.InvokePattern)
+                                    if inv:
+                                        patterns.append("Invoke")
+
+                                if want_value:
+                                    vp = ctrl.GetPattern(auto.PatternId.ValuePattern)
+                                    if vp:
+                                        patterns.append("Value")
+                                        if is_pwd:
+                                            val = "<password>"
+                                        else:
+                                            try:
+                                                raw_v = vp.Value or ""
+                                                val = raw_v[:200] + ("..." if len(raw_v) > 200 else "")
+                                            except Exception:
+                                                pass
+                                    elif is_pwd:
+                                        val = "<password>"
+                                elif is_pwd:
                                     val = "<password>"
-                                else:
-                                    try:
-                                        raw_v = vp.Value or ""
-                                        val = raw_v[:200] + ("..." if len(raw_v) > 200 else "")
-                                    except Exception:
-                                        pass
-                            elif is_pwd:
-                                val = "<password>"
 
-                            tp = ctrl.GetPattern(auto.PatternId.TogglePattern)
-                            if tp:
-                                patterns.append("Toggle")
-                                try:
-                                    val = TOGGLE_STATE_NAMES.get(int(tp.ToggleState), str(tp.ToggleState))
-                                except Exception:
-                                    pass
+                                if want_toggle:
+                                    tp = ctrl.GetPattern(auto.PatternId.TogglePattern)
+                                    if tp:
+                                        patterns.append("Toggle")
+                                        try:
+                                            val = TOGGLE_STATE_NAMES.get(int(tp.ToggleState), str(tp.ToggleState))
+                                        except Exception:
+                                            pass
 
-                            sp = ctrl.GetPattern(auto.PatternId.SelectionItemPattern)
-                            if sp:
-                                patterns.append("SelectionItem")
+                                if want_select:
+                                    sp = ctrl.GetPattern(auto.PatternId.SelectionItemPattern)
+                                    if sp:
+                                        patterns.append("SelectionItem")
 
-                            if not is_interactive and any(p in patterns for p in ("Invoke", "Value", "Toggle")):
-                                is_interactive = True
+                                if not is_interactive and any(p in patterns for p in ("Invoke", "Value", "Toggle")):
+                                    is_interactive = True
 
-                            include = is_interactive if interactive_only else (is_interactive or len(name) > 0)
-                            if include and q:
-                                include = (q in name.lower()) or (q in ct_short.lower()) or (q in auto_id.lower())
+                                include = is_interactive if interactive_only else (is_interactive or len(name) > 0)
 
-                            if include:
-                                ref_id = f"e{len(results) + 1}"
-                                ELEMENT_CACHE[ref_id] = ctrl
-                                b = _rect_to_dict(br)
-                                item = {
-                                    "ref": ref_id,
-                                    "controlType": ct_short,
-                                    "name": name[:120] + ("..." if len(name) > 120 else ""),
-                                    "enabled": bool(ctrl.IsEnabled),
-                                    "focused": bool(ctrl.HasKeyboardFocus),
-                                    "bounds": b,
-                                    "center": {"x": b["x"] + b["width"] // 2, "y": b["y"] + b["height"] // 2},
-                                    "patterns": patterns,
-                                }
-                                if auto_id:
-                                    item["automationId"] = auto_id
-                                if val is not None:
-                                    item["value"] = val
-                                results.append(item)
+                                if include:
+                                    ref_id = f"e{len(results) + 1}"
+                                    ELEMENT_CACHE[ref_id] = ctrl
+                                    b = _rect_to_dict(br)
+                                    item = {
+                                        "ref": ref_id,
+                                        "controlType": ct_short,
+                                        "name": name[:120] + ("..." if len(name) > 120 else ""),
+                                        "enabled": bool(ctrl.IsEnabled),
+                                        "focused": bool(ctrl.HasKeyboardFocus),
+                                        "bounds": b,
+                                        "center": {"x": b["x"] + b["width"] // 2, "y": b["y"] + b["height"] // 2},
+                                        "patterns": patterns,
+                                    }
+                                    if auto_id:
+                                        item["automationId"] = auto_id
+                                    if val is not None:
+                                        item["value"] = val
+                                    results.append(item)
             except Exception:
                 pass
 
@@ -603,15 +712,15 @@ def inspect_ui(
 def _try_uia_invoke(ctrl, ref_id: str):
     tp = ctrl.GetPattern(auto.PatternId.TogglePattern)
     if tp:
-        tp.Toggle()
+        tp.Toggle(waitTime=0)
         return {"ok": True, "ref": ref_id, "method": "uia_toggle"}
     sp = ctrl.GetPattern(auto.PatternId.SelectionItemPattern)
     if sp:
-        sp.Select()
+        sp.Select(waitTime=0)
         return {"ok": True, "ref": ref_id, "method": "uia_select"}
     inv = ctrl.GetPattern(auto.PatternId.InvokePattern)
     if inv:
-        inv.Invoke()
+        inv.Invoke(waitTime=0)
         return {"ok": True, "ref": ref_id, "method": "uia_invoke"}
     return None
 
@@ -688,7 +797,7 @@ def set_element_value(ref_id: str = "", value: str = "", clear_first: bool = Tru
             if vp and not vp.IsReadOnly:
                 OVERLAY.set_status(f"Computer Use • Setting {el_name}", "invoke")
                 OVERLAY.show_click_ripple(cx, cy, "invoke", f"Computer Use • UIA Set: {el_name}")
-                vp.SetValue(str(value or ""))
+                vp.SetValue(str(value or ""), waitTime=0)
                 return {
                     "ok": True,
                     "ref": ref_id,
@@ -731,7 +840,7 @@ def capture_screenshot(
     annotate: str = "none",
     draw_cursor: bool = True,
 ) -> dict:
-    disp_data = list_displays()
+    disp_data = list_displays(use_cache=True)
     displays = disp_data["displays"]
     vb = disp_data["virtualBounds"]
 
@@ -796,11 +905,12 @@ def capture_screenshot(
     img = None
     capture_err = None
     try:
-        with mss.MSS() as sct:
-            grab = sct.grab({"left": x, "top": y, "width": w, "height": h})
-            img = Image.frombytes("RGB", grab.size, grab.bgra, "raw", "BGRX")
+        sct = _get_sct()
+        grab = sct.grab({"left": x, "top": y, "width": w, "height": h})
+        img = Image.frombytes("RGB", grab.size, grab.bgra, "raw", "BGRX")
     except Exception as exc:
         capture_err = exc
+        _reset_sct()
 
     if img is None and win_handle:
         tmp_path = None
@@ -833,7 +943,7 @@ def capture_screenshot(
         )
 
     if out_w != w or out_h != h:
-        img = img.resize((out_w, out_h), Image.Resampling.BICUBIC)
+        img = img.resize((out_w, out_h), Image.Resampling.BILINEAR)
 
     if ann != "none" or draw_cursor:
         overlay = img.convert("RGBA")
@@ -903,7 +1013,8 @@ def capture_screenshot(
     if is_jpeg:
         img.save(buf, format="JPEG", quality=max(40, min(100, int(quality or 85))))
     else:
-        img.save(buf, format="PNG", optimize=True)
+        # compress_level=1 is ~6-8x faster than optimize=True while staying lossless PNG.
+        img.save(buf, format="PNG", compress_level=1)
 
     return {
         "base64": base64.b64encode(buf.getvalue()).decode("ascii"),
@@ -1295,6 +1406,18 @@ def write_msg(obj):
     sys.stdout.flush()
 
 
+def overlay_annotate(annotations=None, duration_ms: int = 4000, clear: bool = False) -> dict:
+    items = list(annotations or [])
+    OVERLAY.set_annotations(items, duration_ms=int(duration_ms or 0), clear=bool(clear))
+    return {
+        "ok": True,
+        "cleared": bool(clear) or len(items) == 0,
+        "count": 0 if clear else len(items),
+        "durationMs": int(duration_ms or 0),
+        "overlay": OVERLAY.get_state(),
+    }
+
+
 def overlay_control(action: str = "status", message: str = "") -> dict:
     act = (action or "status").lower()
     if act == "show":
@@ -1346,6 +1469,11 @@ def handle_command(cmd: str, p: dict):
         return describe_window(p.get("hwnd", ""))
     if cmd == "window_at_point":
         return window_at_point(int(p.get("x", 0)), int(p.get("y", 0)))
+    if cmd == "preflight":
+        return preflight(p.get("points") or [], str(p.get("hwnd", "") or ""))
+    if cmd == "annotate_screen":
+        _ensure_overlay()
+        return overlay_annotate(p.get("annotations") or [], int(p.get("durationMs", 4000)), bool(p.get("clear", False)))
     if cmd == "list_windows":
         return list_windows(p.get("query", ""))
     if cmd == "focus_window":
@@ -1449,6 +1577,7 @@ def main():
             except Exception as exc:
                 write_msg({"id": req_id, "ok": False, "error": str(exc)})
     finally:
+        _reset_sct()
         OVERLAY.close()
 
 

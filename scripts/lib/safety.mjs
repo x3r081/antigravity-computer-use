@@ -285,13 +285,16 @@ export class SafetyManager {
 }
 
 export function sanitizeForAudit(params) {
+  if (Array.isArray(params)) {
+    return params.map((item) => sanitizeForAudit(item));
+  }
   if (!params || typeof params !== 'object') return params;
   const redactedKeys = new Set(['text', 'value', 'content', 'password', 'secret']);
   const out = {};
   for (const [k, v] of Object.entries(params)) {
     if (redactedKeys.has(k.toLowerCase()) && typeof v === 'string') {
       out[k] = `<redacted length=${v.length}>`;
-    } else if (v && typeof v === 'object' && !Array.isArray(v)) {
+    } else if (v && typeof v === 'object') {
       out[k] = sanitizeForAudit(v);
     } else {
       out[k] = v;

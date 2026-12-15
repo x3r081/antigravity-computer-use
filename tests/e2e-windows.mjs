@@ -458,11 +458,58 @@ async function main() {
     assert.ok(Math.abs(afterResize.meta.windows[0].bounds.width - 580) <= 25);
     console.log(`[PASS] manage_window(move_resize): new bounds=${JSON.stringify(afterResize.meta.windows[0].bounds)}`);
 
-    // Verify audit log privacy redaction
+    // Verify query-filtered inspect_ui traverses children cleanly and returns matching control
+    const filteredUi = await client.callTool('inspect_ui', { hwnd: win.hwnd, interactiveOnly: true, query: 'Submit' });
+    assert.equal(filteredUi.isError, false);
+    assert.ok(filteredUi.meta.elementCount >= 1 && filteredUi.meta.elements.every((e) => e.name.toLowerCase().includes('submit')));
+    console.log(`[PASS] inspect_ui(query="Submit"): fast filtered lookup returned ${filteredUi.meta.elementCount} control(s)`);
+
+    // Refresh full UIA refs and test single-turn batch + inline observeAfter="screenshot_ui"!
+    const uiRefresh = await client.callTool('inspect_ui', { hwnd: win.hwnd, interactiveOnly: true });
+    const bName = uiRefresh.meta.elements.find((e) => e.controlType === 'Edit' && (e.automationId === '101' || e.name.includes('Name Input')));
+    const bCheck = uiRefresh.meta.elements.find((e) => e.controlType === 'CheckBox' && e.name.includes('Enable Automation'));
+    const bSubmit = uiRefresh.meta.elements.find((e) => e.controlType === 'Button' && e.name.includes('Run Submit'));
+    const batchText = 'Turbo Batch v1.1 åäö!';
+    const tBatch0 = Date.now();
+    const batchRes = await client.callTool('batch', {
+      stepDelayMs: 15,
+      observeAfter: 'screenshot_ui',
+      observeScope: 'window',
+      observeHwnd: win.hwnd,
+      observeFormat: 'jpeg',
+      steps: [
+        { action: 'set_element_value', ref: bName.ref, value: batchText, clearFirst: true },
+        { action: 'click_element', ref: bCheck.ref, method: 'auto' },
+        { action: 'click_element', ref: bSubmit.ref, method: 'auto' },
+      ],
+    });
+    const batchMs = Date.now() - tBatch0;
+    assert.equal(batchRes.isError, false, `batch failed: ${JSON.stringify(batchRes.meta)}`);
+    assert.equal(batchRes.meta.completedSteps, 3);
+    assert.equal(batchRes.meta.observation.mode, 'screenshot_ui');
+    assert.equal(batchRes.content.length, 2);
+    assert.equal(batchRes.content[1].mimeType, 'image/jpeg');
+    const afterBatch = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    assert.equal(afterBatch.entry, batchText);
+    assert.equal(afterBatch.status, `SUBMITTED:${batchText}`);
+    console.log(`[PASS] batch(3 steps + inline JPEG+UI observation): completed in ${batchMs}ms, live state verified`);
+
+    // Verify annotate_screen draws & clears cleanly (no errors)
+    const annRes = await client.callTool('annotate_screen', {
+      durationMs: 1500,
+      annotations: [{ ref: bSubmit.ref, label: 'Submit target', color: 'green' }],
+    });
+    assert.equal(annRes.isError, false);
+    const annClear = await client.callTool('annotate_screen', { clear: true });
+    assert.equal(annClear.isError, false);
+    console.log('[PASS] annotate_screen: draw by ref + clear succeeded cleanly');
+
+    // Verify audit log privacy redaction (including batch step secrets!)
     const auditLog = fs.readFileSync(path.join(tmpDir, 'audit.jsonl'), 'utf8');
     assert.ok(!auditLog.includes(sampleText), 'Typed text leaked into audit.jsonl!');
+    assert.ok(!auditLog.includes(batchText), 'Batch text leaked into audit.jsonl!');
     assert.ok(auditLog.includes('<redacted length='));
-    console.log('[PASS] audit.jsonl verified privacy-preserving redaction');
+    console.log('[PASS] audit.jsonl verified privacy-preserving redaction (including batch steps)');
 
     await client.callTool('manage_window', { hwnd: win.hwnd, action: 'close' });
     console.log('[PASS] manage_window(close) sent WM_CLOSE cleanly');

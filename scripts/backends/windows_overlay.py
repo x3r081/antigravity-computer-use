@@ -228,6 +228,16 @@ class OverlayClient:
             self._ai_pos = (int(x), int(y))
         self._send({"cmd": "ripple", "x": int(x), "y": int(y), "kind": kind, "label": label})
 
+    def set_annotations(self, annotations: list, duration_ms: int = 4000, clear: bool = False):
+        if not self.enabled:
+            return
+        self._send({
+            "cmd": "annotate",
+            "annotations": list(annotations or []),
+            "durationMs": int(duration_ms or 0),
+            "clear": bool(clear),
+        })
+
     def mark_agent_input_start(self, kind: str = "mouse"):
         with self._lock:
             if kind == "keyboard":
@@ -280,6 +290,7 @@ class OverlayClient:
                 "mode": self._mode,
                 "statusText": self._status_text,
                 "aiPointer": {"x": self._ai_pos[0], "y": self._ai_pos[1]},
+                "stopHotkey": "Ctrl+Alt+Esc",
                 "msSinceUserMouseMove": round(move_ms),
                 "msSinceUserActivity": round(act_ms),
             }
@@ -522,6 +533,135 @@ def _run_overlay_process(cfg: dict):
 
     ripple = {"active": False, "start": 0.0, "color": THEME_ACTIVE, "double": False}
 
+    # 5. Click-through On-Screen Visual Annotation layer (hidden when empty -> zero idle CPU)
+    ann_win = tk.Toplevel(root)
+    ann_win.title("")
+    ann_win.overrideredirect(True)
+    ann_win.attributes("-topmost", True)
+    ann_win.attributes("-transparentcolor", CHROMA_KEY)
+    ann_win.configure(bg=CHROMA_KEY)
+    ann_win.geometry(f"{mw}x{mh}+{mx}+{my}")
+    _configure_hwnd(_get_win32_hwnd(ann_win), click_through=True, exclude_capture=exclude_capture)
+    ann_canvas = tk.Canvas(ann_win, width=mw, height=mh, bg=CHROMA_KEY, highlightthickness=0)
+    ann_canvas.pack()
+    ann_win.withdraw()
+
+    ann_state = {"active": False, "expires_at": 0.0}
+
+    def render_annotations(items: list, duration_ms: int, clear: bool):
+        ann_canvas.delete("all")
+        if clear or not items:
+            ann_state["active"] = False
+            ann_state["expires_at"] = 0.0
+            ann_win.withdraw()
+            return
+
+        color_map = {
+            "cyan": THEME_ACTIVE,
+            "blue": THEME_ACTIVE,
+            "green": THEME_INVOKE,
+            "emerald": THEME_INVOKE,
+            "amber": THEME_YIELD,
+            "yellow": THEME_YIELD,
+            "red": THEME_STOPPED,
+            "purple": "#A855F7",
+            "white": "#F8FAFC",
+        }
+
+        def draw_pill_label(lx: int, ly: int, text: str, col: str):
+            txt = str(text or "")[:64]
+            if not txt:
+                return
+            pad_x, pad_y = 8, 4
+            approx_w = max(44, len(txt) * 7 + pad_x * 2)
+            approx_h = 22
+            px1 = max(4, min(lx, mw - approx_w - 4))
+            py1 = max(4, min(ly, mh - approx_h - 4))
+            ann_canvas.create_rectangle(
+                px1, py1, px1 + approx_w, py1 + approx_h,
+                fill=PILL_BG, outline=col, width=2,
+            )
+            ann_canvas.create_text(
+                px1 + pad_x, py1 + approx_h // 2,
+                text=txt, fill=PILL_TEXT, anchor="w", font=("Segoe UI", 9, "bold"),
+            )
+
+        for item in items[:24]:
+            if not isinstance(item, dict):
+                continue
+            raw_col = str(item.get("color") or "cyan").strip()
+            col = raw_col if raw_col.startswith("#") and len(raw_col) in (4, 7) else color_map.get(raw_col.lower(), THEME_ACTIVE)
+            kind = str(item.get("type") or ("box" if ("width" in item and "height" in item) else ("arrow" if ("toX" in item and "toY" in item) else "label"))).lower()
+            label = item.get("label") or item.get("text") or ""
+
+            if kind == "box":
+                bx = int(item.get("x", 0)) - mx
+                by = int(item.get("y", 0)) - my
+                bw = max(6, int(item.get("width", 40)))
+                bh = max(6, int(item.get("height", 30)))
+                ann_canvas.create_rectangle(bx, by, bx + bw, by + bh, outline=col, width=3)
+                # Subtle inner contrast border
+                if bw > 10 and bh > 10:
+                    ann_canvas.create_rectangle(bx + 2, by + 2, bx + bw - 2, by + bh - 2, outline="#FFFFFF", width=1)
+                if label:
+                    ly = by - 26 if by >= 30 else by + bh + 4
+                    draw_pill_label(bx, ly, label, col)
+            elif kind == "arrow":
+                x1 = int(item.get("x", 0)) - mx
+                y1 = int(item.get("y", 0)) - my
+                x2 = int(item.get("toX", x1 + 60)) - mx
+                y2 = int(item.get("toY", y1 + 40)) - my
+                ann_canvas.create_line(x1, y1, x2, y2, fill=PILL_BG, width=6, arrow=tk.LAST, arrowshape=(15, 18, 7))
+                ann_canvas.create_line(x1, y1, x2, y2, fill=col, width=3, arrow=tk.LAST, arrowshape=(14, 16, 6))
+                if label:
+                    draw_pill_label(x1, y1 - 24, label, col)
+            else:
+                lx = int(item.get("x", 0)) - mx
+                ly = int(item.get("y", 0)) - my
+                draw_pill_label(lx, ly, label or "Highlight", col)
+
+        ann_state["active"] = True
+        ann_state["expires_at"] = (time.monotonic() + duration_ms / 1000.0) if duration_ms > 0 else 0.0
+        if state["visible"]:
+            ann_win.deiconify()
+
+    # 6. Benign OS emergency stop hotkey (Ctrl+Alt+Esc) via RegisterHotKey (zero keyboard hooks).
+    hotkey_tid = [0]
+
+    def _hotkey_listener():
+        try:
+            u32 = ctypes.windll.user32
+            k32 = ctypes.windll.kernel32
+            hotkey_tid[0] = int(k32.GetCurrentThreadId())
+            MOD_ALT = 0x0001
+            MOD_CONTROL = 0x0002
+            MOD_NOREPEAT = 0x4000
+            VK_ESCAPE = 0x1B
+            WM_HOTKEY = 0x0312
+            if not u32.RegisterHotKey(None, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_ESCAPE):
+                return
+            try:
+                class _MSG(ctypes.Structure):
+                    _fields_ = [
+                        ("hwnd", ctypes.c_void_p),
+                        ("message", ctypes.c_uint),
+                        ("wParam", ctypes.c_size_t),
+                        ("lParam", ctypes.c_ssize_t),
+                        ("time", ctypes.c_uint),
+                        ("pt_x", ctypes.c_long),
+                        ("pt_y", ctypes.c_long),
+                    ]
+                msg = _MSG()
+                while u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                    if msg.message == WM_HOTKEY and msg.wParam == 1:
+                        cmd_queue.put({"cmd": "hotkey_stop"})
+            finally:
+                u32.UnregisterHotKey(None, 1)
+        except Exception:
+            pass
+
+    threading.Thread(target=_hotkey_listener, daemon=True).start()
+
     class _POINT(ctypes.Structure):
         _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
 
@@ -558,6 +698,9 @@ def _run_overlay_process(cfg: dict):
                 w.withdraw()
         if not show:
             rip_win.withdraw()
+            ann_win.withdraw()
+        elif ann_state["active"]:
+            ann_win.deiconify()
 
     _emit({"event": "ready", "pid": os.getpid()})
 
@@ -571,9 +714,25 @@ def _run_overlay_process(cfg: dict):
                 break
             cmd = msg.get("cmd")
             if cmd == "quit":
+                if hotkey_tid[0]:
+                    try:
+                        user32.PostThreadMessageW(hotkey_tid[0], 0x0012, 0, 0)  # WM_QUIT
+                    except Exception:
+                        pass
                 root.quit()
                 root.destroy()
                 return
+            elif cmd == "hotkey_stop":
+                if not state["stopped"]:
+                    state["stopped"] = True
+                    apply_theme("stopped", "Computer Use • STOPPED (Hotkey)")
+                    _emit({"event": "stopped", "reason": "Stopped via emergency hotkey (Ctrl+Alt+Esc)"})
+            elif cmd == "annotate":
+                render_annotations(
+                    msg.get("annotations") or [],
+                    int(msg.get("durationMs", 4000)),
+                    bool(msg.get("clear", False)),
+                )
             elif cmd == "visible":
                 set_visible(bool(msg.get("show", True)))
             elif cmd == "agent_moving":
@@ -683,6 +842,13 @@ def _run_overlay_process(cfg: dict):
                     rip_canvas.create_oval(c - r2, c - r2, c + r2, c + r2, outline="#FFFFFF", width=max(1.0, 2.5 * (1.0 - t2)))
                 if t < 0.45:
                     rip_canvas.create_oval(c - 4, c - 4, c + 4, c + 4, fill=ripple["color"], outline="#FFFFFF", width=1)
+
+        # Auto-expire timed visual annotations
+        if ann_state["active"] and ann_state["expires_at"] > 0 and now >= ann_state["expires_at"]:
+            ann_state["active"] = False
+            ann_state["expires_at"] = 0.0
+            ann_canvas.delete("all")
+            ann_win.withdraw()
 
         # Gentle status dot pulse
         state["pulse"] += 0.12

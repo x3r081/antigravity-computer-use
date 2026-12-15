@@ -279,6 +279,14 @@ export class WindowsBackend {
     return this.#call('window_at_point', { x, y });
   }
 
+  async preflight({ points = [], hwnd = '' } = {}) {
+    return this.#call('preflight', { points, hwnd });
+  }
+
+  async annotateScreen({ annotations = [], durationMs = 4000, clear = false } = {}) {
+    return this.#call('annotate_screen', { annotations, durationMs, clear });
+  }
+
   async listWindows({ query = '' } = {}) {
     return this.#call('list_windows', { query });
   }

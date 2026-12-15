@@ -8,8 +8,9 @@ Desktop automation grants an AI agent visual observation and synthetic input cap
    - The MCP server runs strictly under your standard user account.
    - On Windows, User Interface Privilege Isolation (UIPI) prevents standard-privilege synthetic input from interacting with Administrator-elevated windows or UAC prompts. `list_windows` and `inspect_ui` explicitly surface `isElevated: true` so the agent reports the boundary instead of retrying.
    - On macOS, Screen Recording and Accessibility access are enforced natively by macOS TCC permissions.
-2. **Physical Fail-Safe Kill Switch**:
+2. **Physical Fail-Safe Kill Switch & Zero-Hook Emergency Hotkey**:
    - Enabled by default (`COMPUTER_USE_FAILSAFE=true`). Moving the cursor to the top-left corner of the virtual desktop immediately aborts all input tools with `FAILSAFE_TRIGGERED`.
+   - On Windows, clicking the top-center **Stop** pill or pressing **`Ctrl+Alt+Esc`** (registered via Win32 `RegisterHotKey` — never installs a global keyboard hook and never observes any other keystrokes) immediately halts automation with `USER_STOPPED`.
 3. **Protected Application Guard**:
    - By default, mutating tools refuse to interact with known password managers or OS credential prompts (`consent`, `credentialuibroker`, `1password`, `bitwarden`, `keepass`, `keepassxc`, `lastpass`, `dashlane`, `enpass`, `keychain access`, `securityagent`) across **all** target surfaces — the foreground window, non-foreground UIA target elements (`click_element`, `set_element_value`, `type_text(targetRef=...)`), window management targets (`focus_window`, `manage_window`), side-by-side visible windows under target pointer coordinates (`click`, `drag`, `scroll`, `move_mouse`, `mouse_button`), and `launch_app` targets — unless the user explicitly approves `allowProtected: true`.
 4. **Password Field Masking**:

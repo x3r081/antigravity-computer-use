@@ -8,10 +8,14 @@ Give Antigravity DPI-aware desktop vision, OS UI Automation element targeting, m
 - **Semantic UI Automation (`inspect_ui`, `click_element`, `set_element_value`)**: Traverse native window controls with short ref IDs (`e1`, `e2`, ...), exact bounding boxes, supported patterns (`Invoke`, `Value`, `Toggle`, `SelectionItem`), and automatic password-field masking (`<password>`).
 - **Three Coordinate Spaces**: Every pointer action supports `"screen"` (physical virtual-desktop pixels), `"screenshot"` (pixel coordinates inside the latest or referenced `captureId`), and `"normalized"` (`0..1000` relative coordinates) — eliminating DPI and multi-monitor offset errors.
 - **Reliable Input & Window Control**: Hardware-level mouse clicking, double/triple clicks, smooth drags, vertical/horizontal scrolling, Unicode keyboard typing (works across international keyboard layouts), key chords (`ctrl+shift+p`, `win+r`, `alt+tab`), window focus/resize/minimize/maximize/close, clipboard read/write, and app launching.
-- **Visual Overlay, Artificial AI Pointer & One-Click Stop (Windows)**:
-  - **Subtle glowing screen frame** around your monitor whenever Computer Use is active (cyan = active, emerald = background UIA, amber = yielding to your mouse, red = stopped).
-  - **Top-center Stop bar** (`Computer Use • Active | [■ Stop]`) lets you halt all automation with a single click (`USER_STOPPED`) and toggle **Resume** when ready.
-  - **Artificial AI mouse pointer & animated click ripples** show exactly where the agent is pointing and clicking (excluded from screenshots automatically so agent vision stays clean).
+- **Low-Latency Turbo Execution (`batch` + `observeAfter` + Single-IPC Preflight)**:
+  - **Compound `batch` tool**: Execute 1–15 ordered desktop actions in a **single LLM turn** with per-step safety enforcement and instant halt on the first error — slashing multi-step round-trip latency by 3×–5×.
+  - **Inline post-action observation (`observeAfter`)**: Pass `observeAfter: "screenshot"`, `"screenshot_ui"`, or `"ui"` directly on `batch`, `click`, `click_element`, `type_text`, `press_keys`, or `set_element_value` to receive the updated JPEG frame or refreshed UIA refs in the same tool response.
+  - **Fast local Windows pipeline**: Persistent `mss` capture handle, fast `compress_level=1` PNG / compact JPEG encoding, PID metadata caching, single-IPC `preflight` checks, and targeted COM UIA pattern queries.
+- **Visual Overlay, Artificial AI Pointer, On-Screen Annotations & Instant Stop (Windows)**:
+  - **Subtle glowing screen frame** around your monitor whenever Computer Use is active (cyan = active, emerald = background UIA, amber = yielding to your input, red = stopped).
+  - **Top-center Stop bar + `Ctrl+Alt+Esc` emergency hotkey** (`Computer Use • Active | [■ Stop]`) lets you halt all automation instantly (`USER_STOPPED`) without installing any global keyboard hook (`RegisterHotKey`), and toggle **Resume** when ready.
+  - **Artificial AI mouse pointer, click ripples & `annotate_screen` callouts**: Show exactly where the agent is pointing/clicking, and draw temporary highlight boxes, arrows, or labels directly on your screen (automatically excluded from agent screenshots via `WDA_EXCLUDEFROMCAPTURE`).
 - **Non-Intrusive Background Mode & Anti-Interference Safeguards**:
   - **Background UIA-first**: On Windows, `click_element(method="auto")` and `set_element_value` prefer native UI Automation patterns (`Invoke`, `Toggle`, `SelectionItem`, `Value`) that act on native apps **without moving your real mouse cursor or stealing focus**.
   - **Cursor restoration & human input yield**: When physical pointer or keyboard input is needed, your real cursor position is saved and restored immediately afterward, and both mouse and keyboard actions automatically yield if you are actively using your mouse or keyboard (`USER_ACTIVE`).
@@ -36,7 +40,7 @@ Give Antigravity DPI-aware desktop vision, OS UI Automation element targeting, m
 
 | Component | Name / Path | Purpose |
 | --- | --- | --- |
-| **MCP Server** | `computer-use_desktop` (`mcp_config.json`) | Local stdio MCP server exposing 21 desktop tools (6 core tools loaded eagerly; 15 secondary tools loaded lazily). |
+| **MCP Server** | `computer-use_desktop` (`mcp_config.json`) | Local stdio MCP server exposing 23 desktop tools (7 core tools loaded eagerly; 16 secondary tools loaded lazily). |
 | **Skill** | `/computer-use` (`skills/computer-use/SKILL.md`) | Teaches the *Orient → Inspect → Act → Verify* loop, coordinate spaces, shortcuts, and troubleshooting. |
 | **Custom Agent** | `desktop-operator` (`agents/desktop-operator.md`) | Dedicated primary/subagent persona for multi-step native desktop GUI tasks. |
 | **Rules** | `rules/AGENTS.md` | Always-on safety guardrails while the plugin is enabled. |
@@ -50,6 +54,7 @@ Give Antigravity DPI-aware desktop vision, OS UI Automation element targeting, m
 - `click_element` — Click or natively invoke a control by ref ID (`e1`..`eN`).
 - `type_text` — Type Unicode text into the active control or a specific `targetRef`.
 - `press_keys` — Send single keys or key combos (`"ctrl+s"`, `"alt+tab"`, `"win+r"`, `"enter"`).
+- `batch` — Execute 1–15 ordered desktop actions in a single turn with per-step safety guardrails and optional inline `observeAfter` screenshot/UI capture.
 
 ### On-Demand Lazy Tools
 - `status` — Backend health, DPI mode, virtual bounds, cursor, active window, and safety config.
@@ -66,6 +71,7 @@ Give Antigravity DPI-aware desktop vision, OS UI Automation element targeting, m
 - `launch_app` — Launch an executable, file, or OS URI.
 - `wait` — Sleep or poll until a target window appears.
 - `overlay` — Inspect or control the on-screen active border, top Stop/Resume bar, and artificial AI mouse pointer (`status`, `show`, `hide`, `stop`, `resume`).
+- `annotate_screen` — Draw temporary click-through highlight boxes, callout arrows, or floating labels on the user's screen (by UI element `ref` or coordinates).
 
 ## Safety Configuration
 

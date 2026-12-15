@@ -226,10 +226,17 @@ test('SafetyManager enforces fail-safe corner, read-only mode, protected apps, a
       (e) => e instanceof SafetyError && e.code === 'RATE_LIMITED',
     );
 
-    // Audit privacy redaction
-    const sanitized = sanitizeForAudit({ text: 'super-secret-password', x: 100, nested: { value: 'token123' } });
+    // Audit privacy redaction (including nested objects and arrays inside batch steps)
+    const sanitized = sanitizeForAudit({
+      text: 'super-secret-password',
+      x: 100,
+      nested: { value: 'token123' },
+      steps: [{ action: 'type_text', text: 'batch-secret' }, { action: 'set_element_value', value: 'pw99' }],
+    });
     assert.equal(sanitized.text, '<redacted length=21>');
     assert.equal(sanitized.nested.value, '<redacted length=8>');
+    assert.equal(sanitized.steps[0].text, '<redacted length=12>');
+    assert.equal(sanitized.steps[1].value, '<redacted length=4>');
     assert.equal(sanitized.x, 100);
 
     sm.writeAudit({ tool: 'type_text', params: { text: 'DO_NOT_LOG_THIS' }, ok: true });
@@ -319,7 +326,7 @@ test('MCP stdio server handles initialize, ping, tools/list, eager config parity
 
     const list = await session.rpc('tools/list');
     const toolNames = new Set(list.result.tools.map((t) => t.name));
-    assert.equal(list.result.tools.length, 21);
+    assert.equal(list.result.tools.length, 23);
 
     // Every eager tool declared in mcp_config.json must exist on the server.
     const mcpCfg = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'mcp_config.json'), 'utf8'));
@@ -729,6 +736,217 @@ test('non-foreground protected targets and window-scoped focus guards are enforc
       settleMs: 0,
     });
     assert.equal(overrideDrag.isError, false);
+  } finally {
+    inp.end();
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});
+
+// =============================================================================
+// 8. Tier 1 Turbo: batch, observeAfter, single-IPC preflight, annotate_screen
+// =============================================================================
+test('batch, inline observeAfter, single-IPC preflight, and annotate_screen work cleanly and fail fast on safety blocks', async () => {
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'cu-turbo-'));
+  const log = [];
+  let preflightCalls = 0;
+  let redundantCursorCalls = 0;
+  let lastAnnotations = null;
+
+  const notepadWin = {
+    hwnd: '0x10',
+    pid: 100,
+    processName: 'notepad',
+    title: 'Untitled - Notepad',
+    bounds: { x: 100, y: 100, width: 800, height: 600 },
+    isForeground: true,
+    isMinimized: false,
+    isMaximized: false,
+    isElevated: false,
+  };
+  const vaultWin = {
+    hwnd: '0x99',
+    pid: 999,
+    processName: '1Password',
+    title: '1Password Vault',
+    bounds: { x: 1200, y: 100, width: 600, height: 500 },
+    isForeground: false,
+    isMinimized: false,
+    isMaximized: false,
+    isElevated: false,
+  };
+  const vb = { x: 0, y: 0, width: 3840, height: 1080 };
+
+  const mockBackend = {
+    async close() {},
+    async listDisplays() {
+      return { displays: [{ index: 0, name: 'DISPLAY1', primary: true, scaleFactor: 1, bounds: vb }], virtualBounds: vb };
+    },
+    async preflight({ points = [], hwnd = '' } = {}) {
+      preflightCalls++;
+      const pointWindows = points
+        .map((p) => {
+          const hit = [notepadWin, vaultWin].find(
+            (w) => p.x >= w.bounds.x && p.x < w.bounds.x + w.bounds.width && p.y >= w.bounds.y && p.y < w.bounds.y + w.bounds.height,
+          );
+          return hit ? { x: p.x, y: p.y, window: hit } : null;
+        })
+        .filter(Boolean);
+      const targetWindow = hwnd
+        ? [notepadWin, vaultWin].find((w) => w.hwnd.toLowerCase() === hwnd.toLowerCase()) || null
+        : null;
+      return { cursor: { x: 300, y: 300 }, virtualBounds: vb, foregroundWindow: notepadWin, targetWindow, pointWindows };
+    },
+    async getCursor() { redundantCursorCalls++; return { x: 300, y: 300 }; },
+    async getForegroundWindow() { return notepadWin; },
+    async listWindows() { return { windows: [notepadWin, vaultWin] }; },
+    async inspectUi() {
+      log.push('inspectUi');
+      return {
+        windowHandle: notepadWin.hwnd,
+        windowTitle: notepadWin.title,
+        processName: notepadWin.processName,
+        isElevated: false,
+        elements: [
+          { ref: 'e1', controlType: 'Edit', name: 'Editor', bounds: { x: 120, y: 150, width: 500, height: 300 }, center: { x: 370, y: 300 }, patterns: ['Value'] },
+          { ref: 'e2', controlType: 'Button', name: 'Save', bounds: { x: 120, y: 470, width: 90, height: 32 }, center: { x: 165, y: 486 }, patterns: ['Invoke'] },
+        ],
+      };
+    },
+    async screenshot(p) {
+      log.push(`screenshot:${p.format}:${p.annotate}`);
+      return {
+        buffer: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]),
+        mimeType: p.format === 'jpeg' ? 'image/jpeg' : 'image/png',
+        ext: p.format === 'jpeg' ? 'jpg' : 'png',
+        scope: p.scope,
+        originX: notepadWin.bounds.x,
+        originY: notepadWin.bounds.y,
+        captureWidth: notepadWin.bounds.width,
+        captureHeight: notepadWin.bounds.height,
+        imageWidth: 800,
+        imageHeight: 600,
+        windowTitle: notepadWin.title,
+        windowHandle: notepadWin.hwnd,
+        processName: notepadWin.processName,
+        cursor: { x: 300, y: 300 },
+        elements: p.annotate === 'ui'
+          ? [{ ref: 'e2', controlType: 'Button', name: 'Save', bounds: { x: 120, y: 470, width: 90, height: 32 }, center: { x: 165, y: 486 }, patterns: ['Invoke'] }]
+          : [],
+      };
+    },
+    async focusWindow() { log.push('focusWindow'); return { ok: true }; },
+    async setElementValue(p) { log.push(`setElementValue:${p.element.ref}`); return { ok: true }; },
+    async clickElement(p) { log.push(`clickElement:${p.element.ref}`); return { ok: true }; },
+    async click(p) { log.push(`click:${p.x},${p.y}`); return { ok: true }; },
+    async pressKeys(p) { log.push(`pressKeys:${p.keys}`); return { ok: true }; },
+    async typeText() { log.push('typeText'); return { ok: true }; },
+    async annotateScreen(p) { lastAnnotations = p; log.push(`annotateScreen:${p.clear ? 'clear' : p.annotations.length}`); return { ok: true, count: p.annotations.length, cleared: p.clear }; },
+  };
+
+  const inp = new PassThrough();
+  const out = new PassThrough();
+  const safety = new SafetyManager({ PLUGIN_DATA: tmpData, COMPUTER_USE_MAX_ACTIONS_PER_SEC: '100' });
+  const { server } = createComputerUseServer({ backend: mockBackend, safety });
+  server.start(inp, out);
+
+  let buf = '';
+  const waiters = new Map();
+  out.on('data', (chunk) => {
+    buf += chunk.toString('utf8');
+    let nl;
+    while ((nl = buf.indexOf('\n')) !== -1) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      const w = waiters.get(msg.id);
+      if (w) { waiters.delete(msg.id); w(msg); }
+    }
+  });
+  let seq = 1;
+  const call = async (name, args = {}) => {
+    const id = seq++;
+    const res = await new Promise((resolve) => {
+      waiters.set(id, resolve);
+      inp.write(`${JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } })}\n`);
+    });
+    assert.ok(!res.error, `Unexpected RPC error on ${name}: ${JSON.stringify(res.error)}`);
+    return { isError: Boolean(res.result.isError), meta: JSON.parse(res.result.content[0].text), content: res.result.content };
+  };
+
+  try {
+    // Seed UI elements
+    assert.equal((await call('inspect_ui')).isError, false);
+
+    // 1. Single-turn batch with inline observeAfter="screenshot_ui"
+    const batchRes = await call('batch', {
+      stepDelayMs: 0,
+      observeAfter: 'screenshot_ui',
+      steps: [
+        { action: 'focus_window', hwnd: '0x10' },
+        { action: 'set_element_value', ref: 'e1', value: 'TOP_SECRET_BATCH_VALUE' },
+        { action: 'click_element', ref: 'e2' },
+        { action: 'press_keys', keys: 'ctrl+s' },
+      ],
+    });
+    assert.equal(batchRes.isError, false);
+    assert.equal(batchRes.meta.ok, true);
+    assert.equal(batchRes.meta.completedSteps, 4);
+    assert.equal(batchRes.meta.observation.mode, 'screenshot_ui');
+    assert.ok(batchRes.meta.observation.captureId);
+    assert.equal(batchRes.content.length, 2);
+    assert.equal(batchRes.content[1].type, 'image');
+    assert.equal(batchRes.content[1].mimeType, 'image/jpeg');
+
+    // Verify single-IPC preflight was used instead of separate getCursor calls!
+    assert.ok(preflightCalls >= 4, `Expected preflight calls, got ${preflightCalls}`);
+    assert.equal(redundantCursorCalls, 0, 'getCursor should not be called when backend.preflight is available');
+
+    // 2. Inline observeAfter="ui" on a single click_element call
+    const clickObs = await call('click_element', { ref: 'e2', settleMs: 0, observeAfter: 'ui' });
+    assert.equal(clickObs.isError, false);
+    assert.equal(clickObs.meta.observation.mode, 'ui');
+    assert.equal(clickObs.meta.observation.elementCount, 2);
+
+    // 3. Batch fail-fast on PROTECTED_WINDOW — step 2 MUST NOT execute!
+    const lenBeforeBlocked = log.length;
+    const blockedBatch = await call('batch', {
+      stepDelayMs: 0,
+      steps: [
+        { action: 'click', x: 250, y: 250, coordinateSpace: 'screen' },
+        { action: 'click', x: 1400, y: 250, coordinateSpace: 'screen' }, // inside 1Password!
+        { action: 'press_keys', keys: 'enter' },
+      ],
+    });
+    assert.equal(blockedBatch.isError, true);
+    assert.equal(blockedBatch.meta.error, 'PROTECTED_WINDOW');
+    assert.equal(blockedBatch.meta.completedSteps, 1);
+    assert.equal(blockedBatch.meta.failedStepIndex, 1);
+    assert.equal(blockedBatch.meta.failedAction, 'click');
+    assert.deepEqual(log.slice(lenBeforeBlocked), ['click:250,250']);
+
+    // 4. annotate_screen resolves UIA ref bounds + normalized coordinates cleanly
+    const annRes = await call('annotate_screen', {
+      durationMs: 2500,
+      annotations: [
+        { ref: 'e2', label: 'Click Save', color: 'green' },
+        { type: 'arrow', x: 100, y: 100, toX: 500, toY: 500, coordinateSpace: 'normalized', label: 'Look here' },
+      ],
+    });
+    assert.equal(annRes.isError, false);
+    assert.equal(lastAnnotations.annotations.length, 2);
+    assert.equal(lastAnnotations.annotations[0].type, 'box');
+    assert.equal(lastAnnotations.annotations[0].x, 120);
+    assert.equal(lastAnnotations.annotations[0].width, 90);
+    assert.equal(lastAnnotations.annotations[1].type, 'arrow');
+
+    const clearAnn = await call('annotate_screen', { clear: true });
+    assert.equal(clearAnn.isError, false);
+    assert.equal(lastAnnotations.clear, true);
+
+    // 5. Verify batch secrets were redacted in audit.jsonl
+    const audit = fs.readFileSync(path.join(tmpData, 'audit.jsonl'), 'utf8');
+    assert.ok(!audit.includes('TOP_SECRET_BATCH_VALUE'), 'Batch secret leaked into audit.jsonl!');
   } finally {
     inp.end();
     fs.rmSync(tmpData, { recursive: true, force: true });
