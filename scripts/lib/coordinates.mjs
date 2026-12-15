@@ -323,11 +323,198 @@ for (const group of UI_ALIAS_GROUPS) {
   }
 }
 
+const DIRECT_EDITABLE_TYPES = new Set([
+  'edit',
+  'combobox',
+  'spinner',
+  'document',
+  'richedit',
+  'slider',
+  'datepicker',
+]);
+
+const CELL_EDITABLE_TYPES = new Set([
+  'dataitem',
+  'tableitem',
+  'cell',
+]);
+
+const NON_EDITABLE_LABEL_TYPES = new Set([
+  'headeritem',
+  'header',
+  'columnheader',
+  'text',
+  'static',
+  'titlebar',
+  'tabitem',
+  'group',
+  'pane',
+  'table',
+  'list',
+  'tree',
+]);
+
+export function isDirectlyEditableElement(el) {
+  if (!el) return false;
+  const ct = String(el.controlType || '').trim().toLowerCase();
+  if (DIRECT_EDITABLE_TYPES.has(ct)) return true;
+  if (Array.isArray(el.patterns) && el.patterns.includes('Value') && !NON_EDITABLE_LABEL_TYPES.has(ct)) {
+    return true;
+  }
+  return false;
+}
+
+export function isNonEditableLabelOrHeader(el) {
+  if (!el) return false;
+  const ct = String(el.controlType || '').trim().toLowerCase();
+  if (NON_EDITABLE_LABEL_TYPES.has(ct)) return true;
+  const name = String(el.name || '').trim();
+  // Sortable column header buttons often include sort arrows (^, v, ▲, ▼, ↑, ↓)
+  if (ct === 'button' && /[▲▼↑↓^]$/.test(name)) return true;
+  return false;
+}
+
+function getBounds(el) {
+  const b = el?.bounds;
+  if (!b || typeof b.x !== 'number' || typeof b.y !== 'number') return null;
+  const w = Math.max(0, Number(b.width) || 0);
+  const h = Math.max(0, Number(b.height) || 0);
+  if (w < 2 || h < 2) return null;
+  return {
+    left: b.x,
+    top: b.y,
+    right: b.x + w,
+    bottom: b.y + h,
+    width: w,
+    height: h,
+    cx: b.x + w / 2,
+    cy: b.y + h / 2,
+  };
+}
+
+/**
+ * Universal geometric resolver for tables, grids, and forms:
+ * Given a non-editable column header (e.g. HeaderItem "Quantity") or static form label
+ * (e.g. Text "Customer"), locates the associated editable input or data cell either:
+ *  1) Immediately to the right on the same form row (horizontal label -> input),
+ *  2) Directly below the label (stacked label -> input), or
+ *  3) Directly below a column header aligned within the same column (table header -> data cell).
+ */
+export function resolveEditableTargetForLabel(elements, labelEl) {
+  if (!Array.isArray(elements) || !labelEl) return null;
+  const lb = getBounds(labelEl);
+  if (!lb) return null;
+  const labelCt = String(labelEl.controlType || '').trim().toLowerCase();
+  const isColumnHeader =
+    labelCt === 'headeritem' ||
+    labelCt === 'header' ||
+    labelCt === 'columnheader' ||
+    (labelCt === 'button' && /[▲▼↑↓^]$/.test(String(labelEl.name || '').trim()));
+
+  const others = elements.filter((e) => e && e !== labelEl && e.ref !== labelEl.ref && getBounds(e));
+
+  // Strategy 1 (Form labels, not table headers): look for a directly editable input immediately to the right
+  if (!isColumnHeader) {
+    let bestRight = null;
+    let bestRightDist = Infinity;
+    for (const el of others) {
+      if (!isDirectlyEditableElement(el)) continue;
+      const eb = getBounds(el);
+      const dy = Math.abs(eb.cy - lb.cy);
+      const dx = eb.left - lb.right;
+      if (dy <= Math.max(30, lb.height * 1.1) && dx >= -12 && dx <= 340) {
+        const dist = Math.max(0, dx) + dy * 1.5;
+        if (dist < bestRightDist) {
+          bestRightDist = dist;
+          bestRight = el;
+        }
+      }
+    }
+    if (bestRight) {
+      return { element: bestRight, strategy: 'form_label_right' };
+    }
+
+    // Strategy 2 (Stacked form labels): directly editable input immediately below
+    let bestBelowInput = null;
+    let bestBelowDist = Infinity;
+    for (const el of others) {
+      if (!isDirectlyEditableElement(el)) continue;
+      const eb = getBounds(el);
+      const dy = eb.top - lb.bottom;
+      const xOverlap = eb.right >= lb.left - 24 && eb.left <= lb.right + 80;
+      if (xOverlap && dy >= -6 && dy <= 76) {
+        const dist = Math.max(0, dy) + Math.abs(eb.left - lb.left) * 0.3;
+        if (dist < bestBelowDist) {
+          bestBelowDist = dist;
+          bestBelowInput = el;
+        }
+      }
+    }
+    if (bestBelowInput) {
+      return { element: bestBelowInput, strategy: 'form_label_below' };
+    }
+  }
+
+  // Strategy 3 (Table column header -> aligned data cell underneath):
+  // Works universally across HTML tables, Odoo, Dynamics, SAP, Airtable, AG-Grid, WinForms, Excel!
+  const headerCandidates = [];
+  for (const el of others) {
+    const ct = String(el.controlType || '').trim().toLowerCase();
+    // Never resolve to another column header, tab, titlebar, or action button/link ("Add a product")
+    if (
+      ct === 'headeritem' ||
+      ct === 'header' ||
+      ct === 'columnheader' ||
+      ct === 'tabitem' ||
+      ct === 'titlebar' ||
+      ct === 'hyperlink' ||
+      ct === 'menuitem' ||
+      ct === 'button'
+    ) {
+      continue;
+    }
+    const eb = getBounds(el);
+    const dy = eb.top - lb.bottom;
+    if (dy < -4 || dy > 240) continue;
+    // Skip huge container wrappers (entire table/row spanning multiple columns)
+    if (eb.width > Math.max(lb.width * 2.8, 360) || eb.height > 120) continue;
+
+    // Require clear horizontal column alignment with the header
+    const overlapLeft = Math.max(lb.left - 24, eb.left);
+    const overlapRight = Math.min(lb.right + 24, eb.right);
+    const overlaps = overlapRight > overlapLeft;
+    const centerInside = eb.cx >= lb.left - 20 && eb.cx <= lb.right + 20;
+    if (!overlaps && !centerInside) continue;
+
+    // Prefer directly editable controls > DataItem/Cell > Custom/Text value cells; prefer focused row & topmost row
+    let rank = 0;
+    if (isDirectlyEditableElement(el)) rank += 40;
+    else if (CELL_EDITABLE_TYPES.has(ct)) rank += 30;
+    else if (ct === 'custom' || ct === 'text') rank += 18;
+    else continue;
+
+    if (el.focused) rank += 25;
+    // Small penalty for deeper rows so the first data row directly under the header wins cleanly
+    const rowScore = rank - dy * 0.25 - Math.abs(eb.cx - lb.cx) * 0.05;
+    headerCandidates.push({ el, dy, score: rowScore });
+  }
+
+  if (headerCandidates.length > 0) {
+    headerCandidates.sort((a, b) => b.score - a.score);
+    return { element: headerCandidates[0].el, strategy: 'table_column_below' };
+  }
+
+  return null;
+}
+
 /**
  * Find the highest-scoring interactive UI element matching a semantic name,
  * localized alias, AutomationId, or multi-word filename substring.
+ *
+ * When `expectEditable` is true (e.g. `click_by_name(name, value=...)`), strongly
+ * prefers editable input controls over column headers, buttons, and static labels.
  */
-export function findBestUiElement(elements, queryName, controlType = '') {
+export function findBestUiElement(elements, queryName, controlType = '', { expectEditable = false } = {}) {
   if (!Array.isArray(elements) || !queryName) return null;
   const q = String(queryName).trim().toLowerCase();
   if (!q) return null;
@@ -343,11 +530,13 @@ export function findBestUiElement(elements, queryName, controlType = '') {
     const name = String(el.name || '').trim().toLowerCase();
     const autoId = String(el.automationId || '').trim().toLowerCase();
     const ct = String(el.controlType || '').trim().toLowerCase();
+    // Strip trailing sort indicators ("Quantity ^" -> "quantity") when matching header labels
+    const cleanName = name.replace(/\s*[▲▼↑↓^]+$/, '').trim();
 
     let score = 0;
-    if (name === q || autoId === q) {
+    if (name === q || cleanName === q || autoId === q) {
       score = 100;
-    } else if (aliasSet && (aliasSet.has(name) || aliasSet.has(autoId))) {
+    } else if (aliasSet && (aliasSet.has(name) || aliasSet.has(cleanName) || aliasSet.has(autoId))) {
       score = 95;
     } else if (q.length >= 2 && (name.startsWith(q) || autoId.startsWith(q))) {
       score = 85;
@@ -355,11 +544,18 @@ export function findBestUiElement(elements, queryName, controlType = '') {
       score = 75;
     } else if (words.length >= 2 && words.every((w) => name.includes(w) || autoId.includes(w))) {
       score = 65;
-    } else if (aliasSet && [...aliasSet].some((a) => a.length >= 3 && (name === a || name.startsWith(`${a} `) || autoId === a))) {
+    } else if (aliasSet && [...aliasSet].some((a) => a.length >= 3 && (name === a || cleanName === a || name.startsWith(`${a} `) || autoId === a))) {
       score = 80;
     }
 
     if (score <= 0) continue;
+
+    if (expectEditable) {
+      if (isDirectlyEditableElement(el)) score += 30;
+      else if (CELL_EDITABLE_TYPES.has(ct)) score += 14;
+      else if (isNonEditableLabelOrHeader(el)) score -= 42;
+      else if (ct === 'button' || ct === 'hyperlink' || ct === 'menuitem') score -= 22;
+    }
 
     if (ctFilter) {
       if (ct === ctFilter || ct.includes(ctFilter)) score += 10;

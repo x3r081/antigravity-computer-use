@@ -30,7 +30,15 @@ const CONTROL_CENTER_META = {
     ],
   },
 };
-import { CaptureRegistry, ElementRegistry, findBestUiElement, resolvePoint } from './lib/coordinates.mjs';
+import {
+  CaptureRegistry,
+  ElementRegistry,
+  findBestUiElement,
+  isDirectlyEditableElement,
+  isNonEditableLabelOrHeader,
+  resolveEditableTargetForLabel,
+  resolvePoint,
+} from './lib/coordinates.mjs';
 import { SafetyManager } from './lib/safety.mjs';
 import { LiveSessionManager } from './lib/live-manager.mjs';
 import { detectOllamaStatus } from './lib/intent-gatekeeper.mjs';
@@ -1037,7 +1045,14 @@ export function createComputerUseServer(options = {}) {
             if (!ui) {
               throw new Error('Unable to inspect UI Automation tree for the active window.');
             }
-            let matched = findBestUiElement(ui.elements || [], args.name, args.controlType || '');
+            const wantsValue = args.value !== undefined && args.value !== null;
+            let matched = findBestUiElement(ui.elements || [], args.name, args.controlType || '', {
+              expectEditable: wantsValue,
+            });
+            if (!matched && wantsValue) {
+              // Allow matching a partial column header / static form label so spatial resolution can find its cell/input
+              matched = findBestUiElement(ui.elements || [], args.name, '', { expectEditable: false });
+            }
             let el = matched ? (elements.get(matched.ref) || matched) : null;
 
             // Phase 2 deep targeted lookup: on deep web apps / ERPs (Odoo, Dynamics, Chrome/Edge)
@@ -1051,9 +1066,9 @@ export function createComputerUseServer(options = {}) {
                 if (!dq) continue;
                 const deepUi = await backend.inspectUi({
                   hwnd: args.hwnd ?? null,
-                  interactiveOnly: true,
+                  interactiveOnly: !wantsValue,
                   maxDepth: 28,
-                  maxElements: 60,
+                  maxElements: 80,
                   query: dq,
                 }).catch(() => null);
                 if (deepUi && Array.isArray(deepUi.elements) && deepUi.elements.length > 0) {
@@ -1061,7 +1076,9 @@ export function createComputerUseServer(options = {}) {
                     windowTitle: deepUi.windowTitle ?? null,
                     processName: deepUi.processName ?? null,
                   });
-                  matched = findBestUiElement(deepUi.elements, args.name, args.controlType || '');
+                  matched =
+                    findBestUiElement(deepUi.elements, args.name, args.controlType || '', { expectEditable: wantsValue }) ||
+                    (wantsValue ? findBestUiElement(deepUi.elements, args.name, '', { expectEditable: false }) : null);
                   el = matched ? (elements.get(matched.ref) || matched) : null;
                   if (el) {
                     ui = deepUi;
@@ -1084,7 +1101,61 @@ export function createComputerUseServer(options = {}) {
                 availableControls: available,
               };
             }
-            if (args.value !== undefined && args.value !== null) {
+
+            if (wantsValue) {
+              // Universal table-header & form-label resolution:
+              // If the user asked to edit a field by its column header or static label
+              // (e.g. HeaderItem "Quantity" above data cell "1.00", or Text "Customer" beside an input),
+              // resolve to the actual adjacent editable cell/input instead of clicking the sort header!
+              let resolvedFromLabel = null;
+              if (!isDirectlyEditableElement(el) && isNonEditableLabelOrHeader(el)) {
+                let spatial = resolveEditableTargetForLabel(ui.elements || [], el);
+                if (!spatial && typeof backend.inspectUi === 'function') {
+                  // Include non-interactive elements (table cells exposed as Text/DataItem) to map header -> cell!
+                  const fullUi = await backend.inspectUi({
+                    hwnd: args.hwnd ?? null,
+                    interactiveOnly: false,
+                    maxDepth: 28,
+                    maxElements: 220,
+                    query: '',
+                  }).catch(() => null);
+                  if (fullUi && Array.isArray(fullUi.elements) && fullUi.elements.length > 0) {
+                    elements.replace(fullUi.elements, fullUi.windowHandle ?? args.hwnd ?? null, {
+                      windowTitle: fullUi.windowTitle ?? null,
+                      processName: fullUi.processName ?? null,
+                    });
+                    const freshLabel = findBestUiElement(fullUi.elements, args.name, '', { expectEditable: false }) || el;
+                    spatial = resolveEditableTargetForLabel(fullUi.elements, freshLabel);
+                    if (spatial) {
+                      ui = fullUi;
+                      el = freshLabel;
+                    }
+                  }
+                }
+                if (spatial?.element) {
+                  resolvedFromLabel = {
+                    label: el.name,
+                    labelType: el.controlType,
+                    strategy: spatial.strategy,
+                  };
+                  el = elements.get(spatial.element.ref) || spatial.element;
+                } else {
+                  return {
+                    ok: false,
+                    error: 'NON_EDITABLE_CONTROL',
+                    message:
+                      `Matched "${el.name}" (${el.controlType}), which is a column header or static label — NOT an editable input field — and no aligned data cell or input was found beside/under it. ` +
+                      'Do NOT click column headers to edit values; target the actual value cell (e.g. click the cell value directly using 0..1000 grid coordinates).',
+                    matched: {
+                      ref: el.ref,
+                      name: el.name,
+                      controlType: el.controlType,
+                      center: el.center,
+                    },
+                  };
+                }
+              }
+
               if (el.windowHandle) {
                 await backend.focusWindow({ hwnd: el.windowHandle }).catch(() => {});
                 await sleep(25);
@@ -1097,6 +1168,7 @@ export function createComputerUseServer(options = {}) {
               });
               return {
                 ...res,
+                ...(resolvedFromLabel ? { resolvedFromLabel } : {}),
                 matched: {
                   ref: el.ref,
                   name: el.name,
@@ -1175,8 +1247,9 @@ export function createComputerUseServer(options = {}) {
             let fromCache = false;
             if (cacheFresh) {
               const cachedList = elements.list();
-              const hit = findBestUiElement(cachedList, args.name, args.controlType || '');
-              if (hit) {
+              const wantsVal = args.value !== undefined && args.value !== null;
+              const hit = findBestUiElement(cachedList, args.name, args.controlType || '', { expectEditable: wantsVal });
+              if (hit && (!wantsVal || isDirectlyEditableElement(hit))) {
                 fromCache = true;
                 ui = {
                   windowHandle: elements.windowHandle,
@@ -2919,7 +2992,7 @@ export function createComputerUseServer(options = {}) {
 
   const server = new McpStdioServer({
     name: 'computer-use-desktop',
-    version: '2.0.4',
+    version: '2.0.5',
     instructions: SERVER_INSTRUCTIONS,
     tools,
     resources,

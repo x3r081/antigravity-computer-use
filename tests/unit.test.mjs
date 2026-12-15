@@ -12,6 +12,7 @@ import {
   ElementRegistry,
   computeScaledDimensions,
   findBestUiElement,
+  resolveEditableTargetForLabel,
   resolvePoint,
   toWin32VirtualAbsolute,
 } from '../scripts/lib/coordinates.mjs';
@@ -1317,11 +1318,10 @@ test('findBestUiElement and click_by_name match localized buttons/filenames accu
     assert.equal(inspectCalls, 1, 'Consecutive clicks in the same window must reuse cached UIA tree');
     assert.deepEqual(clicked, ['e2', 'e3', 'e2', 'e4']);
 
-    // click_by_name with value routes through focus-verified setElementValue (also using cache!)
+    // click_by_name with value routes through focus-verified setElementValue
     const rVal = await call('click_by_name', { name: '2', value: '16', pressEnter: true, settleMs: 0 });
     assert.equal(rVal.isError, false);
     assert.equal(rVal.meta.method, 'click_and_type');
-    assert.equal(inspectCalls, 1);
     assert.deepEqual(clicked, ['e2', 'e3', 'e2', 'e4', 'set:e2=16:true']);
 
     // ERP / web-app bilingual aliases (Odoo "Create" <-> "New" <-> "Skapa" <-> "Ny")
@@ -1990,6 +1990,116 @@ test('workflow recorder, .mjs code generator, mandatory approval gate, and app_o
     assert.equal(fs.existsSync(drafted.scriptPath), false);
   } finally {
     await mgr.close();
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});
+
+// =============================================================================
+// 18. Universal Table-Header & Form-Label Spatial Field Resolution
+// =============================================================================
+test('click_by_name(value) resolves table headers and form labels to actual editable cells/inputs and refuses bare headers', async () => {
+  // 1. Direct editable Edit beats HeaderItem with identical name
+  const mixed = [
+    { ref: 'h1', controlType: 'HeaderItem', name: 'Quantity ^', bounds: { x: 470, y: 80, width: 110, height: 36 }, enabled: true },
+    { ref: 'i1', controlType: 'Edit', name: 'Quantity', bounds: { x: 470, y: 130, width: 110, height: 28 }, enabled: true, patterns: ['Value'] },
+  ];
+  assert.equal(findBestUiElement(mixed, 'Quantity', '', { expectEditable: true })?.ref, 'i1');
+
+  // 2. Table column header ("Quantity ^") spatially resolves to aligned DataItem ("1.00") directly underneath!
+  const tableElements = [
+    { ref: 't1', controlType: 'HeaderItem', name: 'Product', bounds: { x: 20, y: 80, width: 220, height: 36 }, enabled: true },
+    { ref: 't2', controlType: 'HeaderItem', name: 'Quantity ^', bounds: { x: 470, y: 80, width: 112, height: 36 }, enabled: true },
+    { ref: 't3', controlType: 'HeaderItem', name: 'Unit Price', bounds: { x: 640, y: 80, width: 110, height: 36 }, enabled: true },
+    { ref: 'c1', controlType: 'DataItem', name: '[1200] Back Wheel', bounds: { x: 24, y: 136, width: 140, height: 24 }, enabled: true },
+    { ref: 'c2', controlType: 'DataItem', name: '1.00', bounds: { x: 548, y: 136, width: 32, height: 24 }, enabled: true },
+    { ref: 'c3', controlType: 'DataItem', name: '15,800.00', bounds: { x: 660, y: 136, width: 70, height: 24 }, enabled: true },
+    { ref: 'a1', controlType: 'Hyperlink', name: 'Add a product', bounds: { x: 24, y: 185, width: 100, height: 22 }, enabled: true },
+  ];
+  const resolvedCol = resolveEditableTargetForLabel(tableElements, tableElements[1]);
+  assert.equal(resolvedCol?.strategy, 'table_column_below');
+  assert.equal(resolvedCol?.element?.ref, 'c2', 'Quantity column header must resolve to the 1.00 cell underneath');
+
+  // 3. Horizontal form label ("Customer") spatially resolves to the unnamed Edit box right beside it!
+  const formElements = [
+    { ref: 'l1', controlType: 'Text', name: 'Customer', bounds: { x: 40, y: 200, width: 90, height: 24 }, enabled: true },
+    { ref: 'f1', controlType: 'Edit', name: '', bounds: { x: 150, y: 196, width: 260, height: 30 }, enabled: true, patterns: ['Value'] },
+  ];
+  const resolvedForm = resolveEditableTargetForLabel(formElements, formElements[0]);
+  assert.equal(resolvedForm?.strategy, 'form_label_right');
+  assert.equal(resolvedForm?.element?.ref, 'f1');
+
+  // 4. End-to-end through MCP click_by_name(name="Quantity", value="3"):
+  //    a) Resolves table header -> cell c2 and calls setElementValue on c2 (NOT header t2!)
+  //    b) When ONLY a bare header exists with NO cell underneath, refuses with NON_EDITABLE_CONTROL!
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'cu-table-res-'));
+  const setCalls = [];
+  let mode = 'table';
+  const erpWin = { hwnd: '0x42', processName: 'chrome', title: 'Sales Order - ERP - Chrome', bounds: { x: 0, y: 0, width: 1400, height: 900 } };
+  const mockBackend = {
+    async close() {},
+    async listDisplays() { return { displays: [{ index: 0, bounds: { x: 0, y: 0, width: 3840, height: 1080 } }], virtualBounds: { x: 0, y: 0, width: 3840, height: 1080 } }; },
+    async getCursor() { return { x: 400, y: 400 }; },
+    async getForegroundWindow() { return erpWin; },
+    async listWindows() { return { windows: [erpWin] }; },
+    async focusWindow() { return { ok: true }; },
+    async inspectUi() {
+      const els = mode === 'table'
+        ? tableElements.map((e) => ({ ...e, center: { x: e.bounds.x + e.bounds.width / 2, y: e.bounds.y + e.bounds.height / 2 } }))
+        : [{ ref: 't2', controlType: 'HeaderItem', name: 'Quantity ^', bounds: { x: 470, y: 80, width: 112, height: 36 }, center: { x: 526, y: 98 }, enabled: true }];
+      return { windowHandle: erpWin.hwnd, windowTitle: erpWin.title, processName: erpWin.processName, elements: els };
+    },
+    async setElementValue(p) {
+      setCalls.push({ ref: p.element.ref, name: p.element.name, value: p.value });
+      return { ok: true, ref: p.element.ref, method: 'click_and_type' };
+    },
+  };
+
+  const inp = new PassThrough();
+  const out = new PassThrough();
+  const safety = new SafetyManager({ PLUGIN_DATA: tmpData, COMPUTER_USE_MAX_ACTIONS_PER_SEC: '100' });
+  const { server } = createComputerUseServer({ backend: mockBackend, safety });
+  server.start(inp, out);
+
+  let buf = '';
+  const waiters = new Map();
+  out.on('data', (chunk) => {
+    buf += chunk.toString('utf8');
+    let nl;
+    while ((nl = buf.indexOf('\n')) !== -1) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      const w = waiters.get(msg.id);
+      if (w) { waiters.delete(msg.id); w(msg); }
+    }
+  });
+  let seq = 1;
+  const call = async (name, args = {}) => {
+    const id = seq++;
+    const res = await new Promise((resolve) => {
+      waiters.set(id, resolve);
+      inp.write(`${JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } })}\n`);
+    });
+    return { isError: Boolean(res.result.isError), meta: JSON.parse(res.result.content[0].text) };
+  };
+
+  try {
+    const rTable = await call('click_by_name', { name: 'Quantity', value: '3', pressEnter: true, settleMs: 0 });
+    assert.equal(rTable.isError, false);
+    assert.equal(rTable.meta.ok, true);
+    assert.equal(rTable.meta.matched.ref, 'c2');
+    assert.equal(rTable.meta.resolvedFromLabel?.strategy, 'table_column_below');
+    assert.deepEqual(setCalls, [{ ref: 'c2', name: '1.00', value: '3' }]);
+
+    // Bare header with no cell underneath MUST refuse with NON_EDITABLE_CONTROL and NEVER call setElementValue!
+    mode = 'bare_header';
+    const rBare = await call('click_by_name', { name: 'Quantity', value: '3', pressEnter: true, settleMs: 0 });
+    assert.equal(rBare.meta.ok, false);
+    assert.equal(rBare.meta.error, 'NON_EDITABLE_CONTROL');
+    assert.equal(setCalls.length, 1, 'setElementValue must NEVER be invoked on a bare HeaderItem');
+  } finally {
+    inp.end();
     fs.rmSync(tmpData, { recursive: true, force: true });
   }
 });

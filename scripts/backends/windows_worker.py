@@ -870,6 +870,12 @@ def _get_focused_control_brief() -> dict | None:
         if aid:
             info["automationId"] = aid
         try:
+            vp = fc.GetPattern(auto.PatternId.ValuePattern)
+            if vp and not vp.IsReadOnly:
+                info["hasValuePattern"] = True
+        except Exception:
+            pass
+        try:
             br = fc.BoundingRectangle
             if br and br.width() > 0 and br.height() > 0:
                 info["bounds"] = {"x": int(br.left), "y": int(br.top), "width": int(br.width()), "height": int(br.height())}
@@ -1106,6 +1112,27 @@ def click_element(ref_id: str = "", method: str = "auto", button: str = "left", 
         raise
 
 
+_NON_EDITABLE_FOCUS_TYPES = {
+    "HeaderItem", "Header", "ColumnHeader", "Button", "Hyperlink",
+    "TabItem", "MenuItem", "CheckBox", "RadioButton", "TitleBar", "Pane", "Table",
+}
+
+_EDITABLE_FOCUS_TYPES = {
+    "Edit", "ComboBox", "Spinner", "Document", "RichEdit", "DatePicker",
+}
+
+
+def _is_focus_editable(fc: dict | None) -> bool:
+    if not fc:
+        return False
+    ct = str(fc.get("controlType") or "").strip()
+    if ct in _EDITABLE_FOCUS_TYPES:
+        return True
+    if fc.get("hasValuePattern"):
+        return ct not in _NON_EDITABLE_FOCUS_TYPES
+    return False
+
+
 def _is_focus_matching_target(fc: dict | None, target_name: str, target_aid: str, target_rect) -> bool:
     if not fc:
         return False
@@ -1121,7 +1148,7 @@ def _is_focus_matching_target(fc: dict | None, target_name: str, target_aid: str
     if fb and target_rect and target_rect.width() > 0 and target_rect.height() > 0:
         fx = fb["x"] + fb["width"] / 2.0
         fy = fb["y"] + fb["height"] / 2.0
-        if (target_rect.left - 14) <= fx <= (target_rect.right + 14) and (target_rect.top - 14) <= fy <= (target_rect.bottom + 14):
+        if (target_rect.left - 24) <= fx <= (target_rect.right + 24) and (target_rect.top - 24) <= fy <= (target_rect.bottom + 24):
             return True
     return False
 
@@ -1150,6 +1177,20 @@ def set_element_value(ref_id: str = "", value: str = "", clear_first: bool = Tru
                 cy = int(br.top + br.height() // 2)
         except Exception:
             pass
+
+    # Hard guard: never click a column header, tab, or titlebar when trying to edit a value!
+    if el_ct in ("HeaderItemControl", "HeaderControl", "TitleBarControl", "TabItemControl"):
+        return {
+            "ok": False,
+            "error": "NON_EDITABLE_CONTROL",
+            "ref": ref_id,
+            "targetName": el_name,
+            "controlType": _short_type(el_ct),
+            "message": (
+                f'Refused to enter text into "{el_name}" ({_short_type(el_ct)}) because it is a header/tab, '
+                "not an editable input field. Target the data cell or input control instead."
+            ),
+        }
 
     if ctrl is not None and clear_first and not press_enter:
         try:
@@ -1183,31 +1224,60 @@ def set_element_value(ref_id: str = "", value: str = "", clear_first: bool = Tru
         except Exception:
             pass
 
-    # Focus-verified click-and-type path: ensures keyboard focus ACTUALLY landed on the target
-    # control (e.g. Word's "Font Size" ComboBox) before typing, preventing accidental overwrites
-    # of selected document text!
+    # Focus-verified + editability-verified click-and-type path:
+    # 1) Handles standard inputs & ComboBoxes (Word Font Size, forms),
+    # 2) Handles inline-editable table cells (Odoo, Airtable, AG-Grid, Excel) where clicking
+    #    or double-clicking a DataItem/Text cell spawns an inline <input> right over the cell,
+    # 3) NEVER sends Ctrl+A or keystrokes if focus landed on a non-editable header/button/label!
+    is_cell_like = el_ct in ("DataItemControl", "CustomControl", "TextControl", "ListItemControl")
     click(cx, cy, button="left", clicks=1, action_label=f"Focusing {el_name}")
-    time.sleep(0.04)
+    time.sleep(0.06 if is_cell_like else 0.04)
     fc = _get_focused_control_brief()
-    if ctrl is not None and fc is not None and not _is_focus_matching_target(fc, el_name, el_aid, el_rect):
+
+    # For grids/spreadsheets that require double-click to activate inline cell editing
+    if is_cell_like and not _is_focus_editable(fc):
+        click(cx, cy, button="left", clicks=2, action_label=f"Editing cell {el_name}")
+        time.sleep(0.07)
+        fc = _get_focused_control_brief()
+
+    if ctrl is not None and fc is not None and not _is_focus_matching_target(fc, el_name, el_aid, el_rect) and not _is_focus_editable(fc):
         try:
             ctrl.SetFocus()
             time.sleep(0.04)
             fc = _get_focused_control_brief()
         except Exception:
             pass
-    if ctrl is not None and fc is not None and not _is_focus_matching_target(fc, el_name, el_aid, el_rect):
-        return {
-            "ok": False,
-            "error": "FOCUS_NOT_ACQUIRED",
-            "ref": ref_id,
-            "targetName": el_name,
-            "focusedControl": {"name": fc.get("name", ""), "controlType": fc.get("controlType", "")},
-            "message": (
-                f'Refused to type because keyboard focus landed on "{fc.get("name") or fc.get("controlType")}" '
-                f'instead of "{el_name}". This prevents accidentally overwriting selected text in the document.'
-            ),
-        }
+
+    if ctrl is not None and fc is not None:
+        focus_ok = _is_focus_matching_target(fc, el_name, el_aid, el_rect)
+        # If an inline cell editor spawned slightly wider/offset inside the same row, accept if editable & near target
+        if not focus_ok and is_cell_like and _is_focus_editable(fc):
+            focus_ok = True
+        if not focus_ok:
+            return {
+                "ok": False,
+                "error": "FOCUS_NOT_ACQUIRED",
+                "ref": ref_id,
+                "targetName": el_name,
+                "focusedControl": {"name": fc.get("name", ""), "controlType": fc.get("controlType", "")},
+                "message": (
+                    f'Refused to type because keyboard focus landed on "{fc.get("name") or fc.get("controlType")}" '
+                    f'instead of "{el_name}". This prevents accidentally overwriting selected text in the document.'
+                ),
+            }
+        # CRITICAL UNIVERSAL GUARD: never send Ctrl+A or text to a non-editable header/button/label!
+        if not _is_focus_editable(fc):
+            return {
+                "ok": False,
+                "error": "NON_EDITABLE_CONTROL",
+                "ref": ref_id,
+                "targetName": el_name,
+                "focusedControl": {"name": fc.get("name", ""), "controlType": fc.get("controlType", "")},
+                "message": (
+                    f'Refused to send Ctrl+A/text because "{fc.get("name") or el_name}" ({fc.get("controlType")}) '
+                    "is not an editable text input. Click the actual editable cell/field value instead."
+                ),
+            }
 
     # For Ribbon ComboBoxes (like Word Font Size), clicking selects the current number cleanly;
     # avoid Ctrl+A bubbling to the document if the box doesn't handle Ctrl+A locally!
