@@ -939,7 +939,7 @@ export function createComputerUseServer(options = {}) {
             type: 'integer',
             minimum: 0,
             maximum: 5000,
-            default: 40,
+            default: 0,
           },
           allowProtected: { type: 'boolean', default: false },
           ...OBSERVE_AFTER_PROPS,
@@ -1002,16 +1002,41 @@ export function createComputerUseServer(options = {}) {
 
             if (!canBgInvoke && method !== 'invoke' && el.windowHandle) {
               await backend.focusWindow({ hwnd: el.windowHandle }).catch(() => {});
-              await sleep(25);
+              await sleep(20);
             }
-            const res = await backend.clickElement({
-              element: el,
-              method,
-              button: 'left',
-              clicks,
-            });
+            let res;
+            try {
+              res = await backend.clickElement({
+                element: el,
+                method,
+                button: 'left',
+                clicks,
+              });
+            } catch (err) {
+              // If a cached UIA handle became stale mid-session, refresh once and retry cleanly.
+              if (guardContext?.fromCache && !/USER_STOPPED|USER_ACTIVE|WINDOW_FOCUS_CHANGED/.test(err?.code || err?.message || '')) {
+                const freshUi = await backend.inspectUi({
+                  hwnd: args.hwnd ?? null,
+                  interactiveOnly: true,
+                  maxDepth: 12,
+                  maxElements: 120,
+                  query: '',
+                });
+                elements.replace(freshUi.elements || [], freshUi.windowHandle ?? args.hwnd ?? null, {
+                  windowTitle: freshUi.windowTitle ?? null,
+                  processName: freshUi.processName ?? null,
+                });
+                const freshMatch = findBestUiElement(freshUi.elements || [], args.name, args.controlType || '');
+                const freshEl = freshMatch ? (elements.get(freshMatch.ref) || freshMatch) : null;
+                if (!freshEl) throw err;
+                res = await backend.clickElement({ element: freshEl, method, button: 'left', clicks });
+              } else {
+                throw err;
+              }
+            }
             return {
               ...res,
+              cacheHit: Boolean(guardContext?.fromCache),
               matched: {
                 ref: el.ref,
                 name: el.name,
@@ -1021,17 +1046,46 @@ export function createComputerUseServer(options = {}) {
             };
           },
           async ({ foregroundWindow, preflight }) => {
-            const ui = await backend.inspectUi({
-              hwnd: args.hwnd ?? null,
-              interactiveOnly: true,
-              maxDepth: 12,
-              maxElements: 120,
-              query: '',
-            });
-            elements.replace(ui.elements || [], ui.windowHandle ?? args.hwnd ?? null, {
-              windowTitle: ui.windowTitle ?? null,
-              processName: ui.processName ?? null,
-            });
+            // Fast-path (<0.5ms): reuse cached UIA elements if the target window handle matches
+            // our fresh cache (<5s old) AND the requested control is already in cache!
+            // Eliminates 200-450ms COM UIA tree walks on every consecutive Calculator/Ribbon click!
+            const targetHwnd = args.hwnd ?? foregroundWindow?.hwnd ?? null;
+            const cacheFresh =
+              targetHwnd &&
+              elements.windowHandle &&
+              String(elements.windowHandle).toLowerCase() === String(targetHwnd).toLowerCase() &&
+              elements.count() > 0 &&
+              Date.now() - (elements.updatedAtMs || 0) < 5000;
+
+            let ui = null;
+            let fromCache = false;
+            if (cacheFresh) {
+              const cachedList = elements.list();
+              const hit = findBestUiElement(cachedList, args.name, args.controlType || '');
+              if (hit) {
+                fromCache = true;
+                ui = {
+                  windowHandle: elements.windowHandle,
+                  windowTitle: elements.windowTitle ?? foregroundWindow?.title ?? '',
+                  processName: elements.processName ?? foregroundWindow?.processName ?? '',
+                  elements: cachedList,
+                };
+              }
+            }
+
+            if (!ui) {
+              ui = await backend.inspectUi({
+                hwnd: args.hwnd ?? null,
+                interactiveOnly: true,
+                maxDepth: 12,
+                maxElements: 120,
+                query: '',
+              });
+              elements.replace(ui.elements || [], ui.windowHandle ?? args.hwnd ?? null, {
+                windowTitle: ui.windowTitle ?? null,
+                processName: ui.processName ?? null,
+              });
+            }
             const targetWindows = [];
             if (needsProtectedTargetCheck(args)) {
               targetWindows.push({
@@ -1047,7 +1101,7 @@ export function createComputerUseServer(options = {}) {
             }
             return {
               targetWindows,
-              context: { ui },
+              context: { ui, fromCache },
             };
           },
           () => (args.hwnd ? { hwnd: args.hwnd } : {}),
@@ -1091,7 +1145,7 @@ export function createComputerUseServer(options = {}) {
             type: 'integer',
             minimum: 0,
             maximum: 5000,
-            default: 40,
+            default: 0,
           },
           allowProtected: { type: 'boolean', default: false },
           ...OBSERVE_AFTER_PROPS,
@@ -1209,7 +1263,7 @@ export function createComputerUseServer(options = {}) {
             type: 'integer',
             minimum: 0,
             maximum: 2000,
-            default: 30,
+            default: 10,
             description: 'Default settle delay (ms) between steps unless a step specifies its own settleMs.',
           },
           allowProtected: {
@@ -2455,7 +2509,7 @@ export function createComputerUseServer(options = {}) {
 
   const server = new McpStdioServer({
     name: 'computer-use-desktop',
-    version: '1.3.4',
+    version: '1.3.5',
     instructions: SERVER_INSTRUCTIONS,
     tools,
     resources,

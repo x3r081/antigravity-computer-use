@@ -68,6 +68,7 @@ export class ElementRegistry {
     this.windowTitle = null;
     this.processName = null;
     this.capturedAt = null;
+    this.updatedAtMs = 0;
   }
 
   replace(elements, windowHandle = null, windowMeta = null) {
@@ -88,10 +89,15 @@ export class ElementRegistry {
     this.windowTitle = winTitle;
     this.processName = procName;
     this.capturedAt = new Date().toISOString();
+    this.updatedAtMs = Date.now();
   }
 
   get(ref) {
     return this.elements.get(ref) ?? null;
+  }
+
+  list() {
+    return Array.from(this.elements.values());
   }
 
   count() {

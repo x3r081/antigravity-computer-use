@@ -1222,6 +1222,7 @@ test('findBestUiElement and click_by_name match localized buttons/filenames accu
   const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'cu-click-name-'));
   let activeWin = { hwnd: '0x10', processName: 'ApplicationFrameHost', title: 'Kalkylatorn' };
   const clicked = [];
+  let inspectCalls = 0;
   const mockBackend = {
     async close() {},
     async listDisplays() { return { displays: [{ index: 0, bounds: { x: 0, y: 0, width: 3840, height: 1080 } }], virtualBounds: { x: 0, y: 0, width: 3840, height: 1080 } }; },
@@ -1229,6 +1230,7 @@ test('findBestUiElement and click_by_name match localized buttons/filenames accu
     async getForegroundWindow() { return activeWin; },
     async listWindows() { return { windows: [activeWin] }; },
     async inspectUi() {
+      inspectCalls++;
       return { windowHandle: activeWin.hwnd, windowTitle: activeWin.title, processName: activeWin.processName, isElevated: false, elements: calcControls };
     },
     async focusWindow() { return { ok: true }; },
@@ -1271,13 +1273,25 @@ test('findBestUiElement and click_by_name match localized buttons/filenames accu
     const r1 = await call('click_by_name', { name: '2', settleMs: 0 });
     assert.equal(r1.isError, false);
     assert.equal(r1.meta.matched.ref, 'e2');
-    assert.deepEqual(clicked, ['e2']);
+    assert.equal(r1.meta.cacheHit, false);
+    assert.equal(inspectCalls, 1);
 
-    // click_by_name with value routes through focus-verified setElementValue
+    // Consecutive Calculator clicks in the same window MUST hit the UIA element cache (ZERO extra inspectUi calls!)
+    const r2 = await call('click_by_name', { name: '×', settleMs: 0 });
+    const r3 = await call('click_by_name', { name: '2', settleMs: 0 });
+    const r4 = await call('click_by_name', { name: '=', settleMs: 0 });
+    assert.equal(r2.meta.cacheHit, true);
+    assert.equal(r3.meta.cacheHit, true);
+    assert.equal(r4.meta.cacheHit, true);
+    assert.equal(inspectCalls, 1, 'Consecutive clicks in the same window must reuse cached UIA tree');
+    assert.deepEqual(clicked, ['e2', 'e3', 'e2', 'e4']);
+
+    // click_by_name with value routes through focus-verified setElementValue (also using cache!)
     const rVal = await call('click_by_name', { name: '2', value: '16', pressEnter: true, settleMs: 0 });
     assert.equal(rVal.isError, false);
     assert.equal(rVal.meta.method, 'click_and_type');
-    assert.deepEqual(clicked, ['e2', 'set:e2=16:true']);
+    assert.equal(inspectCalls, 1);
+    assert.deepEqual(clicked, ['e2', 'e3', 'e2', 'e4', 'set:e2=16:true']);
 
     const miss = await call('click_by_name', { name: 'Missing Button', settleMs: 0 });
     assert.equal(miss.meta.ok, false);

@@ -631,14 +631,27 @@ export class LiveSessionManager {
 
     if (!this.isRunning()) return;
 
-    const payload = results.map((item) => ({
-      id: item.id,
-      name: item.name,
-      response:
-        item.response && typeof item.response === 'object'
-          ? { ...item.response, activeView: this.latestStreamView }
-          : item.response,
-    }));
+    const payload = results.map((item) => {
+      const r = item.response;
+      if (!r || typeof r !== 'object') {
+        return { id: item.id, name: item.name, response: r };
+      }
+      const noVisual = r.verification?.warning === 'NO_VISUAL_CHANGE';
+      return {
+        id: item.id,
+        name: item.name,
+        response: noVisual
+          ? {
+              ...r,
+              ok: false,
+              verified: false,
+              error: 'NO_VISUAL_CHANGE',
+              warning: 'NO_VISUAL_CHANGE: Nothing visibly changed on screen. Do NOT claim success — diagnose why and retry or tell the user.',
+              activeView: this.latestStreamView,
+            }
+          : { ...r, activeView: this.latestStreamView },
+      };
+    });
 
     this.socket?.sendToolResponses(payload);
 
