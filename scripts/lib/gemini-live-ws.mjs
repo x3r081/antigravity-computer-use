@@ -56,6 +56,15 @@ export class TranscriptDeduplicator {
     this.buffers[key] = prev + (needsSpace ? ' ' : '') + raw;
   }
 
+  isRepeatInProgress(role, now = Date.now()) {
+    const key = role === 'user' ? 'user' : 'model';
+    const curNorm = normalizeUtterance(this.buffers[key]);
+    if (curNorm.length < 10) return false;
+    const last = this.lastEmitted[key];
+    if (!last.norm || now - last.ts > this.dedupWindowMs) return false;
+    return curNorm === last.norm || last.norm.startsWith(curNorm) || curNorm.startsWith(last.norm);
+  }
+
   flush(role, now = Date.now()) {
     const key = role === 'user' ? 'user' : 'model';
     const text = this.buffers[key].replace(/\s+/g, ' ').trim();
@@ -83,11 +92,12 @@ export class TranscriptDeduplicator {
   }
 }
 
-export function buildLiveToolDeclarations() {
+export function buildLiveToolDeclarations({ behavior = 'BLOCKING' } = {}) {
+  const toolBehavior = behavior === 'NON_BLOCKING' ? 'NON_BLOCKING' : 'BLOCKING';
   const fn = (name, description, properties, required = null) => ({
     name,
     description,
-    behavior: 'NON_BLOCKING',
+    behavior: toolBehavior,
     parameters: {
       type: 'OBJECT',
       properties,
@@ -311,11 +321,18 @@ export function buildLiveSetupMessage({
   }
 
   const tl = String(thinkingLevel || 'minimal').trim().toLowerCase();
-  if (tl === 'low' || tl === 'medium' || tl === 'high') {
+  const isExtendedThinking = tl === 'low' || tl === 'medium' || tl === 'high';
+  if (isExtendedThinking) {
     generationConfig.thinkingConfig = {
       thinkingLevel: tl.toUpperCase(),
     };
   }
+
+  // In fast default (minimal) mode, use synchronous BLOCKING tools so Gemini pauses
+  // cleanly until each action + updated screen frame returns and speaks ONCE (no
+  // overlapping NON_BLOCKING / WHEN_IDLE wakeup cascade repeating the same answer).
+  // In extended thinking (low/medium/high), Gemini 4 Live requires NON_BLOCKING.
+  const toolBehavior = isExtendedThinking ? 'NON_BLOCKING' : 'BLOCKING';
 
   const setup = {
     model: modelName,
@@ -323,7 +340,7 @@ export function buildLiveSetupMessage({
     systemInstruction: {
       parts: [{ text: buildLiveSystemInstruction(width, height) }],
     },
-    tools: [{ functionDeclarations: buildLiveToolDeclarations() }],
+    tools: [{ functionDeclarations: buildLiveToolDeclarations({ behavior: toolBehavior }) }],
     inputAudioTranscription: {},
     outputAudioTranscription: {},
     contextWindowCompression: {
@@ -368,17 +385,23 @@ export class GeminiLiveSocket {
     this.setupDone = false;
     this.resumptionHandle = null;
     this.reconnecting = false;
-    this.transcripts = new TranscriptDeduplicator();
+    this.transcripts = new TranscriptDeduplicator({ dedupWindowMs: 15000 });
+    this.userTurnSeq = 0;
+    this.lastModelSpokenUserSeq = -1;
+    this.suppressCurrentTurnAudio = false;
   }
 
-  #supportsScheduling() {
+  #isExtendedThinking() {
     const tl = String(this.thinkingLevel || 'minimal').trim().toLowerCase();
-    return tl !== 'low' && tl !== 'medium' && tl !== 'high';
+    return tl === 'low' || tl === 'medium' || tl === 'high';
   }
 
-  #flushTranscript(role) {
-    const text = this.transcripts.flush(role);
+  #flushTranscript(role, now = Date.now()) {
+    const text = this.transcripts.flush(role, now);
     if (text) {
+      if (role === 'model') {
+        this.lastModelSpokenUserSeq = this.userTurnSeq;
+      }
       this.#emit({ event: 'transcript', role, text });
     }
   }
@@ -473,71 +496,7 @@ export class GeminiLiveSocket {
           return;
         }
 
-        if (msg.sessionResumptionUpdate) {
-          const upd = msg.sessionResumptionUpdate;
-          if (upd.resumable && upd.newHandle) {
-            this.resumptionHandle = upd.newHandle;
-          }
-        }
-
-        if (msg.goAway) {
-          this.#emit({
-            event: 'reconnecting',
-            message: `Server GoAway (${msg.goAway.timeLeft || 'soon'}); resuming session cleanly...`,
-          });
-          this.#triggerReconnect();
-          return;
-        }
-
-        if (msg.serverContent) {
-          const sc = msg.serverContent;
-          if (sc.interrupted === true) {
-            this.#flushTranscript('model');
-            if (typeof this.onInterrupted === 'function') this.onInterrupted();
-            this.#emit({ event: 'interrupted' });
-          }
-
-          if (Array.isArray(sc.modelTurn?.parts)) {
-            for (const part of sc.modelTurn.parts) {
-              const mime = part?.inlineData?.mimeType ? String(part.inlineData.mimeType) : '';
-              if (part?.inlineData?.data && (!mime || mime.startsWith('audio/'))) {
-                const pcm = Buffer.from(part.inlineData.data, 'base64');
-                if (typeof this.onAudioOut === 'function') this.onAudioOut(pcm);
-              }
-            }
-          }
-
-          if (sc.inputTranscription?.text) {
-            this.#flushTranscript('model');
-            this.transcripts.push('user', sc.inputTranscription.text);
-          }
-          if (sc.outputTranscription?.text) {
-            this.#flushTranscript('user');
-            this.transcripts.push('model', sc.outputTranscription.text);
-          }
-
-          const statusStr = String(sc.interactionStatus || '').toUpperCase();
-          if (statusStr === 'IDLE' || (sc.turnComplete && statusStr !== 'IN_PROGRESS')) {
-            this.#flushTranscript('user');
-            this.#flushTranscript('model');
-            this.#emit({ event: 'idle' });
-          }
-        }
-
-        if (msg.toolCallCancellation?.ids) {
-          this.#emit({ event: 'tool_call_cancellation', ids: msg.toolCallCancellation.ids });
-        }
-
-        if (Array.isArray(msg.toolCall?.functionCalls) && msg.toolCall.functionCalls.length > 0) {
-          this.#flushTranscript('user');
-          this.#flushTranscript('model');
-          const calls = msg.toolCall.functionCalls.map((fc) => ({
-            id: fc.id,
-            name: fc.name,
-            args: fc.args || {},
-          }));
-          this.#emit({ event: 'tool_call_batch', calls });
-        }
+        this.handleServerMessage(msg);
       });
 
       ws.addEventListener('error', (errEv) => {
@@ -581,6 +540,93 @@ export class GeminiLiveSocket {
         });
       });
     });
+  }
+
+  handleServerMessage(msg, now = Date.now()) {
+    if (!msg || typeof msg !== 'object') return;
+
+    if (msg.sessionResumptionUpdate) {
+      const upd = msg.sessionResumptionUpdate;
+      if (upd.resumable && upd.newHandle) {
+        this.resumptionHandle = upd.newHandle;
+      }
+    }
+
+    if (msg.goAway) {
+      this.#emit({
+        event: 'reconnecting',
+        message: `Server GoAway (${msg.goAway.timeLeft || 'soon'}); resuming session cleanly...`,
+      });
+      this.#triggerReconnect();
+      return;
+    }
+
+    if (msg.serverContent) {
+      const sc = msg.serverContent;
+      if (sc.interrupted === true) {
+        this.#flushTranscript('model', now);
+        this.suppressCurrentTurnAudio = false;
+        if (typeof this.onInterrupted === 'function') this.onInterrupted();
+        this.#emit({ event: 'interrupted' });
+      }
+
+      if (sc.inputTranscription?.text) {
+        this.#flushTranscript('model', now);
+        this.userTurnSeq++;
+        this.suppressCurrentTurnAudio = false;
+        this.transcripts.push('user', sc.inputTranscription.text);
+      }
+
+      if (sc.outputTranscription?.text) {
+        this.#flushTranscript('user', now);
+        this.transcripts.push('model', sc.outputTranscription.text);
+        // Defense-in-depth audio repeat brake: if the model starts repeating the exact same
+        // spoken sentence with NO new user input in between, flush buffered audio immediately
+        // and mute the rest of this duplicate turn.
+        if (
+          !this.suppressCurrentTurnAudio &&
+          this.lastModelSpokenUserSeq === this.userTurnSeq &&
+          this.transcripts.isRepeatInProgress('model', now)
+        ) {
+          this.suppressCurrentTurnAudio = true;
+          if (typeof this.onInterrupted === 'function') this.onInterrupted();
+        }
+      }
+
+      if (!this.suppressCurrentTurnAudio && Array.isArray(sc.modelTurn?.parts)) {
+        for (const part of sc.modelTurn.parts) {
+          const mime = part?.inlineData?.mimeType ? String(part.inlineData.mimeType) : '';
+          if (part?.inlineData?.data && (!mime || mime.startsWith('audio/'))) {
+            const pcm = Buffer.from(part.inlineData.data, 'base64');
+            if (typeof this.onAudioOut === 'function') this.onAudioOut(pcm);
+          }
+        }
+      }
+
+      const statusStr = String(sc.interactionStatus || '').toUpperCase();
+      if (statusStr === 'IDLE' || (sc.turnComplete && statusStr !== 'IN_PROGRESS')) {
+        this.#flushTranscript('user', now);
+        this.#flushTranscript('model', now);
+        this.suppressCurrentTurnAudio = false;
+        this.#emit({ event: 'idle' });
+      }
+    }
+
+    if (msg.toolCallCancellation?.ids) {
+      this.#emit({ event: 'tool_call_cancellation', ids: msg.toolCallCancellation.ids });
+    }
+
+    if (Array.isArray(msg.toolCall?.functionCalls) && msg.toolCall.functionCalls.length > 0) {
+      this.#flushTranscript('user', now);
+      this.#flushTranscript('model', now);
+      this.suppressCurrentTurnAudio = false;
+      const calls = msg.toolCall.functionCalls.map((fc) => ({
+        id: fc.id,
+        name: fc.name,
+        args: fc.args || {},
+      }));
+      this.#emit({ event: 'tool_call_batch', calls });
+    }
   }
 
   #triggerReconnect() {
@@ -634,26 +680,25 @@ export class GeminiLiveSocket {
 
   sendText(text) {
     if (!this.isOpen() || !text) return false;
+    this.userTurnSeq++;
+    this.suppressCurrentTurnAudio = false;
     return this.#sendJson({ realtimeInput: { text: String(text) } });
   }
 
-  sendToolResponses(items, { scheduling = 'WHEN_IDLE' } = {}) {
+  sendToolResponses(items) {
     if (!this.isOpen() || !Array.isArray(items) || items.length === 0) return false;
-    const allowSched = this.#supportsScheduling();
-    const functionResponses = items.map((item) => {
-      const sched = item.scheduling ?? scheduling;
-      return {
-        id: item.id,
-        name: item.name,
-        response: item.response && typeof item.response === 'object' ? item.response : { result: item.response },
-        ...(allowSched && sched ? { scheduling: sched } : {}),
-      };
-    });
+    // BLOCKING mode (minimal default) and extended thinking (low/medium/high) both omit
+    // FunctionResponse.scheduling so each tool response resumes one single clean turn.
+    const functionResponses = items.map((item) => ({
+      id: item.id,
+      name: item.name,
+      response: item.response && typeof item.response === 'object' ? item.response : { result: item.response },
+    }));
     return this.#sendJson({ toolResponse: { functionResponses } });
   }
 
-  sendToolResponse({ id, name, response, scheduling = 'WHEN_IDLE' }) {
-    return this.sendToolResponses([{ id, name, response }], { scheduling });
+  sendToolResponse({ id, name, response }) {
+    return this.sendToolResponses([{ id, name, response }]);
   }
 
   close() {

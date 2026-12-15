@@ -1060,7 +1060,11 @@ test('live_session MCP tool manages lifecycle cleanly and enforces MISSING_API_K
     const decls = buildLiveToolDeclarations();
     assert.equal(decls.length, 16);
     assert.equal(decls[0].name, 'click_by_name');
-    assert.ok(decls.every((d) => d.behavior === 'NON_BLOCKING'));
+    assert.ok(decls.every((d) => d.behavior === 'BLOCKING'));
+
+    const nonBlockDecls = buildLiveToolDeclarations({ behavior: 'NON_BLOCKING' });
+    assert.equal(nonBlockDecls.length, 16);
+    assert.ok(nonBlockDecls.every((d) => d.behavior === 'NON_BLOCKING'));
 
     // TranscriptDeduplicator coalesces streaming fragments & blocks repeated talk-back messages
     const dedup = new TranscriptDeduplicator({ dedupWindowMs: 10000 });
@@ -1079,12 +1083,19 @@ test('live_session MCP tool manages lifecycle cleanly and enforces MISSING_API_K
     dedup.push('model', 'Opening Paint.');
     assert.equal(dedup.flush('model', 20000), 'Opening Paint.');
 
-    // GeminiLiveSocket batches multi-call toolResponses with WHEN_IDLE only in minimal mode
+    // GeminiLiveSocket batches multi-call toolResponses cleanly (omitting scheduling) and
+    // mutes unprompted duplicate audio turns when no new user input occurred in between!
     const sentFrames = [];
-    const fakeWs = { readyState: 1, send: (s) => sentFrames.push(JSON.parse(s)) };
+    const playedAudio = [];
+    let interruptFlushes = 0;
     const origOpen = WebSocket.OPEN;
-    const minSock = new GeminiLiveSocket({ apiKey: 'test', thinkingLevel: 'minimal' });
-    minSock.ws = { ...fakeWs, readyState: origOpen };
+    const minSock = new GeminiLiveSocket({
+      apiKey: 'test',
+      thinkingLevel: 'minimal',
+      onAudioOut: (buf) => playedAudio.push(buf.length),
+      onInterrupted: () => { interruptFlushes++; },
+    });
+    minSock.ws = { readyState: origOpen, send: (s) => sentFrames.push(JSON.parse(s)) };
     minSock.setupDone = true;
     minSock.sendToolResponses([
       { id: 'c1', name: 'click_by_name', response: { ok: true } },
@@ -1092,14 +1103,41 @@ test('live_session MCP tool manages lifecycle cleanly and enforces MISSING_API_K
     ]);
     assert.equal(sentFrames.length, 1);
     assert.equal(sentFrames[0].toolResponse.functionResponses.length, 2);
-    assert.equal(sentFrames[0].toolResponse.functionResponses[0].scheduling, 'WHEN_IDLE');
-    assert.equal(sentFrames[0].toolResponse.functionResponses[1].scheduling, 'WHEN_IDLE');
+    assert.equal(sentFrames[0].toolResponse.functionResponses[0].scheduling, undefined);
 
-    const lowSock = new GeminiLiveSocket({ apiKey: 'test', thinkingLevel: 'low' });
-    lowSock.ws = { ...fakeWs, readyState: origOpen };
-    lowSock.setupDone = true;
-    lowSock.sendToolResponses([{ id: 'c3', name: 'click', response: { ok: true } }]);
-    assert.equal(sentFrames[1].toolResponse.functionResponses[0].scheduling, undefined);
+    // Turn 1 speaks "Nine times eight is 72." -> plays audio normally
+    const pcmSample = Buffer.from([1, 2, 3, 4]).toString('base64');
+    minSock.handleServerMessage({
+      serverContent: {
+        outputTranscription: { text: 'Nine times eight is 72.' },
+        modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: pcmSample } }] },
+        turnComplete: true,
+      },
+    }, 1000);
+    assert.equal(playedAudio.length, 1);
+    assert.equal(interruptFlushes, 0);
+
+    // Unprompted Turn 2 repeats "Nine times eight is 72." 2s later with NO user input -> flushes & mutes!
+    minSock.handleServerMessage({
+      serverContent: {
+        outputTranscription: { text: 'Nine times eight is 72.' },
+        modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: pcmSample } }] },
+        turnComplete: true,
+      },
+    }, 3000);
+    assert.equal(playedAudio.length, 1, 'Duplicate unprompted turn audio must be suppressed');
+    assert.equal(interruptFlushes, 1, 'Duplicate unprompted turn must flush speaker buffer');
+
+    // Once user speaks again, model is allowed to answer normally!
+    minSock.handleServerMessage({ serverContent: { inputTranscription: { text: 'Say it again' } } }, 4000);
+    minSock.handleServerMessage({
+      serverContent: {
+        outputTranscription: { text: 'It is 72!' },
+        modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: pcmSample } }] },
+        turnComplete: true,
+      },
+    }, 4500);
+    assert.equal(playedAudio.length, 2);
 
     const minSetup = buildLiveSetupMessage({ model: 'gemini-4-live', width: 3840, height: 1080, voice: 'Aoede', thinkingLevel: 'minimal' });
     assert.equal(minSetup.setup.model, 'models/gemini-4-live');
@@ -1107,6 +1145,7 @@ test('live_session MCP tool manages lifecycle cleanly and enforces MISSING_API_K
     assert.equal(minSetup.setup.generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName, 'Aoede');
     assert.equal(minSetup.setup.generationConfig.thinkingConfig, undefined);
     assert.equal(minSetup.setup.tools[0].functionDeclarations.length, 16);
+    assert.ok(minSetup.setup.tools[0].functionDeclarations.every((d) => d.behavior === 'BLOCKING'));
     assert.equal(minSetup.setup.proactivity, undefined);
 
     const lowSetup = buildLiveSetupMessage({
@@ -1116,6 +1155,7 @@ test('live_session MCP tool manages lifecycle cleanly and enforces MISSING_API_K
       resumptionHandle: 'tok_123',
     });
     assert.deepEqual(lowSetup.setup.generationConfig.thinkingConfig, { thinkingLevel: 'LOW' });
+    assert.ok(lowSetup.setup.tools[0].functionDeclarations.every((d) => d.behavior === 'NON_BLOCKING'));
     assert.deepEqual(lowSetup.setup.proactivity, { proactiveVideo: true });
     assert.deepEqual(lowSetup.setup.sessionResumption, { handle: 'tok_123' });
 

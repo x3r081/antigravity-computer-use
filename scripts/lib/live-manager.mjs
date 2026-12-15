@@ -639,7 +639,7 @@ export class LiveSessionManager {
           : item.response,
     }));
 
-    this.socket?.sendToolResponses(payload, { scheduling: 'WHEN_IDLE' });
+    this.socket?.sendToolResponses(payload);
 
     if (needsSlowFollowup) {
       setTimeout(() => this.#captureAndStreamFrame(true).catch(() => {}), 650).unref?.();
