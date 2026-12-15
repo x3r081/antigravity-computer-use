@@ -117,7 +117,7 @@ const STRONG_SWEDISH_WORDS = new Set([
   'lägg', 'bort', 'spara', 'sök', 'söka', 'hitta', 'visa', 'berätta', 'läs', 'förklara', 'gör', 'göra',
   'sätt', 'gå', 'tillbaka', 'nästa', 'produkt', 'säljorder', 'kund', 'antal', 'pris', 'faktura', 'fönster',
   'fil', 'teckenstorlek', 'rita', 'cirkel', 'markera', 'kopiera', 'klistra', 'ångra', 'skrolla', 'ner', 'upp',
-  'vänster', 'höger', 'ja', 'nej', 'tack', 'och', 'att', 'det', 'den', 'ett', 'på', 'för', 'med', 'till',
+  'vänster', 'höger', 'ja', 'nej', 'tack', 'och', 'att', 'det', 'ett', 'på', 'för', 'med', 'till',
   'från', 'av', 'som', 'är', 'inte', 'har', 'här', 'där', 'alla', 'ny', 'nytt', 'nya', 'redigera', 'bekräfta',
   'skicka', 'avbryt', 'vänta', 'stoppa', 'snälla', 'svenska', 'svara', 'fråga', 'större', 'mindre',
 ]);
@@ -180,10 +180,16 @@ export function detectReplyLanguage(
     svScore += 1.5;
   }
 
-  if (svScore >= 1 && svScore > enScore) {
+  // If STT is very confident about a third language (e.g. German/French/Spanish/Danish/Norwegian),
+  // require a strong multi-word lexical match before overriding it with English/Swedish.
+  const confidentThirdLang =
+    sttMeta && sttMeta.code !== 'en' && sttMeta.code !== 'sv' && sttProb !== null && sttProb >= 0.8;
+  const minLexScore = confidentThirdLang ? 3 : 1;
+
+  if (svScore >= minLexScore && svScore > enScore) {
     return resolveLanguageMeta('sv');
   }
-  if (enScore >= 1 && enScore > svScore) {
+  if (enScore >= minLexScore && enScore > svScore) {
     return resolveLanguageMeta('en');
   }
 
