@@ -392,17 +392,56 @@ async function main() {
       console.log('[PASS] Synthetic click cleanly surfaced non-interactive desktop error diagnostic');
     }
 
-    // Verify manual Stop halts mutating actions immediately with USER_STOPPED, and Resume restores control
+    // Verify manual Stop halts mutating actions (click_element, type_text, press_keys) immediately with USER_STOPPED
     const stopRes = await client.callTool('overlay', { action: 'stop', message: 'E2E manual stop test' });
     assert.equal(stopRes.meta.ok, true);
     assert.equal(stopRes.meta.overlay.userStopped, true);
     const haltedRes = await client.callTool('click_element', { ref: submitBtn.ref, method: 'auto' });
     assert.equal(haltedRes.isError, true);
     assert.equal(haltedRes.meta.error, 'USER_STOPPED');
-    console.log('[PASS] overlay(stop) immediately halted click_element with USER_STOPPED');
+    const haltedType = await client.callTool('type_text', { text: 'should not type' });
+    assert.equal(haltedType.isError, true);
+    assert.equal(haltedType.meta.error, 'USER_STOPPED');
+    const haltedKeys = await client.callTool('press_keys', { keys: 'enter' });
+    assert.equal(haltedKeys.isError, true);
+    assert.equal(haltedKeys.meta.error, 'USER_STOPPED');
+    console.log('[PASS] overlay(stop) immediately halted click_element, type_text, and press_keys with USER_STOPPED');
 
     const resumeRes = await client.callTool('overlay', { action: 'resume' });
     assert.equal(resumeRes.meta.overlay.userStopped, false);
+
+    // Verify protected-app guard blocks background UIA, manage_window, focus_window, and coordinate click against a protected target
+    const protClient = startMcpClient({
+      COMPUTER_USE_FAILSAFE: 'false',
+      COMPUTER_USE_PROTECTED_APPS: 'agy_cu_e2e_harness',
+    });
+    try {
+      await protClient.rpc('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'e2e-prot', version: '1' } });
+      const protUi = await protClient.callTool('inspect_ui', { hwnd: win.hwnd, interactiveOnly: true });
+      assert.equal(protUi.isError, false);
+      const protBtn = protUi.meta.elements.find((e) => e.controlType === 'Button' && e.name.includes('Run Submit'));
+      assert.ok(protBtn, 'Missing submit button in protected client UIA tree');
+
+      const protBgClick = await protClient.callTool('click_element', { ref: protBtn.ref, method: 'invoke' });
+      assert.equal(protBgClick.isError, true);
+      assert.equal(protBgClick.meta.error, 'PROTECTED_WINDOW');
+
+      const protManage = await protClient.callTool('manage_window', { hwnd: win.hwnd, action: 'minimize' });
+      assert.equal(protManage.isError, true);
+      assert.equal(protManage.meta.error, 'PROTECTED_WINDOW');
+
+      const protFocus = await protClient.callTool('focus_window', { hwnd: win.hwnd });
+      assert.equal(protFocus.isError, true);
+      assert.equal(protFocus.meta.error, 'PROTECTED_WINDOW');
+
+      const protPtClick = await protClient.callTool('click', { x: protBtn.center.x, y: protBtn.center.y, coordinateSpace: 'screen' });
+      assert.equal(protPtClick.isError, true);
+      assert.equal(protPtClick.meta.error, 'PROTECTED_WINDOW');
+
+      console.log('[PASS] Protected-app guard blocked live background UIA, manage_window, focus_window, and coordinate click with PROTECTED_WINDOW');
+    } finally {
+      await protClient.close();
+    }
 
     // Verify UIA-first background click_element(method="auto") invokes CheckBox without needing physical mouse!
     const bgToggle = await client.callTool('click_element', { ref: checkBox.ref, method: 'auto' });

@@ -77,6 +77,41 @@ export class SafetyManager {
   }
 
   /**
+   * Match a window descriptor or launch target against configured protected app patterns.
+   */
+  matchProtectedCandidate(candidate) {
+    if (!candidate || this.protectedApps.length === 0) return null;
+    const fields = [];
+    if (typeof candidate === 'string') {
+      const raw = candidate.trim().toLowerCase();
+      if (raw) {
+        fields.push(raw);
+        const base = path.basename(raw.replace(/\\/g, '/'));
+        const stem = base.replace(/\.(exe|app|lnk|bat|cmd|msi|sh)$/i, '');
+        if (base && base !== raw) fields.push(base);
+        if (stem && stem !== base) fields.push(stem);
+      }
+    } else if (typeof candidate === 'object') {
+      const proc = String(candidate.processName || '').trim().toLowerCase();
+      const title = String(candidate.title || candidate.windowTitle || '').trim().toLowerCase();
+      const target = String(candidate.target || '').trim().toLowerCase();
+      if (proc) fields.push(proc);
+      if (title) fields.push(title);
+      if (target) {
+        fields.push(target);
+        const base = path.basename(target.replace(/\\/g, '/'));
+        const stem = base.replace(/\.(exe|app|lnk|bat|cmd|msi|sh)$/i, '');
+        if (base && base !== target) fields.push(base);
+        if (stem && stem !== base) fields.push(stem);
+      }
+    }
+    if (fields.length === 0) return null;
+    return this.protectedApps.find((pattern) =>
+      fields.some((val) => val === pattern || val.includes(pattern)),
+    ) || null;
+  }
+
+  /**
    * Enforce safety guardrails before executing any mutating desktop input action.
    */
   assertInputAllowed({
@@ -84,6 +119,8 @@ export class SafetyManager {
     cursor = null,
     virtualBounds = null,
     foregroundWindow = null,
+    targetWindow = null,
+    targetWindows = [],
     expectedWindowHandle = null,
     expectedWindowTitle = null,
     allowProtected = false,
@@ -96,7 +133,20 @@ export class SafetyManager {
       );
     }
 
-    // Prevent clicking blindly into a different app the user just opened or switched to.
+    // Top-left corner fail-safe kill switch (always takes precedence over rate limits).
+    if (this.failsafe && cursor && virtualBounds) {
+      const triggerX = virtualBounds.x + this.failsafeMargin;
+      const triggerY = virtualBounds.y + this.failsafeMargin;
+      if (cursor.x <= triggerX && cursor.y <= triggerY) {
+        throw new SafetyError(
+          'FAILSAFE_TRIGGERED',
+          `Fail-safe triggered: cursor is in the top-left corner (${cursor.x}, ${cursor.y}). Stop automation immediately and check with the user before resuming.`,
+          { cursor, triggerBounds: { maxX: triggerX, maxY: triggerY } },
+        );
+      }
+    }
+
+    // Prevent acting blindly into a different app the user just opened or switched to.
     if (
       this.guardWindowSwitch &&
       expectedWindowHandle &&
@@ -115,7 +165,40 @@ export class SafetyManager {
       );
     }
 
-    // Sliding 1-second rate limiter.
+    // Protected / sensitive application check across foreground, target, pointer, and launch candidates.
+    if (!allowProtected && this.protectedApps.length > 0) {
+      const candidates = [];
+      if (foregroundWindow) {
+        candidates.push({ role: 'foreground window', window: foregroundWindow });
+      }
+      if (targetWindow) {
+        candidates.push({ role: targetWindow.role || 'target window', window: targetWindow });
+      }
+      if (Array.isArray(targetWindows)) {
+        for (const tw of targetWindows) {
+          if (tw) {
+            candidates.push({ role: tw.role || 'target window', window: tw });
+          }
+        }
+      }
+
+      for (const { role, window: win } of candidates) {
+        const matched = this.matchProtectedCandidate(win);
+        if (matched) {
+          const label =
+            typeof win === 'string'
+              ? win
+              : win.title || win.windowTitle || win.processName || win.target || win.hwnd || 'protected app';
+          throw new SafetyError(
+            'PROTECTED_WINDOW',
+            `Action "${tool}" blocked because the ${role} ("${label}") matches protected app rule "${matched}". Ask the user for confirmation before passing allowProtected: true.`,
+            { matchedRule: matched, role, window: win, foregroundWindow },
+          );
+        }
+      }
+    }
+
+    // Sliding 1-second rate limiter (recorded only once all safety guards pass).
     const cutoff = now - 1000;
     while (this.actionTimestamps.length > 0 && this.actionTimestamps[0] <= cutoff) {
       this.actionTimestamps.shift();
@@ -127,35 +210,6 @@ export class SafetyManager {
       );
     }
     this.actionTimestamps.push(now);
-
-    // Top-left corner fail-safe kill switch.
-    if (this.failsafe && cursor && virtualBounds) {
-      const triggerX = virtualBounds.x + this.failsafeMargin;
-      const triggerY = virtualBounds.y + this.failsafeMargin;
-      if (cursor.x <= triggerX && cursor.y <= triggerY) {
-        throw new SafetyError(
-          'FAILSAFE_TRIGGERED',
-          `Fail-safe triggered: cursor is in the top-left corner (${cursor.x}, ${cursor.y}). Stop automation immediately and check with the user before resuming.`,
-          { cursor, triggerBounds: { maxX: triggerX, maxY: triggerY } },
-        );
-      }
-    }
-
-    // Protected / sensitive application check.
-    if (!allowProtected && foregroundWindow && this.protectedApps.length > 0) {
-      const proc = String(foregroundWindow.processName || '').toLowerCase();
-      const title = String(foregroundWindow.title || '').toLowerCase();
-      const matched = this.protectedApps.find(
-        (pattern) => proc === pattern || proc.includes(pattern) || title.includes(pattern),
-      );
-      if (matched) {
-        throw new SafetyError(
-          'PROTECTED_WINDOW',
-          `Action "${tool}" blocked because the foreground window ("${foregroundWindow.title || foregroundWindow.processName}") matches protected app rule "${matched}". Ask the user for confirmation before passing allowProtected: true.`,
-          { matchedRule: matched, foregroundWindow },
-        );
-      }
-    }
   }
 
   /**

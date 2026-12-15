@@ -93,27 +93,44 @@ def _ensure_overlay():
         pass
 
 
+class UserStoppedError(RuntimeError):
+    pass
+
+
+class UserActiveError(RuntimeError):
+    pass
+
+
+class WindowFocusChangedError(RuntimeError):
+    pass
+
+
 def _assert_not_user_stopped():
     if OVERLAY.is_user_stopped():
-        raise RuntimeError(
+        raise UserStoppedError(
             "USER_STOPPED: Automation was manually stopped via the top Stop bar. "
             "Do not perform further desktop actions until the user clicks Resume or explicitly asks to continue."
         )
 
 
-def _yield_if_user_moving():
+def _yield_if_user_moving(kind: str = "mouse"):
     if USER_YIELD_MS <= 0 or not _OVERLAY_STARTED:
         return
     deadline = time.monotonic() + 2.5
     yielded = False
-    while OVERLAY.ms_since_user_mouse_move() < USER_YIELD_MS:
+    while OVERLAY.ms_since_user_activity() < USER_YIELD_MS:
         _assert_not_user_stopped()
         if not yielded:
             yielded = True
-            OVERLAY.set_status("Computer Use • Yielding to your mouse...", "yield")
+            label = (
+                "Computer Use • Yielding to your input..."
+                if kind == "keyboard"
+                else "Computer Use • Yielding to your mouse..."
+            )
+            OVERLAY.set_status(label, "yield")
         if time.monotonic() >= deadline:
-            raise RuntimeError(
-                "USER_ACTIVE: You are currently moving the mouse. Pausing physical input to avoid interfering with your cursor."
+            raise UserActiveError(
+                "USER_ACTIVE: User input is currently active. Pausing synthetic input to avoid interfering with your mouse or keyboard."
             )
         time.sleep(0.1)
     if yielded:
@@ -289,6 +306,57 @@ def get_foreground_window():
     if not fg:
         return None
     return _describe_hwnd(fg, fg)
+
+
+def describe_window(hwnd_str: str = ""):
+    hwnd = _parse_hwnd(hwnd_str)
+    if not hwnd:
+        return None
+    try:
+        if not auto.IsWindow(hwnd):
+            return None
+    except Exception:
+        pass
+    fg = int(auto.GetForegroundWindow() or 0)
+    return _describe_hwnd(hwnd, fg)
+
+
+def window_at_point(x: int, y: int):
+    px, py = int(x), int(y)
+    fg = int(auto.GetForegroundWindow() or 0)
+    own_pids = {os.getpid()}
+    ov_pid = OVERLAY.overlay_pid()
+    if ov_pid:
+        own_pids.add(ov_pid)
+
+    try:
+        ctrl = auto.ControlFromPoint(px, py)
+        if ctrl is not None:
+            top = ctrl.GetTopLevelControl() if hasattr(ctrl, "GetTopLevelControl") else ctrl
+            target = top or ctrl
+            hwnd = int(getattr(target, "NativeWindowHandle", 0) or 0)
+            pid = int(getattr(target, "ProcessId", 0) or 0)
+            if hwnd and pid not in own_pids:
+                info = _describe_hwnd(hwnd, fg)
+                proc_l = (info.get("processName") or "").lower()
+                title_l = (info.get("title") or "").lower()
+                if proc_l not in ("", "explorer") or (title_l and title_l not in ("program manager",)):
+                    return info
+    except Exception:
+        pass
+
+    # Fallback: Z-order top-level window bounds hit-test (works even on non-interactive desktops).
+    try:
+        for w in list_windows("")["windows"]:
+            if w.get("isMinimized"):
+                continue
+            b = w.get("bounds") or {}
+            if b.get("width", 0) > 0 and b.get("height", 0) > 0:
+                if b["x"] <= px < b["x"] + b["width"] and b["y"] <= py < b["y"] + b["height"]:
+                    return w
+    except Exception:
+        pass
+    return None
 
 
 def list_windows(query: str = "") -> dict:
@@ -585,8 +653,11 @@ def click_element(ref_id: str = "", method: str = "auto", button: str = "left", 
         res["ref"] = ref_id
         res["method"] = "physical_click"
         return res
+    except (UserStoppedError, UserActiveError, WindowFocusChangedError):
+        raise
     except Exception:
         if ctrl is not None and mode == "auto" and button == "left" and clicks == 1:
+            _assert_not_user_stopped()
             invoked = _try_uia_invoke(ctrl, ref_id)
             if invoked is not None:
                 OVERLAY.show_click_ripple(cx, cy, "invoke", f"Computer Use • UIA: {el_name}")
@@ -667,6 +738,7 @@ def capture_screenshot(
     x, y, w, h = vb["x"], vb["y"], vb["width"], vb["height"]
     win_title = None
     win_handle = None
+    win_proc = None
     sc = (scope or "screen").lower()
 
     if sc == "display" and displays:
@@ -684,6 +756,7 @@ def capture_screenshot(
                 x, y, w, h = b["x"], b["y"], b["width"], b["height"]
                 win_title = wi["title"]
                 win_handle = wi["hwnd"]
+                win_proc = wi["processName"]
     elif sc == "region" and isinstance(region, dict):
         x = int(region.get("x", 0))
         y = int(region.get("y", 0))
@@ -712,6 +785,9 @@ def capture_screenshot(
             if not win_handle:
                 win_title = ui_data["windowTitle"]
                 win_handle = ui_data["windowHandle"]
+                win_proc = ui_data["processName"]
+            elif not win_proc:
+                win_proc = ui_data["processName"]
         except Exception:
             pass
 
@@ -842,6 +918,7 @@ def capture_screenshot(
         "imageHeight": out_h,
         "windowTitle": win_title,
         "windowHandle": win_handle,
+        "processName": win_proc,
         "cursor": cur,
         "elements": ui_elements,
     }
@@ -1099,54 +1176,89 @@ def scroll(x=None, y=None, delta_y: float = 0.0, delta_x: float = 0.0) -> dict:
 def press_keys(keys, repeat: int = 1) -> dict:
     _ensure_overlay()
     _assert_not_user_stopped()
+    _yield_if_user_moving("keyboard")
     if not keys:
         raise ValueError("No keys specified.")
     OVERLAY.set_status(f"Computer Use • Keys: {'+'.join(keys)}", "active")
     resolved = [_resolve_key(k) for k in keys]
     count = max(1, min(50, int(repeat or 1)))
-    for r in range(count):
-        _assert_not_user_stopped()
-        for k in resolved:
-            KEYBOARD.press(k)
-            if len(resolved) > 1:
-                time.sleep(0.012)
-        time.sleep(0.02)
-        for k in reversed(resolved):
-            KEYBOARD.release(k)
-            if len(resolved) > 1:
-                time.sleep(0.01)
-        if r + 1 < count:
-            time.sleep(0.035)
+    OVERLAY.mark_agent_input_start("keyboard")
+    try:
+        for r in range(count):
+            _assert_not_user_stopped()
+            if r > 0:
+                _yield_if_user_moving("keyboard")
+            for k in resolved:
+                KEYBOARD.press(k)
+                if len(resolved) > 1:
+                    time.sleep(0.012)
+            time.sleep(0.02)
+            for k in reversed(resolved):
+                KEYBOARD.release(k)
+                if len(resolved) > 1:
+                    time.sleep(0.01)
+            if r + 1 < count:
+                time.sleep(0.035)
+    finally:
+        OVERLAY.mark_agent_input_end("keyboard")
     return {"ok": True, "keys": list(keys), "repeat": count}
+
+
+def _assert_same_foreground_window(initial_fg: int):
+    if not initial_fg:
+        return
+    cur_fg = int(auto.GetForegroundWindow() or 0)
+    if cur_fg and cur_fg != initial_fg:
+        try:
+            cur_info = _describe_hwnd(cur_fg, cur_fg)
+            cur_label = cur_info.get("title") or cur_info.get("processName") or f"0x{cur_fg:X}"
+        except Exception:
+            cur_label = f"0x{cur_fg:X}"
+        raise WindowFocusChangedError(
+            f'WINDOW_FOCUS_CHANGED: Foreground window changed to "{cur_label}" while typing. '
+            "Stopping keystrokes to avoid typing into the wrong application."
+        )
 
 
 def type_text(text: str = "", clear_first: bool = False, press_enter: bool = False, delay_ms: int = 0) -> dict:
     _ensure_overlay()
     _assert_not_user_stopped()
+    _yield_if_user_moving("keyboard")
+    initial_fg = int(auto.GetForegroundWindow() or 0)
     OVERLAY.set_status(f"Computer Use • Typing ({len(str(text or ''))} chars)", "active")
-    if clear_first:
-        press_keys(["ctrl", "a"], 1)
-        time.sleep(0.025)
-        press_keys(["backspace"], 1)
-        time.sleep(0.025)
+    OVERLAY.mark_agent_input_start("keyboard")
+    try:
+        if clear_first:
+            press_keys(["ctrl", "a"], 1)
+            time.sleep(0.025)
+            press_keys(["backspace"], 1)
+            time.sleep(0.025)
 
-    s = str(text or "")
-    delay_s = max(0.0, int(delay_ms or 0) / 1000.0)
-    normalized = s.replace("\r\n", "\n").replace("\r", "\n")
-    for ch in normalized:
-        _assert_not_user_stopped()
-        if ch == "\n":
+        s = str(text or "")
+        delay_s = max(0.0, int(delay_ms or 0) / 1000.0)
+        normalized = s.replace("\r\n", "\n").replace("\r", "\n")
+        for idx, ch in enumerate(normalized):
+            _assert_not_user_stopped()
+            if idx % 4 == 0 or delay_s > 0:
+                _yield_if_user_moving("keyboard")
+                _assert_same_foreground_window(initial_fg)
+            if ch == "\n":
+                KEYBOARD.tap(pynput_kb.Key.enter)
+            elif ch == "\t":
+                KEYBOARD.tap(pynput_kb.Key.tab)
+            else:
+                KEYBOARD.type(ch)
+            if delay_s > 0:
+                time.sleep(delay_s)
+
+        if press_enter:
+            _assert_not_user_stopped()
+            _yield_if_user_moving("keyboard")
+            _assert_same_foreground_window(initial_fg)
+            time.sleep(0.02)
             KEYBOARD.tap(pynput_kb.Key.enter)
-        elif ch == "\t":
-            KEYBOARD.tap(pynput_kb.Key.tab)
-        else:
-            KEYBOARD.type(ch)
-        if delay_s > 0:
-            time.sleep(delay_s)
-
-    if press_enter:
-        time.sleep(0.02)
-        KEYBOARD.tap(pynput_kb.Key.enter)
+    finally:
+        OVERLAY.mark_agent_input_end("keyboard")
 
     return {"ok": True, "length": len(s)}
 
@@ -1230,6 +1342,10 @@ def handle_command(cmd: str, p: dict):
         return get_cursor()
     if cmd == "get_foreground_window":
         return get_foreground_window()
+    if cmd == "describe_window":
+        return describe_window(p.get("hwnd", ""))
+    if cmd == "window_at_point":
+        return window_at_point(int(p.get("x", 0)), int(p.get("y", 0)))
     if cmd == "list_windows":
         return list_windows(p.get("query", ""))
     if cmd == "focus_window":

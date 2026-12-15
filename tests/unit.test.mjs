@@ -114,14 +114,23 @@ test('computeScaledDimensions preserves aspect ratio without upscaling', () => {
   });
 });
 
-test('ElementRegistry stores and replaces semantic UI refs', () => {
+test('ElementRegistry stores and replaces semantic UI refs with owning window metadata', () => {
   const reg = new ElementRegistry();
-  reg.replace([{ ref: 'e1', name: 'OK' }, { ref: 'e2', name: 'Cancel' }], '0x1234');
+  reg.replace(
+    [{ ref: 'e1', name: 'OK' }, { ref: 'e2', name: 'Cancel' }],
+    '0x1234',
+    { windowTitle: '1Password Vault', processName: '1Password' },
+  );
   assert.equal(reg.count(), 2);
   assert.equal(reg.get('e1').name, 'OK');
+  assert.equal(reg.get('e1').windowHandle, '0x1234');
+  assert.equal(reg.get('e1').windowTitle, '1Password Vault');
+  assert.equal(reg.get('e1').processName, '1Password');
   reg.replace([{ ref: 'e1', name: 'Save' }], '0x5678');
   assert.equal(reg.count(), 1);
   assert.equal(reg.get('e2'), null);
+  assert.equal(reg.get('e1').windowHandle, '0x5678');
+  assert.equal(reg.get('e1').processName, undefined);
 });
 
 // =============================================================================
@@ -159,7 +168,7 @@ test('SafetyManager enforces fail-safe corner, read-only mode, protected apps, a
       (e) => e instanceof SafetyError && e.code === 'FAILSAFE_TRIGGERED',
     );
 
-    // Protected password manager guard
+    // Protected password manager guard (foreground AND non-foreground target / launch target)
     assert.throws(
       () =>
         sm.assertInputAllowed({
@@ -170,6 +179,32 @@ test('SafetyManager enforces fail-safe corner, read-only mode, protected apps, a
           allowProtected: false,
         }),
       (e) => e instanceof SafetyError && e.code === 'PROTECTED_WINDOW',
+    );
+
+    assert.throws(
+      () =>
+        sm.assertInputAllowed({
+          tool: 'click_element',
+          cursor: { x: 400, y: 400 },
+          virtualBounds: vb,
+          foregroundWindow: { processName: 'notepad', title: 'Untitled - Notepad' },
+          targetWindows: [{ role: 'target UI element window', processName: 'Bitwarden', title: 'Bitwarden' }],
+          allowProtected: false,
+        }),
+      (e) => e instanceof SafetyError && e.code === 'PROTECTED_WINDOW' && e.details.role === 'target UI element window',
+    );
+
+    assert.throws(
+      () =>
+        sm.assertInputAllowed({
+          tool: 'launch_app',
+          cursor: { x: 400, y: 400 },
+          virtualBounds: vb,
+          foregroundWindow: { processName: 'notepad', title: 'Untitled - Notepad' },
+          targetWindows: [{ role: 'launch target', target: 'C:\\Program Files\\KeePassXC\\KeePassXC.exe' }],
+          allowProtected: false,
+        }),
+      (e) => e instanceof SafetyError && e.code === 'PROTECTED_WINDOW' && e.details.matchedRule === 'keepass',
     );
 
     // Explicit allowProtected override succeeds
@@ -315,9 +350,9 @@ test('MCP stdio server handles initialize, ping, tools/list, eager config parity
 });
 
 // =============================================================================
-// 6. Full 20-Tool Dispatch + Content-Length Framing + Protected Guard Tests
+// 6. Full 21-Tool Dispatch + Content-Length Framing + Protected Guard Tests
 // =============================================================================
-test('all 20 MCP tools dispatch cleanly over Content-Length framing and enforce protected-window guard', async () => {
+test('all 21 MCP tools dispatch cleanly over Content-Length framing and enforce protected-window guard', async () => {
   const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'cu-mock-20-'));
   const calls = [];
   let fgWindow = { hwnd: '0x10', processName: 'notepad', title: 'Untitled - Notepad' };
@@ -495,6 +530,205 @@ test('all 20 MCP tools dispatch cleanly over Content-Length framing and enforce 
     // Ensure clipboard secret was redacted in audit.jsonl
     const audit = fs.readFileSync(path.join(tmpData, 'audit.jsonl'), 'utf8');
     assert.ok(!audit.includes('copied-secret'));
+  } finally {
+    inp.end();
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});
+
+// =============================================================================
+// 7. Non-Foreground Protected-App & Window-Switch Hardening Regression Tests
+// =============================================================================
+test('non-foreground protected targets and window-scoped focus guards are enforced across all mutating tools', async () => {
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'cu-hardening-'));
+  const mutations = [];
+  const notepadWin = {
+    hwnd: '0x10',
+    pid: 100,
+    processName: 'notepad',
+    title: 'Untitled - Notepad',
+    bounds: { x: 100, y: 100, width: 800, height: 600 },
+    isForeground: true,
+    isMinimized: false,
+    isMaximized: false,
+    isElevated: false,
+  };
+  const vaultWin = {
+    hwnd: '0x99',
+    pid: 999,
+    processName: '1Password',
+    title: 'Personal Vault',
+    bounds: { x: 1200, y: 100, width: 700, height: 600 },
+    isForeground: false,
+    isMinimized: false,
+    isMaximized: false,
+    isElevated: false,
+  };
+  let fgWindow = notepadWin;
+  let cursorPos = { x: 300, y: 300 };
+
+  const mockBackend = {
+    async close() {},
+    async listDisplays() {
+      return {
+        displays: [{ index: 0, name: 'DISPLAY1', primary: true, scaleFactor: 1, bounds: { x: 0, y: 0, width: 3840, height: 1080 } }],
+        virtualBounds: { x: 0, y: 0, width: 3840, height: 1080 },
+      };
+    },
+    async getCursor() { return cursorPos; },
+    async getForegroundWindow() { return fgWindow; },
+    async listWindows() { return { windows: [notepadWin, vaultWin] }; },
+    async inspectUi({ hwnd }) {
+      const target = String(hwnd || '').toLowerCase() === '0x99' ? vaultWin : notepadWin;
+      return {
+        windowHandle: target.hwnd,
+        windowTitle: target.title,
+        processName: target.processName,
+        isElevated: false,
+        elements: [
+          {
+            ref: 'e1',
+            controlType: 'Button',
+            name: 'Unlock',
+            bounds: { x: target.bounds.x + 40, y: target.bounds.y + 40, width: 100, height: 32 },
+            center: { x: target.bounds.x + 90, y: target.bounds.y + 56 },
+            patterns: ['Invoke', 'Value'],
+          },
+        ],
+      };
+    },
+    async screenshot(p) {
+      return {
+        buffer: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        mimeType: 'image/png',
+        ext: 'png',
+        scope: p.scope,
+        originX: notepadWin.bounds.x,
+        originY: notepadWin.bounds.y,
+        captureWidth: notepadWin.bounds.width,
+        captureHeight: notepadWin.bounds.height,
+        imageWidth: 400,
+        imageHeight: 300,
+        windowTitle: notepadWin.title,
+        windowHandle: notepadWin.hwnd,
+        processName: notepadWin.processName,
+        cursor: cursorPos,
+        elements: [],
+      };
+    },
+    async focusWindow(p) { mutations.push(['focusWindow', p]); return { ok: true }; },
+    async manageWindow(p) { mutations.push(['manageWindow', p]); return { ok: true }; },
+    async click(p) { mutations.push(['click', p]); return { ok: true }; },
+    async clickElement(p) { mutations.push(['clickElement', p]); return { ok: true }; },
+    async setElementValue(p) { mutations.push(['setElementValue', p]); return { ok: true }; },
+    async typeText(p) { mutations.push(['typeText', p]); return { ok: true }; },
+    async moveMouse(p) { mutations.push(['moveMouse', p]); return { ok: true }; },
+    async drag(p) { mutations.push(['drag', p]); return { ok: true }; },
+    async scroll(p) { mutations.push(['scroll', p]); return { ok: true }; },
+    async mouseButton(p) { mutations.push(['mouseButton', p]); return { ok: true }; },
+    async launchApp(p) { mutations.push(['launchApp', p]); return { ok: true }; },
+  };
+
+  const inp = new PassThrough();
+  const out = new PassThrough();
+  const safety = new SafetyManager({ PLUGIN_DATA: tmpData, COMPUTER_USE_MAX_ACTIONS_PER_SEC: '100' });
+  const { server } = createComputerUseServer({ backend: mockBackend, safety });
+  server.start(inp, out);
+
+  let buf = '';
+  const waiters = new Map();
+  out.on('data', (chunk) => {
+    buf += chunk.toString('utf8');
+    let nl;
+    while ((nl = buf.indexOf('\n')) !== -1) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      const w = waiters.get(msg.id);
+      if (w) { waiters.delete(msg.id); w(msg); }
+    }
+  });
+  let seq = 1;
+  const call = async (name, args = {}) => {
+    const id = seq++;
+    const res = await new Promise((resolve) => {
+      waiters.set(id, resolve);
+      inp.write(`${JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } })}\n`);
+    });
+    assert.ok(!res.error, `Unexpected RPC error on ${name}: ${JSON.stringify(res.error)}`);
+    return { isError: Boolean(res.result.isError), meta: JSON.parse(res.result.content[0].text) };
+  };
+
+  try {
+    // 1. Inspect non-foreground protected 1Password window while Notepad stays foreground
+    const ui = await call('inspect_ui', { hwnd: '0x99' });
+    assert.equal(ui.isError, false);
+
+    // Every target-element path against the non-foreground protected window MUST abort with PROTECTED_WINDOW
+    for (const [toolName, args] of [
+      ['click_element', { ref: 'e1', method: 'auto', settleMs: 0 }],
+      ['click_element', { ref: 'e1', method: 'invoke', settleMs: 0 }],
+      ['click_element', { ref: 'e1', method: 'click', settleMs: 0 }],
+      ['set_element_value', { ref: 'e1', value: 'secret', settleMs: 0 }],
+      ['type_text', { text: 'secret', targetRef: 'e1', settleMs: 0 }],
+      ['focus_window', { processName: '1password', settleMs: 0 }],
+      ['focus_window', { titleContains: 'Personal Vault', settleMs: 0 }],
+      ['focus_window', { hwnd: '0x99', settleMs: 0 }],
+      ['manage_window', { hwnd: '0x99', action: 'close' }],
+      ['click', { x: 1500, y: 300, coordinateSpace: 'screen', settleMs: 0 }],
+      ['move_mouse', { x: 1500, y: 300, coordinateSpace: 'screen' }],
+      ['drag', { startX: 250, startY: 250, endX: 1500, endY: 300, coordinateSpace: 'screen', settleMs: 0 }],
+      ['scroll', { x: 1500, y: 300, deltaY: -3, coordinateSpace: 'screen', settleMs: 0 }],
+      ['mouse_button', { action: 'down', x: 1500, y: 300, coordinateSpace: 'screen' }],
+      ['launch_app', { target: 'C:\\Program Files\\KeePassXC\\KeePassXC.exe', waitMs: 0 }],
+    ]) {
+      const res = await call(toolName, args);
+      assert.equal(res.isError, true, `${toolName}(${JSON.stringify(args)}) should be blocked`);
+      assert.equal(res.meta.error, 'PROTECTED_WINDOW', `${toolName} returned ${res.meta.error} instead of PROTECTED_WINDOW`);
+    }
+
+    // Hovering cursor over side-by-side protected window and scrolling without explicit (x, y) MUST also block!
+    cursorPos = { x: 1500, y: 300 };
+    const hoverScroll = await call('scroll', { deltaY: -3, settleMs: 0 });
+    assert.equal(hoverScroll.isError, true);
+    assert.equal(hoverScroll.meta.error, 'PROTECTED_WINDOW');
+    cursorPos = { x: 300, y: 300 };
+
+    // ZERO mutating backend calls may have leaked through before blocking!
+    assert.equal(mutations.length, 0, `Blocked calls leaked mutations: ${JSON.stringify(mutations)}`);
+
+    // Explicit allowProtected: true permits confirmed actions
+    assert.equal((await call('click_element', { ref: 'e1', allowProtected: true, settleMs: 0 })).isError, false);
+    assert.equal((await call('focus_window', { hwnd: '0x99', allowProtected: true, settleMs: 0 })).isError, false);
+
+    // 2. Window-scoped WINDOW_FOCUS_CHANGED protection across click, move_mouse, drag, scroll, mouse_button
+    assert.equal((await call('screenshot', { scope: 'active_window', saveToDisk: false, includeImage: false })).isError, false);
+    fgWindow = { hwnd: '0x22', processName: 'chrome', title: 'Google Chrome' };
+
+    for (const [toolName, args] of [
+      ['click', { x: 500, y: 500, coordinateSpace: 'normalized', settleMs: 0 }],
+      ['move_mouse', { x: 500, y: 500, coordinateSpace: 'normalized' }],
+      ['drag', { startX: 200, startY: 200, endX: 600, endY: 600, coordinateSpace: 'normalized', settleMs: 0 }],
+      ['scroll', { x: 500, y: 500, deltaY: -2, coordinateSpace: 'normalized', settleMs: 0 }],
+      ['mouse_button', { action: 'down', x: 500, y: 500, coordinateSpace: 'normalized' }],
+    ]) {
+      const res = await call(toolName, args);
+      assert.equal(res.isError, true, `${toolName} should abort when foreground window changed`);
+      assert.equal(res.meta.error, 'WINDOW_FOCUS_CHANGED', `${toolName} returned ${res.meta.error}`);
+    }
+
+    // ignoreFocusChange: true explicitly overrides window-switch guard
+    const overrideDrag = await call('drag', {
+      startX: 200,
+      startY: 200,
+      endX: 600,
+      endY: 600,
+      coordinateSpace: 'normalized',
+      ignoreFocusChange: true,
+      settleMs: 0,
+    });
+    assert.equal(overrideDrag.isError, false);
   } finally {
     inp.end();
     fs.rmSync(tmpData, { recursive: true, force: true });

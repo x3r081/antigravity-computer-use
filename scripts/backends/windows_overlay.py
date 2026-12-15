@@ -56,15 +56,19 @@ class OverlayClient:
         self.exclude_from_capture = bool(exclude_from_capture)
         self._proc = None
         self._reader_thread = None
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._visible = False
         self._user_stopped = False
         self._stop_reason = None
         self._mode = "active"
         self._status_text = "Computer Use • Active"
         self._ai_pos = (0, 0)
-        self._agent_moving = False
+        self._agent_mouse_depth = 0
+        self._agent_kb_depth = 0
+        self._mouse_grace_until = 0.0
+        self._input_grace_until = 0.0
         self._last_user_move_ts = 0.0
+        self._last_user_activity_ts = 0.0
         self._overlay_pid = 0
 
     def start(self, monitor_bounds: dict | None = None):
@@ -128,8 +132,20 @@ class OverlayClient:
                         self._stop_reason = None
                         self._status_text = "Computer Use • Active"
                 elif etype == "user_mouse_moved":
-                    if not self._agent_moving:
-                        self._last_user_move_ts = time.monotonic()
+                    now = time.monotonic()
+                    with self._lock:
+                        if self._agent_mouse_depth == 0 and now >= self._mouse_grace_until:
+                            self._last_user_move_ts = now
+                            self._last_user_activity_ts = now
+                elif etype == "user_input_active":
+                    now = time.monotonic()
+                    with self._lock:
+                        if (
+                            self._agent_mouse_depth == 0
+                            and self._agent_kb_depth == 0
+                            and now >= self._input_grace_until
+                        ):
+                            self._last_user_activity_ts = now
         except Exception:
             pass
 
@@ -212,21 +228,49 @@ class OverlayClient:
             self._ai_pos = (int(x), int(y))
         self._send({"cmd": "ripple", "x": int(x), "y": int(y), "kind": kind, "label": label})
 
-    def mark_agent_input_start(self):
-        self._agent_moving = True
-        self._send({"cmd": "agent_moving", "moving": True})
+    def mark_agent_input_start(self, kind: str = "mouse"):
+        with self._lock:
+            if kind == "keyboard":
+                self._agent_kb_depth += 1
+            else:
+                self._agent_mouse_depth += 1
+            mouse_busy = self._agent_mouse_depth > 0
+            kb_busy = self._agent_kb_depth > 0
+        self._send({"cmd": "agent_input", "mouse": mouse_busy, "keyboard": kb_busy})
 
-    def mark_agent_input_end(self):
-        self._agent_moving = False
-        self._send({"cmd": "agent_moving", "moving": False})
+    def mark_agent_input_end(self, kind: str = "mouse"):
+        now = time.monotonic()
+        with self._lock:
+            if kind == "keyboard":
+                self._agent_kb_depth = max(0, self._agent_kb_depth - 1)
+                self._input_grace_until = max(self._input_grace_until, now + 0.18)
+            else:
+                self._agent_mouse_depth = max(0, self._agent_mouse_depth - 1)
+                self._mouse_grace_until = max(self._mouse_grace_until, now + 0.14)
+                self._input_grace_until = max(self._input_grace_until, now + 0.18)
+            mouse_busy = self._agent_mouse_depth > 0
+            kb_busy = self._agent_kb_depth > 0
+        self._send({"cmd": "agent_input", "mouse": mouse_busy, "keyboard": kb_busy})
 
     def ms_since_user_mouse_move(self) -> float:
-        if self._last_user_move_ts <= 0:
+        with self._lock:
+            ts = self._last_user_move_ts
+        if ts <= 0:
             return 1e9
-        return (time.monotonic() - self._last_user_move_ts) * 1000.0
+        return (time.monotonic() - ts) * 1000.0
+
+    def ms_since_user_activity(self) -> float:
+        with self._lock:
+            ts = self._last_user_activity_ts
+        if ts <= 0:
+            return 1e9
+        return (time.monotonic() - ts) * 1000.0
 
     def get_state(self) -> dict:
         with self._lock:
+            now = time.monotonic()
+            move_ms = 1e9 if self._last_user_move_ts <= 0 else (now - self._last_user_move_ts) * 1000.0
+            act_ms = 1e9 if self._last_user_activity_ts <= 0 else (now - self._last_user_activity_ts) * 1000.0
             return {
                 "enabled": self.enabled,
                 "running": bool(self._proc and self._proc.poll() is None),
@@ -236,7 +280,8 @@ class OverlayClient:
                 "mode": self._mode,
                 "statusText": self._status_text,
                 "aiPointer": {"x": self._ai_pos[0], "y": self._ai_pos[1]},
-                "msSinceUserMouseMove": round(self.ms_since_user_mouse_move()),
+                "msSinceUserMouseMove": round(move_ms),
+                "msSinceUserActivity": round(act_ms),
             }
 
 
@@ -370,8 +415,12 @@ def _run_overlay_process(cfg: dict):
     state = {
         "stopped": False,
         "visible": True,
-        "agent_moving": False,
+        "agent_mouse": False,
+        "agent_kb": False,
+        "mouse_grace_until": 0.0,
+        "input_grace_until": 0.0,
         "last_cursor": None,
+        "last_input_tick": None,
         "pulse": 0.0,
         "ai_x": float(mx + mw // 2),
         "ai_y": float(my + mh // 2),
@@ -476,7 +525,29 @@ def _run_overlay_process(cfg: dict):
     class _POINT(ctypes.Structure):
         _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
 
+    class _LASTINPUTINFO(ctypes.Structure):
+        _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+
     user32 = ctypes.windll.user32
+
+    def _read_last_input_tick():
+        try:
+            lii = _LASTINPUTINFO()
+            lii.cbSize = ctypes.sizeof(_LASTINPUTINFO)
+            if user32.GetLastInputInfo(ctypes.byref(lii)):
+                return int(lii.dwTime)
+        except Exception:
+            pass
+        return None
+
+    def _read_cursor():
+        try:
+            pt = _POINT()
+            if user32.GetCursorPos(ctypes.byref(pt)):
+                return (int(pt.x), int(pt.y))
+        except Exception:
+            pass
+        return None
 
     def set_visible(show: bool):
         state["visible"] = show
@@ -491,18 +562,8 @@ def _run_overlay_process(cfg: dict):
     _emit({"event": "ready", "pid": os.getpid()})
 
     def tick():
-        # Detect human mouse motion (throttled emit)
-        try:
-            pt = _POINT()
-            if user32.GetCursorPos(ctypes.byref(pt)):
-                cur = (int(pt.x), int(pt.y))
-                if not state["agent_moving"] and state["last_cursor"] is not None:
-                    if abs(cur[0] - state["last_cursor"][0]) + abs(cur[1] - state["last_cursor"][1]) >= 8:
-                        _emit({"event": "user_mouse_moved", "x": cur[0], "y": cur[1]})
-                state["last_cursor"] = cur
-        except Exception:
-            pass
-
+        # Drain control commands BEFORE sampling cursor/idle state so agent_input flags
+        # take effect before checking for human activity.
         while True:
             try:
                 msg = cmd_queue.get_nowait()
@@ -516,7 +577,31 @@ def _run_overlay_process(cfg: dict):
             elif cmd == "visible":
                 set_visible(bool(msg.get("show", True)))
             elif cmd == "agent_moving":
-                state["agent_moving"] = bool(msg.get("moving", False))
+                was_mouse = state["agent_mouse"]
+                now_m = bool(msg.get("moving", False))
+                state["agent_mouse"] = now_m
+                if was_mouse and not now_m:
+                    now = time.monotonic()
+                    state["mouse_grace_until"] = max(state["mouse_grace_until"], now + 0.14)
+                    state["input_grace_until"] = max(state["input_grace_until"], now + 0.18)
+                    state["last_cursor"] = _read_cursor()
+                    state["last_input_tick"] = _read_last_input_tick()
+            elif cmd == "agent_input":
+                was_mouse = state["agent_mouse"]
+                was_kb = state["agent_kb"]
+                now_mouse = bool(msg.get("mouse", False))
+                now_kb = bool(msg.get("keyboard", False))
+                state["agent_mouse"] = now_mouse
+                state["agent_kb"] = now_kb
+                now = time.monotonic()
+                if was_mouse and not now_mouse:
+                    state["mouse_grace_until"] = max(state["mouse_grace_until"], now + 0.14)
+                    state["input_grace_until"] = max(state["input_grace_until"], now + 0.18)
+                    state["last_cursor"] = _read_cursor()
+                    state["last_input_tick"] = _read_last_input_tick()
+                if was_kb and not now_kb:
+                    state["input_grace_until"] = max(state["input_grace_until"], now + 0.18)
+                    state["last_input_tick"] = _read_last_input_tick()
             elif cmd == "state":
                 mode = msg.get("mode", "active")
                 state["stopped"] = (mode == "stopped")
@@ -546,6 +631,27 @@ def _run_overlay_process(cfg: dict):
                     rip_win.deiconify()
                 if lbl and not state["stopped"]:
                     status_lbl.configure(text=lbl[:46])
+
+        # Detect human mouse motion (even while agent is typing) and general human input idle ticks.
+        now = time.monotonic()
+        cur = _read_cursor()
+        if cur is not None:
+            if not state["agent_mouse"] and now >= state["mouse_grace_until"] and state["last_cursor"] is not None:
+                if abs(cur[0] - state["last_cursor"][0]) + abs(cur[1] - state["last_cursor"][1]) >= 8:
+                    _emit({"event": "user_mouse_moved", "x": cur[0], "y": cur[1]})
+            state["last_cursor"] = cur
+
+        input_tick = _read_last_input_tick()
+        if input_tick is not None:
+            if (
+                not state["agent_mouse"]
+                and not state["agent_kb"]
+                and now >= state["input_grace_until"]
+                and state["last_input_tick"] is not None
+                and input_tick != state["last_input_tick"]
+            ):
+                _emit({"event": "user_input_active"})
+            state["last_input_tick"] = input_tick
 
         # Smooth glide animation for AI cursor
         dx = state["tx"] - state["ai_x"]

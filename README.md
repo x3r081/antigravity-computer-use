@@ -14,12 +14,12 @@ Give Antigravity DPI-aware desktop vision, OS UI Automation element targeting, m
   - **Artificial AI mouse pointer & animated click ripples** show exactly where the agent is pointing and clicking (excluded from screenshots automatically so agent vision stays clean).
 - **Non-Intrusive Background Mode & Anti-Interference Safeguards**:
   - **Background UIA-first**: On Windows, `click_element(method="auto")` and `set_element_value` prefer native UI Automation patterns (`Invoke`, `Toggle`, `SelectionItem`, `Value`) that act on native apps **without moving your real mouse cursor or stealing focus**.
-  - **Cursor restoration & human mouse yield**: When physical pointer input is needed, your real cursor position is saved and restored immediately afterward, and actions automatically yield if you are actively moving your mouse (`USER_ACTIVE`).
-  - **Window-switch protection**: Window-scoped clicks abort with `WINDOW_FOCUS_CHANGED` if you opened or switched to another app, preventing accidental clicks in the wrong application.
+  - **Cursor restoration & human input yield**: When physical pointer or keyboard input is needed, your real cursor position is saved and restored immediately afterward, and both mouse and keyboard actions automatically yield if you are actively using your mouse or keyboard (`USER_ACTIVE`).
+  - **Window-switch protection**: Window-scoped pointer actions (`click`, `drag`, `scroll`, `move_mouse`, `mouse_button`) and active typing (`type_text`) abort with `WINDOW_FOCUS_CHANGED` if you opened or switched to another app, preventing accidental input in the wrong application.
   - *(OS note: Windows has a single hardware cursor and foreground input focus per desktop session. UIA-first + cursor restoration + focus guards eliminate most interference; for 100% independent raw-mouse automation in arbitrary non-UIA apps while you work simultaneously, run the target workload inside Windows Sandbox or a VM.)*
 - **Built-In Safety Guardrails**:
   - **Top-left corner fail-safe**: Move the cursor to the top-left corner of the virtual desktop to immediately abort all automated input (`FAILSAFE_TRIGGERED`).
-  - **Protected app guard**: Blocks input into password managers and OS credential dialogs by default unless the user explicitly confirms.
+  - **Protected app guard**: Blocks mutating input targeting password managers and OS credential dialogs — whether in the foreground, targeted via background UIA (`click_element`, `set_element_value`), focused/managed/launched directly, or sitting side-by-side under target coordinates — unless the user explicitly confirms.
   - **Read-only mode**: Set `COMPUTER_USE_READ_ONLY=true` to allow screen and UI inspection while blocking all input mutations.
   - **Privacy-preserving audit log**: Records tool activity in `${PLUGIN_DATA}/audit.jsonl` while redacting typed text and clipboard contents.
   - **Zero `npm install` required**: The MCP server uses pure Node.js 18+ built-ins; on Windows, its Python worker automatically resolves cached isolated dependencies (`mss`, `pillow`, `uiautomation`, `pynput`, `pyperclip`, `psutil`) via `uv` or `${PLUGIN_DATA}/venv`.
@@ -84,8 +84,8 @@ Configure guardrails via environment variables in `mcp_config.json` or your shel
 | `COMPUTER_USE_OVERLAY` | `true` | (Windows) Show glowing monitor border, top Stop/Resume pill, artificial AI pointer, and click ripples. |
 | `COMPUTER_USE_BACKGROUND_FIRST` | `true` | (Windows) Prefer background UIA patterns on native controls before physical mouse clicks. |
 | `COMPUTER_USE_RESTORE_CURSOR` | `true` | (Windows) Restore your real physical cursor position after synthetic mouse clicks/drags/scrolls. |
-| `COMPUTER_USE_USER_YIELD_MS` | `1200` | (Windows) Yield physical mouse input while you are actively moving your mouse. |
-| `COMPUTER_USE_GUARD_WINDOW_SWITCH` | `true` | Abort window-scoped physical clicks (`WINDOW_FOCUS_CHANGED`) if you switched to a different app. |
+| `COMPUTER_USE_USER_YIELD_MS` | `1200` | (Windows) Yield synthetic mouse and keyboard input while you are actively moving your mouse or typing. |
+| `COMPUTER_USE_GUARD_WINDOW_SWITCH` | `true` | Abort window-scoped pointer actions and mid-flight typing (`WINDOW_FOCUS_CHANGED`) if you switched to a different app. |
 
 ## Installation
 

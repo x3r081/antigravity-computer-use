@@ -18,7 +18,7 @@ import { createBackend } from './backends/index.mjs';
 const SERVER_INSTRUCTIONS = [
   'Computer Use Desktop MCP server.',
   'Workflow: 1) Call list_windows or status to discover the desktop layout. 2) Prefer inspect_ui or screenshot(scope="active_window", annotate="ui") and act via click_element(ref="eN") / set_element_value(ref="eN") — on Windows, native UIA patterns execute in the background without stealing your mouse cursor or window focus, while showing the glowing AI cursor and click ripple on screen. 3) For custom canvases or non-UIA apps, click using coordinateSpace: "normalized" (0..1000), "screenshot", or "screen". 4) Always verify state after actions, and call overlay(action="hide") when finished with a desktop task.',
-  'Safety: Moving the mouse to the top-left corner (FAILSAFE_TRIGGERED) or clicking the top-bar Stop button (USER_STOPPED) immediately halts automation. Window-scoped clicks abort with WINDOW_FOCUS_CHANGED if the user switched to another app. Protected credential/password-manager windows are blocked unless explicitly confirmed.',
+  'Safety: Moving the mouse to the top-left corner (FAILSAFE_TRIGGERED) or clicking the top-bar Stop button (USER_STOPPED) immediately halts automation. Window-scoped pointer actions and active typing abort with WINDOW_FOCUS_CHANGED if the user switched to another app. Protected credential/password-manager windows are blocked across foreground, background UIA, window-management, launch, and under-pointer targets unless explicitly confirmed.',
 ].join(' ');
 
 export function createComputerUseServer(options = {}) {
@@ -44,12 +44,17 @@ export function createComputerUseServer(options = {}) {
 
   /**
    * Wrapper for mutating desktop input actions: enforces fail-safe, read-only mode,
-   * rate limit, protected-window guard, optional pacing delay, and audit logging.
+   * rate limit, window-switch guard, multi-target protected-window guard, optional
+   * pacing delay, and redacted audit logging.
    */
   async function runGuardedInput(toolName, args, fn, guardOpts = {}) {
     const started = Date.now();
     let foregroundWindow = null;
     try {
+      if (safety.readOnly) {
+        safety.assertInputAllowed({ tool: toolName });
+      }
+
       const [cursor, virtualBounds, fg] = await Promise.all([
         backend.getCursor().catch(() => null),
         getVirtualBounds(false).catch(() => null),
@@ -57,13 +62,20 @@ export function createComputerUseServer(options = {}) {
       ]);
       foregroundWindow = fg;
 
+      const resolvedGuard =
+        typeof guardOpts === 'function'
+          ? (await guardOpts({ cursor, virtualBounds, foregroundWindow })) || {}
+          : guardOpts || {};
+
       safety.assertInputAllowed({
         tool: toolName,
         cursor,
         virtualBounds,
         foregroundWindow,
-        expectedWindowHandle: args?.ignoreFocusChange ? null : (guardOpts.expectedWindowHandle ?? null),
-        expectedWindowTitle: guardOpts.expectedWindowTitle ?? null,
+        targetWindow: resolvedGuard.targetWindow ?? null,
+        targetWindows: resolvedGuard.targetWindows ?? [],
+        expectedWindowHandle: args?.ignoreFocusChange ? null : (resolvedGuard.expectedWindowHandle ?? null),
+        expectedWindowTitle: resolvedGuard.expectedWindowTitle ?? null,
         allowProtected: Boolean(args?.allowProtected),
       });
 
@@ -71,7 +83,12 @@ export function createComputerUseServer(options = {}) {
         await sleep(safety.actionDelayMs);
       }
 
-      const result = await fn({ cursor, virtualBounds, foregroundWindow });
+      const result = await fn({
+        cursor,
+        virtualBounds,
+        foregroundWindow,
+        guardContext: resolvedGuard.context ?? null,
+      });
 
       if (args?.settleMs && args.settleMs > 0) {
         await sleep(Math.min(5000, args.settleMs));
@@ -97,6 +114,108 @@ export function createComputerUseServer(options = {}) {
       });
       throw err;
     }
+  }
+
+  function needsProtectedTargetCheck(args) {
+    return !args?.allowProtected && safety.protectedApps.length > 0;
+  }
+
+  function getCaptureWindowGuard(args) {
+    const space = args?.coordinateSpace ?? 'screen';
+    if (space !== 'screenshot' && space !== 'normalized') return {};
+    const cap = captures.get(args?.captureId ?? null);
+    if (cap && (cap.scope === 'window' || cap.scope === 'active_window') && cap.windowHandle) {
+      return { expectedWindowHandle: cap.windowHandle, expectedWindowTitle: cap.windowTitle };
+    }
+    return {};
+  }
+
+  async function resolveWindowByHandle(hwnd, foregroundWindow) {
+    if (!hwnd) return null;
+    const needle = String(hwnd).toLowerCase();
+    if (foregroundWindow?.hwnd && String(foregroundWindow.hwnd).toLowerCase() === needle) {
+      return foregroundWindow;
+    }
+    if (typeof backend.describeWindow === 'function') {
+      const desc = await backend.describeWindow({ hwnd }).catch(() => null);
+      if (desc) return desc;
+    }
+    const res = await backend.listWindows({ query: '' }).catch(() => null);
+    if (res && Array.isArray(res.windows)) {
+      return res.windows.find((w) => w?.hwnd && String(w.hwnd).toLowerCase() === needle) || null;
+    }
+    return null;
+  }
+
+  async function resolveWindowForElement(el, foregroundWindow) {
+    if (!el) return null;
+    if (el.processName || el.windowTitle) {
+      return {
+        role: 'target UI element window',
+        hwnd: el.windowHandle ?? null,
+        title: el.windowTitle ?? '',
+        processName: el.processName ?? '',
+      };
+    }
+    if (el.windowHandle) {
+      const win = await resolveWindowByHandle(el.windowHandle, foregroundWindow);
+      if (win) {
+        return { ...win, role: 'target UI element window' };
+      }
+    }
+    return null;
+  }
+
+  async function resolveWindowAtPoint(x, y) {
+    if (typeof x !== 'number' || typeof y !== 'number' || !Number.isFinite(x) || !Number.isFinite(y)) {
+      return null;
+    }
+    const px = Math.round(x);
+    const py = Math.round(y);
+    if (typeof backend.getWindowAtPoint === 'function') {
+      const win = await backend.getWindowAtPoint({ x: px, y: py }).catch(() => null);
+      if (win) return { ...win, role: `window at (${px}, ${py})` };
+    }
+    const res = await backend.listWindows({ query: '' }).catch(() => null);
+    if (res && Array.isArray(res.windows)) {
+      const hit = res.windows.find((w) => {
+        if (!w || w.isMinimized || !w.bounds) return false;
+        const b = w.bounds;
+        return b.width > 0 && b.height > 0 && px >= b.x && px < b.x + b.width && py >= b.y && py < b.y + b.height;
+      });
+      if (hit) return { ...hit, role: `window at (${px}, ${py})` };
+    }
+    return null;
+  }
+
+  async function resolveFocusTargets(args, foregroundWindow) {
+    const targets = [];
+    if (args.titleContains || args.processName || args.hwnd) {
+      targets.push({
+        role: 'target window',
+        hwnd: args.hwnd ?? null,
+        title: args.titleContains ?? '',
+        processName: args.processName ?? '',
+      });
+    }
+    if (args.hwnd) {
+      const win = await resolveWindowByHandle(args.hwnd, foregroundWindow);
+      if (win) targets.push({ ...win, role: 'target window' });
+    } else if (args.titleContains || args.processName) {
+      const res = await backend.listWindows({ query: '' }).catch(() => null);
+      if (res && Array.isArray(res.windows)) {
+        const tq = String(args.titleContains || '').trim().toLowerCase();
+        const pq = String(args.processName || '').trim().toLowerCase();
+        const match = res.windows.find((w) => {
+          const tOk = !tq || String(w.title || '').toLowerCase().includes(tq);
+          const proc = String(w.processName || '').toLowerCase();
+          const pOk = !pq || proc === pq || proc.includes(pq);
+          return tOk && pOk;
+        });
+        if (match) targets.push({ ...match, role: 'target window' });
+      }
+    }
+    return targets;
   }
 
   async function runReadOnly(toolName, args, fn) {
@@ -241,11 +360,15 @@ export function createComputerUseServer(options = {}) {
             imageHeight: shot.imageHeight,
             windowHandle: shot.windowHandle ?? args.hwnd ?? null,
             windowTitle: shot.windowTitle ?? null,
+            processName: shot.processName ?? null,
             filePath,
           });
 
           if (Array.isArray(shot.elements) && shot.elements.length > 0) {
-            elements.replace(shot.elements, shot.windowHandle ?? args.hwnd ?? null);
+            elements.replace(shot.elements, shot.windowHandle ?? args.hwnd ?? null, {
+              windowTitle: shot.windowTitle ?? null,
+              processName: shot.processName ?? null,
+            });
           }
 
           const meta = {
@@ -324,7 +447,10 @@ export function createComputerUseServer(options = {}) {
             maxElements: args.maxElements ?? 100,
             query: args.query ?? '',
           });
-          elements.replace(result.elements || [], result.windowHandle ?? args.hwnd ?? null);
+          elements.replace(result.elements || [], result.windowHandle ?? args.hwnd ?? null, {
+            windowTitle: result.windowTitle ?? null,
+            processName: result.processName ?? null,
+          });
           return textResult({
             ok: true,
             windowHandle: result.windowHandle ?? null,
@@ -398,31 +524,38 @@ export function createComputerUseServer(options = {}) {
         },
         required: ['x', 'y'],
       },
-      handler: (args) => {
-        const space = args.coordinateSpace ?? 'screen';
-        const cap = (space === 'screenshot' || space === 'normalized') ? captures.get(args.captureId ?? null) : null;
-        const guardOpts = cap && (cap.scope === 'window' || cap.scope === 'active_window') && cap.windowHandle
-          ? { expectedWindowHandle: cap.windowHandle, expectedWindowTitle: cap.windowTitle }
-          : {};
-        return runGuardedInput('click', args, async ({ virtualBounds }) => {
-          const pt = resolvePoint({
-            x: args.x,
-            y: args.y,
-            coordinateSpace: space,
-            captureId: args.captureId ?? null,
-            captureRegistry: captures,
-            virtualBounds,
-          });
-          const res = await backend.click({
-            x: pt.x,
-            y: pt.y,
-            button: args.button ?? 'left',
-            clicks: args.clicks ?? 1,
-            modifiers: args.modifiers ?? [],
-          });
-          return { ...res, resolved: pt };
-        }, guardOpts);
-      },
+      handler: (args) =>
+        runGuardedInput(
+          'click',
+          args,
+          async ({ guardContext }) => {
+            const pt = guardContext.pt;
+            const res = await backend.click({
+              x: pt.x,
+              y: pt.y,
+              button: args.button ?? 'left',
+              clicks: args.clicks ?? 1,
+              modifiers: args.modifiers ?? [],
+            });
+            return { ...res, resolved: pt };
+          },
+          async ({ virtualBounds }) => {
+            const pt = resolvePoint({
+              x: args.x,
+              y: args.y,
+              coordinateSpace: args.coordinateSpace ?? 'screen',
+              captureId: args.captureId ?? null,
+              captureRegistry: captures,
+              virtualBounds,
+            });
+            const pointWin = needsProtectedTargetCheck(args) ? await resolveWindowAtPoint(pt.x, pt.y) : null;
+            return {
+              ...getCaptureWindowGuard(args),
+              targetWindows: pointWin ? [pointWin] : [],
+              context: { pt },
+            };
+          },
+        ),
     },
 
     {
@@ -441,7 +574,7 @@ export function createComputerUseServer(options = {}) {
             type: 'string',
             enum: ['auto', 'click', 'invoke'],
             default: 'auto',
-            description: '"auto" prefers physical click for buttons/inputs or native UIA invoke if requested; "click" always moves mouse and clicks; "invoke" uses UI Automation Invoke/Toggle/SelectionItem pattern directly.',
+            description: '"auto" prefers background native UIA Invoke/Toggle/SelectionItem patterns (when COMPUTER_USE_BACKGROUND_FIRST is enabled) and falls back to physical mouse click; "click" always moves mouse and clicks; "invoke" uses UI Automation Invoke/Toggle/SelectionItem pattern directly.',
           },
           button: {
             type: 'string',
@@ -465,37 +598,51 @@ export function createComputerUseServer(options = {}) {
         required: ['ref'],
       },
       handler: (args) =>
-        runGuardedInput('click_element', args, async () => {
-          const el = elements.get(args.ref);
-          if (!el) {
-            throw new Error(
-              `Unknown element ref "${args.ref}". Run inspect_ui or screenshot(annotate="ui") first to refresh refs.`,
-            );
-          }
-          const method = args.method ?? 'auto';
-          const button = args.button ?? 'left';
-          const clicks = args.clicks ?? 1;
-          const canBgInvoke =
-            safety.backgroundFirst &&
-            method !== 'click' &&
-            button === 'left' &&
-            clicks === 1 &&
-            Array.isArray(el.patterns) &&
-            el.patterns.some((p) => p === 'Invoke' || p === 'Toggle' || p === 'SelectionItem');
+        runGuardedInput(
+          'click_element',
+          args,
+          async ({ guardContext }) => {
+            const el = guardContext?.el ?? elements.get(args.ref);
+            if (!el) {
+              throw new Error(
+                `Unknown element ref "${args.ref}". Run inspect_ui or screenshot(annotate="ui") first to refresh refs.`,
+              );
+            }
+            const method = args.method ?? 'auto';
+            const button = args.button ?? 'left';
+            const clicks = args.clicks ?? 1;
+            const canBgInvoke =
+              safety.backgroundFirst &&
+              method !== 'click' &&
+              button === 'left' &&
+              clicks === 1 &&
+              Array.isArray(el.patterns) &&
+              el.patterns.some((p) => p === 'Invoke' || p === 'Toggle' || p === 'SelectionItem');
 
-          // Only bring the owning window to the foreground when a physical mouse click is needed.
-          // When background UIA invocation is available, leave the user's active window & cursor undisturbed!
-          if (!canBgInvoke && method !== 'invoke' && el.windowHandle) {
-            await backend.focusWindow({ hwnd: el.windowHandle }).catch(() => {});
-            await sleep(60);
-          }
-          return backend.clickElement({
-            element: el,
-            method,
-            button,
-            clicks,
-          });
-        }),
+            // Only bring the owning window to the foreground when a physical mouse click is needed.
+            // When background UIA invocation is available, leave the user's active window & cursor undisturbed!
+            if (!canBgInvoke && method !== 'invoke' && el.windowHandle) {
+              await backend.focusWindow({ hwnd: el.windowHandle }).catch(() => {});
+              await sleep(60);
+            }
+            return backend.clickElement({
+              element: el,
+              method,
+              button,
+              clicks,
+            });
+          },
+          async ({ foregroundWindow }) => {
+            const el = elements.get(args.ref);
+            const targetWin = el && needsProtectedTargetCheck(args)
+              ? await resolveWindowForElement(el, foregroundWindow)
+              : null;
+            return {
+              targetWindows: targetWin ? [targetWin] : [],
+              context: { el },
+            };
+          },
+        ),
     },
 
     {
@@ -542,26 +689,41 @@ export function createComputerUseServer(options = {}) {
         required: ['text'],
       },
       handler: (args) =>
-        runGuardedInput('type_text', args, async () => {
-          if (args.targetRef) {
+        runGuardedInput(
+          'type_text',
+          args,
+          async ({ guardContext }) => {
+            if (args.targetRef) {
+              const el = guardContext?.el ?? elements.get(args.targetRef);
+              if (!el) {
+                throw new Error(`Unknown targetRef "${args.targetRef}". Run inspect_ui first.`);
+              }
+              if (el.windowHandle) {
+                await backend.focusWindow({ hwnd: el.windowHandle }).catch(() => {});
+                await sleep(60);
+              }
+              await backend.clickElement({ element: el, method: 'click', button: 'left', clicks: 1 });
+              await sleep(80);
+            }
+            return backend.typeText({
+              text: args.text,
+              clearFirst: Boolean(args.clearFirst),
+              pressEnter: Boolean(args.pressEnter),
+              delayMs: args.delayMs ?? 0,
+            });
+          },
+          async ({ foregroundWindow }) => {
+            if (!args.targetRef) return {};
             const el = elements.get(args.targetRef);
-            if (!el) {
-              throw new Error(`Unknown targetRef "${args.targetRef}". Run inspect_ui first.`);
-            }
-            if (el.windowHandle) {
-              await backend.focusWindow({ hwnd: el.windowHandle }).catch(() => {});
-              await sleep(60);
-            }
-            await backend.clickElement({ element: el, method: 'click', button: 'left', clicks: 1 });
-            await sleep(80);
-          }
-          return backend.typeText({
-            text: args.text,
-            clearFirst: Boolean(args.clearFirst),
-            pressEnter: Boolean(args.pressEnter),
-            delayMs: args.delayMs ?? 0,
-          });
-        }),
+            const targetWin = el && needsProtectedTargetCheck(args)
+              ? await resolveWindowForElement(el, foregroundWindow)
+              : null;
+            return {
+              targetWindows: targetWin ? [targetWin] : [],
+              context: { el },
+            };
+          },
+        ),
     },
 
     {
@@ -677,16 +839,25 @@ export function createComputerUseServer(options = {}) {
         },
       },
       handler: (args) =>
-        runGuardedInput('focus_window', args, async () => {
-          if (!args.hwnd && !args.titleContains && !args.processName) {
-            throw new Error('Provide at least one of hwnd, titleContains, or processName.');
-          }
-          return backend.focusWindow({
-            hwnd: args.hwnd ?? null,
-            titleContains: args.titleContains ?? null,
-            processName: args.processName ?? null,
-          });
-        }),
+        runGuardedInput(
+          'focus_window',
+          args,
+          async () => {
+            if (!args.hwnd && !args.titleContains && !args.processName) {
+              throw new Error('Provide at least one of hwnd, titleContains, or processName.');
+            }
+            return backend.focusWindow({
+              hwnd: args.hwnd ?? null,
+              titleContains: args.titleContains ?? null,
+              processName: args.processName ?? null,
+            });
+          },
+          async ({ foregroundWindow }) => {
+            if (!needsProtectedTargetCheck(args)) return {};
+            const targets = await resolveFocusTargets(args, foregroundWindow);
+            return { targetWindows: targets };
+          },
+        ),
     },
 
     {
@@ -711,16 +882,25 @@ export function createComputerUseServer(options = {}) {
         required: ['action'],
       },
       handler: (args) =>
-        runGuardedInput('manage_window', args, async () => {
-          return backend.manageWindow({
-            hwnd: args.hwnd ?? null,
-            action: args.action,
-            x: args.x,
-            y: args.y,
-            width: args.width,
-            height: args.height,
-          });
-        }),
+        runGuardedInput(
+          'manage_window',
+          args,
+          async () => {
+            return backend.manageWindow({
+              hwnd: args.hwnd ?? null,
+              action: args.action,
+              x: args.x,
+              y: args.y,
+              width: args.width,
+              height: args.height,
+            });
+          },
+          async ({ foregroundWindow }) => {
+            if (!args.hwnd || !needsProtectedTargetCheck(args)) return {};
+            const targetWin = await resolveWindowByHandle(args.hwnd, foregroundWindow);
+            return { targetWindows: targetWin ? [{ ...targetWin, role: 'target window' }] : [] };
+          },
+        ),
     },
 
     // =========================================================================
@@ -743,22 +923,36 @@ export function createComputerUseServer(options = {}) {
           captureId: { type: 'string' },
           durationMs: { type: 'integer', minimum: 0, maximum: 3000, default: 0 },
           allowProtected: { type: 'boolean', default: false },
+          ignoreFocusChange: { type: 'boolean', default: false },
         },
         required: ['x', 'y'],
       },
       handler: (args) =>
-        runGuardedInput('move_mouse', args, async ({ virtualBounds }) => {
-          const pt = resolvePoint({
-            x: args.x,
-            y: args.y,
-            coordinateSpace: args.coordinateSpace ?? 'screen',
-            captureId: args.captureId ?? null,
-            captureRegistry: captures,
-            virtualBounds,
-          });
-          const res = await backend.moveMouse({ x: pt.x, y: pt.y, durationMs: args.durationMs ?? 0 });
-          return { ...res, resolved: pt };
-        }),
+        runGuardedInput(
+          'move_mouse',
+          args,
+          async ({ guardContext }) => {
+            const pt = guardContext.pt;
+            const res = await backend.moveMouse({ x: pt.x, y: pt.y, durationMs: args.durationMs ?? 0 });
+            return { ...res, resolved: pt };
+          },
+          async ({ virtualBounds }) => {
+            const pt = resolvePoint({
+              x: args.x,
+              y: args.y,
+              coordinateSpace: args.coordinateSpace ?? 'screen',
+              captureId: args.captureId ?? null,
+              captureRegistry: captures,
+              virtualBounds,
+            });
+            const pointWin = needsProtectedTargetCheck(args) ? await resolveWindowAtPoint(pt.x, pt.y) : null;
+            return {
+              ...getCaptureWindowGuard(args),
+              targetWindows: pointWin ? [pointWin] : [],
+              context: { pt },
+            };
+          },
+        ),
     },
 
     {
@@ -783,37 +977,59 @@ export function createComputerUseServer(options = {}) {
           steps: { type: 'integer', minimum: 2, maximum: 60, default: 16 },
           settleMs: { type: 'integer', minimum: 0, maximum: 5000, default: 120 },
           allowProtected: { type: 'boolean', default: false },
+          ignoreFocusChange: { type: 'boolean', default: false },
         },
         required: ['startX', 'startY', 'endX', 'endY'],
       },
       handler: (args) =>
-        runGuardedInput('drag', args, async ({ virtualBounds }) => {
-          const start = resolvePoint({
-            x: args.startX,
-            y: args.startY,
-            coordinateSpace: args.coordinateSpace ?? 'screen',
-            captureId: args.captureId ?? null,
-            captureRegistry: captures,
-            virtualBounds,
-          });
-          const end = resolvePoint({
-            x: args.endX,
-            y: args.endY,
-            coordinateSpace: args.coordinateSpace ?? 'screen',
-            captureId: args.captureId ?? null,
-            captureRegistry: captures,
-            virtualBounds,
-          });
-          return backend.drag({
-            startX: start.x,
-            startY: start.y,
-            endX: end.x,
-            endY: end.y,
-            button: args.button ?? 'left',
-            durationMs: args.durationMs ?? 300,
-            steps: args.steps ?? 16,
-          });
-        }),
+        runGuardedInput(
+          'drag',
+          args,
+          async ({ guardContext }) => {
+            const { start, end } = guardContext;
+            return backend.drag({
+              startX: start.x,
+              startY: start.y,
+              endX: end.x,
+              endY: end.y,
+              button: args.button ?? 'left',
+              durationMs: args.durationMs ?? 300,
+              steps: args.steps ?? 16,
+            });
+          },
+          async ({ virtualBounds }) => {
+            const start = resolvePoint({
+              x: args.startX,
+              y: args.startY,
+              coordinateSpace: args.coordinateSpace ?? 'screen',
+              captureId: args.captureId ?? null,
+              captureRegistry: captures,
+              virtualBounds,
+            });
+            const end = resolvePoint({
+              x: args.endX,
+              y: args.endY,
+              coordinateSpace: args.coordinateSpace ?? 'screen',
+              captureId: args.captureId ?? null,
+              captureRegistry: captures,
+              virtualBounds,
+            });
+            const targetWindows = [];
+            if (needsProtectedTargetCheck(args)) {
+              const [startWin, endWin] = await Promise.all([
+                resolveWindowAtPoint(start.x, start.y),
+                start.x === end.x && start.y === end.y ? null : resolveWindowAtPoint(end.x, end.y),
+              ]);
+              if (startWin) targetWindows.push(startWin);
+              if (endWin) targetWindows.push(endWin);
+            }
+            return {
+              ...getCaptureWindowGuard(args),
+              targetWindows,
+              context: { start, end },
+            };
+          },
+        ),
     },
 
     {
@@ -844,28 +1060,45 @@ export function createComputerUseServer(options = {}) {
           captureId: { type: 'string' },
           settleMs: { type: 'integer', minimum: 0, maximum: 5000, default: 100 },
           allowProtected: { type: 'boolean', default: false },
+          ignoreFocusChange: { type: 'boolean', default: false },
         },
       },
       handler: (args) =>
-        runGuardedInput('scroll', args, async ({ virtualBounds }) => {
-          let pt = null;
-          if (args.x !== undefined && args.y !== undefined) {
-            pt = resolvePoint({
-              x: args.x,
-              y: args.y,
-              coordinateSpace: args.coordinateSpace ?? 'screen',
-              captureId: args.captureId ?? null,
-              captureRegistry: captures,
-              virtualBounds,
+        runGuardedInput(
+          'scroll',
+          args,
+          async ({ guardContext }) => {
+            const pt = guardContext?.pt ?? null;
+            return backend.scroll({
+              x: pt?.x,
+              y: pt?.y,
+              deltaY: args.deltaY ?? 0,
+              deltaX: args.deltaX ?? 0,
             });
-          }
-          return backend.scroll({
-            x: pt?.x,
-            y: pt?.y,
-            deltaY: args.deltaY ?? 0,
-            deltaX: args.deltaX ?? 0,
-          });
-        }),
+          },
+          async ({ cursor, virtualBounds }) => {
+            let pt = null;
+            const hasPoint = args.x !== undefined && args.y !== undefined;
+            if (hasPoint) {
+              pt = resolvePoint({
+                x: args.x,
+                y: args.y,
+                coordinateSpace: args.coordinateSpace ?? 'screen',
+                captureId: args.captureId ?? null,
+                captureRegistry: captures,
+                virtualBounds,
+              });
+            }
+            const checkPt = pt ?? cursor;
+            const pointWin =
+              checkPt && needsProtectedTargetCheck(args) ? await resolveWindowAtPoint(checkPt.x, checkPt.y) : null;
+            return {
+              ...(hasPoint ? getCaptureWindowGuard(args) : {}),
+              targetWindows: pointWin ? [pointWin] : [],
+              context: { pt },
+            };
+          },
+        ),
     },
 
     {
@@ -882,13 +1115,26 @@ export function createComputerUseServer(options = {}) {
           coordinateSpace: { type: 'string', enum: ['screen', 'screenshot', 'normalized'], default: 'screen' },
           captureId: { type: 'string' },
           allowProtected: { type: 'boolean', default: false },
+          ignoreFocusChange: { type: 'boolean', default: false },
         },
         required: ['action'],
       },
       handler: (args) =>
-        runGuardedInput('mouse_button', args, async ({ cursor, virtualBounds }) => {
-          const pt =
-            args.x !== undefined && args.y !== undefined
+        runGuardedInput(
+          'mouse_button',
+          args,
+          async ({ guardContext }) => {
+            const pt = guardContext.pt;
+            return backend.mouseButton({
+              x: pt.x,
+              y: pt.y,
+              button: args.button ?? 'left',
+              action: args.action,
+            });
+          },
+          async ({ cursor, virtualBounds }) => {
+            const hasPoint = args.x !== undefined && args.y !== undefined;
+            const pt = hasPoint
               ? resolvePoint({
                   x: args.x,
                   y: args.y,
@@ -898,13 +1144,14 @@ export function createComputerUseServer(options = {}) {
                   virtualBounds,
                 })
               : cursor || { x: 0, y: 0 };
-          return backend.mouseButton({
-            x: pt.x,
-            y: pt.y,
-            button: args.button ?? 'left',
-            action: args.action,
-          });
-        }),
+            const pointWin = needsProtectedTargetCheck(args) ? await resolveWindowAtPoint(pt.x, pt.y) : null;
+            return {
+              ...(hasPoint ? getCaptureWindowGuard(args) : {}),
+              targetWindows: pointWin ? [pointWin] : [],
+              context: { pt },
+            };
+          },
+        ),
     },
 
     {
@@ -925,18 +1172,32 @@ export function createComputerUseServer(options = {}) {
         required: ['ref', 'value'],
       },
       handler: (args) =>
-        runGuardedInput('set_element_value', args, async () => {
-          const el = elements.get(args.ref);
-          if (!el) {
-            throw new Error(`Unknown element ref "${args.ref}". Run inspect_ui first.`);
-          }
-          return backend.setElementValue({
-            element: el,
-            value: args.value,
-            clearFirst: args.clearFirst !== false,
-            pressEnter: Boolean(args.pressEnter),
-          });
-        }),
+        runGuardedInput(
+          'set_element_value',
+          args,
+          async ({ guardContext }) => {
+            const el = guardContext?.el ?? elements.get(args.ref);
+            if (!el) {
+              throw new Error(`Unknown element ref "${args.ref}". Run inspect_ui first.`);
+            }
+            return backend.setElementValue({
+              element: el,
+              value: args.value,
+              clearFirst: args.clearFirst !== false,
+              pressEnter: Boolean(args.pressEnter),
+            });
+          },
+          async ({ foregroundWindow }) => {
+            const el = elements.get(args.ref);
+            const targetWin = el && needsProtectedTargetCheck(args)
+              ? await resolveWindowForElement(el, foregroundWindow)
+              : null;
+            return {
+              targetWindows: targetWin ? [targetWin] : [],
+              context: { el },
+            };
+          },
+        ),
     },
 
     {
@@ -1002,16 +1263,23 @@ export function createComputerUseServer(options = {}) {
         required: ['target'],
       },
       handler: (args) =>
-        runGuardedInput('launch_app', args, async () => {
-          const res = await backend.launchApp({
-            target: args.target,
-            args: args.args ?? [],
-          });
-          if (args.waitMs > 0) {
-            await sleep(Math.min(10000, args.waitMs));
-          }
-          return res;
-        }),
+        runGuardedInput(
+          'launch_app',
+          args,
+          async () => {
+            const res = await backend.launchApp({
+              target: args.target,
+              args: args.args ?? [],
+            });
+            if (args.waitMs > 0) {
+              await sleep(Math.min(10000, args.waitMs));
+            }
+            return res;
+          },
+          {
+            targetWindows: args?.target ? [{ role: 'launch target', target: args.target }] : [],
+          },
+        ),
     },
 
     {
@@ -1102,7 +1370,7 @@ export function createComputerUseServer(options = {}) {
 
   const server = new McpStdioServer({
     name: 'computer-use-desktop',
-    version: '1.0.0',
+    version: '1.0.1',
     instructions: SERVER_INSTRUCTIONS,
     tools,
     onClose: async () => {

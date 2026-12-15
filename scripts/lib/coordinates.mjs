@@ -33,6 +33,7 @@ export class CaptureRegistry {
       scaleY,
       windowHandle: meta.windowHandle ?? null,
       windowTitle: meta.windowTitle ?? null,
+      processName: meta.processName ?? null,
       filePath: meta.filePath ?? null,
     };
 
@@ -64,20 +65,28 @@ export class ElementRegistry {
   constructor() {
     this.elements = new Map();
     this.windowHandle = null;
+    this.windowTitle = null;
+    this.processName = null;
     this.capturedAt = null;
   }
 
-  replace(elements, windowHandle = null) {
+  replace(elements, windowHandle = null, windowMeta = null) {
+    const winTitle = windowMeta?.windowTitle ?? null;
+    const procName = windowMeta?.processName ?? null;
     this.elements.clear();
     for (const el of elements) {
       if (el && el.ref) {
         this.elements.set(el.ref, {
           ...el,
           ...(windowHandle && !el.windowHandle ? { windowHandle } : {}),
+          ...(winTitle && !el.windowTitle ? { windowTitle: winTitle } : {}),
+          ...(procName && !el.processName ? { processName: procName } : {}),
         });
       }
     }
     this.windowHandle = windowHandle;
+    this.windowTitle = winTitle;
+    this.processName = procName;
     this.capturedAt = new Date().toISOString();
   }
 

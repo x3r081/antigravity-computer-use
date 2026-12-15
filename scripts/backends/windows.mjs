@@ -180,7 +180,7 @@ export class WindowsBackend {
               else {
                 const rawMsg = msg.error || 'Windows worker error';
                 const err = new Error(rawMsg);
-                const codeMatch = rawMsg.match(/^(USER_STOPPED|USER_ACTIVE):/);
+                const codeMatch = rawMsg.match(/^(USER_STOPPED|USER_ACTIVE|WINDOW_FOCUS_CHANGED):/);
                 if (codeMatch) err.code = codeMatch[1];
                 waiter.reject(err);
               }
@@ -271,6 +271,14 @@ export class WindowsBackend {
     return this.#call('get_foreground_window');
   }
 
+  async describeWindow({ hwnd }) {
+    return this.#call('describe_window', { hwnd });
+  }
+
+  async getWindowAtPoint({ x, y }) {
+    return this.#call('window_at_point', { x, y });
+  }
+
   async listWindows({ query = '' } = {}) {
     return this.#call('list_windows', { query });
   }
@@ -299,6 +307,7 @@ export class WindowsBackend {
       imageHeight: raw.imageHeight,
       windowTitle: raw.windowTitle,
       windowHandle: raw.windowHandle,
+      processName: raw.processName ?? null,
       cursor: raw.cursor,
       elements: raw.elements || [],
     };

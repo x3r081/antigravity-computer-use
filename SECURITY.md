@@ -11,7 +11,7 @@ Desktop automation grants an AI agent visual observation and synthetic input cap
 2. **Physical Fail-Safe Kill Switch**:
    - Enabled by default (`COMPUTER_USE_FAILSAFE=true`). Moving the cursor to the top-left corner of the virtual desktop immediately aborts all input tools with `FAILSAFE_TRIGGERED`.
 3. **Protected Application Guard**:
-   - By default, input tools refuse to send clicks or keystrokes when a known password manager or OS credential prompt (`consent`, `credentialuibroker`, `1password`, `bitwarden`, `keepass`, `keepassxc`, `lastpass`, `dashlane`, `enpass`, `keychain access`, `securityagent`) is in the foreground, unless the user explicitly approves `allowProtected: true`.
+   - By default, mutating tools refuse to interact with known password managers or OS credential prompts (`consent`, `credentialuibroker`, `1password`, `bitwarden`, `keepass`, `keepassxc`, `lastpass`, `dashlane`, `enpass`, `keychain access`, `securityagent`) across **all** target surfaces — the foreground window, non-foreground UIA target elements (`click_element`, `set_element_value`, `type_text(targetRef=...)`), window management targets (`focus_window`, `manage_window`), side-by-side visible windows under target pointer coordinates (`click`, `drag`, `scroll`, `move_mouse`, `mouse_button`), and `launch_app` targets — unless the user explicitly approves `allowProtected: true`.
 4. **Password Field Masking**:
    - During Windows UI Automation traversal (`inspect_ui`), controls with `IsPassword = true` are never read and are always reported as `"<password>"`.
 5. **Privacy-Safe Local Storage**:

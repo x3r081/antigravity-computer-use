@@ -18,8 +18,8 @@ All safety guardrails run inside the local MCP server and can be configured via 
 | `COMPUTER_USE_OVERLAY_EXCLUDE_CAPTURE` | `true` | (Windows) Excludes the overlay HUD from screenshots via `WDA_EXCLUDEFROMCAPTURE` so agent vision stays unobstructed. |
 | `COMPUTER_USE_BACKGROUND_FIRST` | `true` | (Windows) Prefers background UI Automation (`Toggle`/`SelectionItem`/`Invoke`/`Value`) in `click_element(method="auto")` so your real mouse and window focus stay undisturbed on native apps. |
 | `COMPUTER_USE_RESTORE_CURSOR` | `true` | (Windows) Saves and restores your real physical cursor position immediately after synthetic clicks/drags/scrolls while keeping the artificial AI pointer visible at the target. |
-| `COMPUTER_USE_USER_YIELD_MS` | `1200` | (Windows) Yields/pauses physical mouse actions if you moved your physical mouse within the last N milliseconds (`0` disables). |
-| `COMPUTER_USE_GUARD_WINDOW_SWITCH` | `true` | Aborts window-scoped physical clicks with `WINDOW_FOCUS_CHANGED` if you brought a different application to the foreground. |
+| `COMPUTER_USE_USER_YIELD_MS` | `1200` | (Windows) Yields/pauses synthetic mouse and keyboard input if you moved your mouse or typed within the last N milliseconds (`0` disables). |
+| `COMPUTER_USE_GUARD_WINDOW_SWITCH` | `true` | Aborts window-scoped pointer actions and mid-flight typing with `WINDOW_FOCUS_CHANGED` if you brought a different application to the foreground. |
 
 ## Platform-Specific Troubleshooting
 
