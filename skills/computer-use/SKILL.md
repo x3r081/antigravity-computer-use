@@ -56,6 +56,7 @@ Minimize LLM round-trips so desktop automation feels immediate and fluid:
 ### 4. Guide visually, verify milestones & hide overlay when done
 
 - Use `annotate_screen` to draw temporary highlight boxes, callout arrows, or labels directly on the user's screen (by `ref` or coordinates) when guiding them through manual steps or pointing out UI elements.
+- For hands-free real-time spoken desktop control with continuous live video (when `GEMINI_API_KEY` is configured), use `live_session(action="start")` (or `action="dry_run"` to verify setup without an API key) and `live_session(action="stop")` when done.
 - Use `wait(windowTitleContains="...", ms=5000)` (standalone or inside `batch`) when launching apps or waiting for a slow dialog to appear.
 - When the desktop task is complete, call `overlay(action="hide")` so the glowing screen border, annotations, and AI pointer disappear cleanly.
 

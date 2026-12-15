@@ -8,6 +8,10 @@ Give Antigravity DPI-aware desktop vision, OS UI Automation element targeting, m
 - **Semantic UI Automation (`inspect_ui`, `click_element`, `set_element_value`)**: Traverse native window controls with short ref IDs (`e1`, `e2`, ...), exact bounding boxes, supported patterns (`Invoke`, `Value`, `Toggle`, `SelectionItem`), and automatic password-field masking (`<password>`).
 - **Three Coordinate Spaces**: Every pointer action supports `"screen"` (physical virtual-desktop pixels), `"screenshot"` (pixel coordinates inside the latest or referenced `captureId`), and `"normalized"` (`0..1000` relative coordinates) — eliminating DPI and multi-monitor offset errors.
 - **Reliable Input & Window Control**: Hardware-level mouse clicking, double/triple clicks, smooth drags, vertical/horizontal scrolling, Unicode keyboard typing (works across international keyboard layouts), key chords (`ctrl+shift+p`, `win+r`, `alt+tab`), window focus/resize/minimize/maximize/close, clipboard read/write, and app launching.
+- **Real-Time Voice + Live Video Mode (`live_session` / `scripts/live-cli.mjs`)**:
+  - Powered by **Gemini 4 Live (`gemini-4-live`, Live API `v1beta`)** over bidirectional WebSockets — speak naturally while the agent continuously watches an adaptive frame-diffed live desktop video stream (up to 1 FPS, zero disk retention) and executes `NON_BLOCKING` UIA/mouse/keyboard/annotation tools in real time.
+  - Supports instant spoken barge-in interruption (flushes queued audio immediately), sliding-window context compression for unlimited sessions, transparent `GoAway` session resumption, and a floating Live HUD bar with **Mic On/Off**, **Stop**, **End**, and **`Ctrl+Alt+Esc`** emergency kill switch.
+  - Routes every tool call directly through our cross-platform MCP tools and `SafetyManager` (fail-safe corner, multi-target protected-app guard, read-only mode, rate limiting, and redacted audit logging — works on Windows, macOS, and Linux!). Requires `GEMINI_API_KEY` in your environment (headphones recommended to avoid speaker echo).
 - **Low-Latency Turbo Execution (`batch` + `observeAfter` + Single-IPC Preflight)**:
   - **Compound `batch` tool**: Execute 1–15 ordered desktop actions in a **single LLM turn** with per-step safety enforcement and instant halt on the first error — slashing multi-step round-trip latency by 3×–5×.
   - **Inline post-action observation (`observeAfter`)**: Pass `observeAfter: "screenshot"`, `"screenshot_ui"`, or `"ui"` directly on `batch`, `click`, `click_element`, `type_text`, `press_keys`, or `set_element_value` to receive the updated JPEG frame or refreshed UIA refs in the same tool response.
@@ -40,7 +44,7 @@ Give Antigravity DPI-aware desktop vision, OS UI Automation element targeting, m
 
 | Component | Name / Path | Purpose |
 | --- | --- | --- |
-| **MCP Server** | `computer-use_desktop` (`mcp_config.json`) | Local stdio MCP server exposing 23 desktop tools (7 core tools loaded eagerly; 16 secondary tools loaded lazily). |
+| **MCP Server** | `computer-use_desktop` (`mcp_config.json`) | Local stdio MCP server exposing 24 desktop tools (7 core tools loaded eagerly; 17 secondary tools loaded lazily). |
 | **Skill** | `/computer-use` (`skills/computer-use/SKILL.md`) | Teaches the *Orient → Inspect → Act → Verify* loop, coordinate spaces, shortcuts, and troubleshooting. |
 | **Custom Agent** | `desktop-operator` (`agents/desktop-operator.md`) | Dedicated primary/subagent persona for multi-step native desktop GUI tasks. |
 | **Rules** | `rules/AGENTS.md` | Always-on safety guardrails while the plugin is enabled. |
@@ -72,6 +76,7 @@ Give Antigravity DPI-aware desktop vision, OS UI Automation element targeting, m
 - `wait` — Sleep or poll until a target window appears.
 - `overlay` — Inspect or control the on-screen active border, top Stop/Resume bar, and artificial AI mouse pointer (`status`, `show`, `hide`, `stop`, `resume`).
 - `annotate_screen` — Draw temporary click-through highlight boxes, callout arrows, or floating labels on the user's screen (by UI element `ref` or coordinates).
+- `live_session` — Launch, steer, mute/unmute, dry-run verify, or stop a real-time **Gemini 4 Live** voice + live-video desktop session (`status`, `start`, `send_text`, `mute`, `unmute`, `stop`, `dry_run`).
 
 ## Safety Configuration
 
@@ -92,6 +97,22 @@ Configure guardrails via environment variables in `mcp_config.json` or your shel
 | `COMPUTER_USE_RESTORE_CURSOR` | `true` | (Windows) Restore your real physical cursor position after synthetic mouse clicks/drags/scrolls. |
 | `COMPUTER_USE_USER_YIELD_MS` | `1200` | (Windows) Yield synthetic mouse and keyboard input while you are actively moving your mouse or typing. |
 | `COMPUTER_USE_GUARD_WINDOW_SWITCH` | `true` | Abort window-scoped pointer actions and mid-flight typing (`WINDOW_FOCUS_CHANGED`) if you switched to a different app. |
+| `GEMINI_API_KEY` | *(unset)* | Required only for optional Tier 2 **Live Mode** (`live_session` / `scripts/live-cli.mjs`) to stream voice & live video to `gemini-4-live`. Never passed as a tool parameter. |
+| `COMPUTER_USE_LIVE_MODEL` | `gemini-4-live` | Default Gemini Live model used by `live_session` and `scripts/live-cli.mjs`. |
+| `COMPUTER_USE_LIVE_VOICE` | *(default)* | Optional prebuilt Gemini 4 Live voice name (e.g. `Aoede`, `Kore`, `Puck`, `Charon`, `Fenrir`). |
+
+## Real-Time Voice + Live Video Mode (Quick Start)
+
+```bash
+# 1. Verify local audio devices, capture, SDK, and safety config (no API key needed)
+node scripts/live-cli.mjs --dry-run
+
+# 2. Launch real-time voice + live desktop video control (headphones recommended)
+export GEMINI_API_KEY="your-key"   # PowerShell: $env:GEMINI_API_KEY="your-key"
+node scripts/live-cli.mjs --voice Aoede
+```
+
+You can also start or control Live Mode directly inside Antigravity via the `live_session` MCP tool (`action: "start"`, `"status"`, `"send_text"`, `"mute"`, `"unmute"`, `"stop"`).
 
 ## Installation
 

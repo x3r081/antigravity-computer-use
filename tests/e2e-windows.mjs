@@ -504,6 +504,20 @@ async function main() {
     assert.equal(annClear.isError, false);
     console.log('[PASS] annotate_screen: draw by ref + clear succeeded cleanly');
 
+    // Verify Tier 2 Gemini 4 Live dry_run readiness through the MCP tool (SDK, config, 14 NON_BLOCKING tools, audio devices)
+    const liveDry = await client.callTool('live_session', {
+      action: 'dry_run',
+      voice: 'Aoede',
+      thinkingLevel: 'minimal',
+      proactiveVideo: true,
+    });
+    assert.equal(liveDry.isError, false, `live_session(dry_run) failed: ${JSON.stringify(liveDry.meta)}`);
+    assert.equal(liveDry.meta.ready.dryRun, true);
+    assert.equal(liveDry.meta.ready.model, 'gemini-4-live');
+    assert.equal(liveDry.meta.ready.toolCount, 14);
+    assert.ok(liveDry.meta.ready.audioDevices && typeof liveDry.meta.ready.audioDevices.inputCount === 'number');
+    console.log(`[PASS] live_session(dry_run): model=${liveDry.meta.ready.model}, tools=${liveDry.meta.ready.toolCount} NON_BLOCKING, audioIn=${liveDry.meta.ready.audioDevices.inputCount}, audioOut=${liveDry.meta.ready.audioDevices.outputCount}`);
+
     // Verify audit log privacy redaction (including batch step secrets!)
     const auditLog = fs.readFileSync(path.join(tmpDir, 'audit.jsonl'), 'utf8');
     assert.ok(!auditLog.includes(sampleText), 'Typed text leaked into audit.jsonl!');

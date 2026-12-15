@@ -13,6 +13,7 @@ import { pathToFileURL } from 'node:url';
 import { McpStdioServer, textResult } from './lib/mcp-protocol.mjs';
 import { CaptureRegistry, ElementRegistry, resolvePoint } from './lib/coordinates.mjs';
 import { SafetyManager } from './lib/safety.mjs';
+import { LiveSessionManager } from './lib/live-manager.mjs';
 import { createBackend } from './backends/index.mjs';
 
 const SERVER_INSTRUCTIONS = [
@@ -72,6 +73,22 @@ export function createComputerUseServer(options = {}) {
   const backend = options.backend || createBackend(options);
   const captures = new CaptureRegistry(16);
   const elements = new ElementRegistry();
+  let toolByName = new Map();
+  const liveManager =
+    options.liveManager ||
+    new LiveSessionManager({
+      env: process.env,
+      backend,
+      captures,
+      invokeTool: async (name, args) => {
+        const t = toolByName.get(name);
+        if (!t) {
+          throw new Error(`Unknown live desktop tool "${name}".`);
+        }
+        return t.handler(args || {});
+      },
+      onEvent: options.onLiveEvent || null,
+    });
 
   let cachedVirtualBounds = null;
   async function getVirtualBounds(refresh = false) {
@@ -1943,21 +1960,117 @@ export function createComputerUseServer(options = {}) {
           return textResult(res);
         }),
     },
+    {
+      name: 'live_session',
+      description:
+        'Start, inspect, steer, mute/unmute, or stop a real-time Gemini 4 Live voice + live-video desktop session (requires GEMINI_API_KEY in environment; use action="dry_run" to verify local audio/video setup without an API key). Streams continuous adaptive desktop video + bidirectional 16kHz/24kHz voice with NON_BLOCKING desktop tools, instant barge-in, Stop/Mic/End HUD bar, and Ctrl+Alt+Esc emergency kill switch.',
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      inputSchema: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['status', 'start', 'stop', 'send_text', 'mute', 'unmute', 'dry_run'],
+            default: 'status',
+            description: '"status" shows session state & recent transcripts; "start" launches real-time voice+video mode; "send_text" sends a text instruction into the live session; "mute"/"unmute" toggles mic; "stop" closes the session; "dry_run" validates local audio/video/SDK readiness without connecting.',
+          },
+          model: {
+            type: 'string',
+            default: 'gemini-4-live',
+            description: 'Gemini Live model ID (defaults to "gemini-4-live").',
+          },
+          voice: {
+            type: 'string',
+            description: 'Optional Gemini 4 Live prebuilt voice name (e.g. "Aoede", "Kore", "Puck", "Charon", "Fenrir").',
+          },
+          thinkingLevel: {
+            type: 'string',
+            enum: ['minimal', 'low', 'medium', 'high'],
+            default: 'minimal',
+            description: '"minimal" gives lowest latency; "low"/"medium"/"high" enables deeper background reasoning while speaking updates.',
+          },
+          proactiveVideo: {
+            type: 'boolean',
+            default: false,
+            description: 'When true, lets Gemini proactively speak when notable visual changes appear on screen.',
+          },
+          fps: {
+            type: 'number',
+            minimum: 0.2,
+            maximum: 1.0,
+            default: 1.0,
+            description: 'Maximum adaptive desktop video frame rate (0.2..1.0 FPS; static screens automatically skip redundant frames).',
+          },
+          displayIndex: {
+            type: 'integer',
+            minimum: 0,
+            default: 0,
+            description: 'Monitor index from list_displays to stream.',
+          },
+          enableAudio: {
+            type: 'boolean',
+            default: true,
+            description: 'Enable real-time microphone input and speaker playback (set false for text + live video mode).',
+          },
+          initialPrompt: {
+            type: 'string',
+            description: 'Optional initial instruction sent immediately once the Live session connects.',
+          },
+          text: {
+            type: 'string',
+            description: 'Text message to inject into the active Live session (used with action="send_text").',
+          },
+        },
+      },
+      handler: (args) =>
+        runReadOnly('live_session', args, async () => {
+          const act = String(args?.action || 'status').toLowerCase();
+          if (act === 'status') {
+            return textResult(liveManager.getStatus());
+          }
+          if (act === 'start' || act === 'dry_run') {
+            const res = await liveManager.start({
+              model: args.model,
+              voice: args.voice,
+              thinkingLevel: args.thinkingLevel,
+              proactiveVideo: Boolean(args.proactiveVideo),
+              fps: args.fps,
+              displayIndex: args.displayIndex,
+              enableAudio: args.enableAudio !== false,
+              initialPrompt: args.initialPrompt,
+              dryRun: act === 'dry_run',
+            });
+            return textResult(res);
+          }
+          if (act === 'stop') {
+            return textResult(await liveManager.stop());
+          }
+          if (act === 'send_text') {
+            if (!args.text) throw new Error('Provide "text" when using live_session(action="send_text").');
+            return textResult(liveManager.sendText(args.text));
+          }
+          if (act === 'mute' || act === 'unmute') {
+            return textResult(liveManager.setMuted(act === 'mute'));
+          }
+          throw new Error(`Unsupported live_session action: ${act}`);
+        }),
+    },
   ];
 
-  const toolByName = new Map(tools.map((t) => [t.name, t]));
+  toolByName = new Map(tools.map((t) => [t.name, t]));
 
   const server = new McpStdioServer({
     name: 'computer-use-desktop',
-    version: '1.1.0',
+    version: '1.2.0',
     instructions: SERVER_INSTRUCTIONS,
     tools,
     onClose: async () => {
+      await liveManager.close().catch(() => {});
       await backend.close();
     },
   });
 
-  return { server, backend, safety, captures, elements };
+  return { server, backend, safety, captures, elements, liveManager };
 }
 
 // Run directly when executed as the MCP stdio server entrypoint.

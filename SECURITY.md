@@ -15,10 +15,11 @@ Desktop automation grants an AI agent visual observation and synthetic input cap
    - By default, mutating tools refuse to interact with known password managers or OS credential prompts (`consent`, `credentialuibroker`, `1password`, `bitwarden`, `keepass`, `keepassxc`, `lastpass`, `dashlane`, `enpass`, `keychain access`, `securityagent`) across **all** target surfaces — the foreground window, non-foreground UIA target elements (`click_element`, `set_element_value`, `type_text(targetRef=...)`), window management targets (`focus_window`, `manage_window`), side-by-side visible windows under target pointer coordinates (`click`, `drag`, `scroll`, `move_mouse`, `mouse_button`), and `launch_app` targets — unless the user explicitly approves `allowProtected: true`.
 4. **Password Field Masking**:
    - During Windows UI Automation traversal (`inspect_ui`), controls with `IsPassword = true` are never read and are always reported as `"<password>"`.
-5. **Privacy-Safe Local Storage**:
+5. **Privacy-Safe Local Storage & Optional Live Mode Boundaries**:
    - Screenshots are stored only locally inside `${PLUGIN_DATA}/screenshots/` with automatic rotation (`COMPUTER_USE_MAX_SAVED_SCREENSHOTS=20`) and never written into project workspaces.
-   - Audit logs (`${PLUGIN_DATA}/audit.jsonl`) automatically redact `text`, `value`, `content`, `password`, and `secret` fields to `<redacted length=N>`.
-   - Zero network calls are ever made by the MCP server.
+   - Audit logs (`${PLUGIN_DATA}/audit.jsonl`) automatically redact `text`, `value`, `content`, `password`, `secret`, and `token` fields (recursively across objects and arrays) to `<redacted length=N>`.
+   - Standard MCP desktop tools make **zero network calls**.
+   - Optional **Live Mode** (`live_session` / `scripts/live-cli.mjs`) connects directly from your machine to Google's Gemini Live API (`gemini-4-live`) only when you explicitly start a session with `GEMINI_API_KEY` set in your local environment (never accepted as a tool argument). Raw desktop video frames and microphone audio stay strictly in transient RAM and are never written to disk; all Live Mode actions route directly through our `SafetyManager` (multi-target protected-app guard, top-left corner fail-safe, read-only mode, Stop button, and `Ctrl+Alt+Esc` hotkey).
 6. **Single-Toggle Disable & Read-Only Mode**:
    - Disable the plugin at any time in Antigravity (**Customizations → Installed**) to immediately disconnect the MCP server and stop desktop access.
    - Set `COMPUTER_USE_READ_ONLY=true` to allow visual/UI inspection while blocking every mutating action.

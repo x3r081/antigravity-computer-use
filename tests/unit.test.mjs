@@ -326,7 +326,7 @@ test('MCP stdio server handles initialize, ping, tools/list, eager config parity
 
     const list = await session.rpc('tools/list');
     const toolNames = new Set(list.result.tools.map((t) => t.name));
-    assert.equal(list.result.tools.length, 23);
+    assert.equal(list.result.tools.length, 24);
 
     // Every eager tool declared in mcp_config.json must exist on the server.
     const mcpCfg = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'mcp_config.json'), 'utf8'));
@@ -947,6 +947,107 @@ test('batch, inline observeAfter, single-IPC preflight, and annotate_screen work
     // 5. Verify batch secrets were redacted in audit.jsonl
     const audit = fs.readFileSync(path.join(tmpData, 'audit.jsonl'), 'utf8');
     assert.ok(!audit.includes('TOP_SECRET_BATCH_VALUE'), 'Batch secret leaked into audit.jsonl!');
+  } finally {
+    inp.end();
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});
+
+// =============================================================================
+// 9. Tier 2 Live Session MCP Tool Dispatch & Missing-Key Guard
+// =============================================================================
+test('live_session MCP tool manages lifecycle cleanly and enforces MISSING_API_KEY guard', async () => {
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'cu-live-tool-'));
+  const events = [];
+  let running = false;
+  let muted = false;
+
+  const mockLiveManager = {
+    getStatus() {
+      return { ok: true, running, state: running ? 'connected' : 'idle', muted, hasApiKey: true, recentEvents: events };
+    },
+    async start(opts) {
+      running = true;
+      events.push({ event: 'start', opts });
+      return { ...this.getStatus(), message: 'started' };
+    },
+    sendText(text) {
+      events.push({ event: 'send_text', text });
+      return { ok: true, sent: true, length: text.length };
+    },
+    setMuted(m) {
+      muted = m;
+      events.push({ event: 'mute', muted: m });
+      return { ok: true, muted: m };
+    },
+    async stop() {
+      running = false;
+      events.push({ event: 'stop' });
+      return { ok: true, stopped: true, wasRunning: true };
+    },
+    async close() {
+      running = false;
+    },
+  };
+
+  const mockBackend = { async close() {} };
+  const inp = new PassThrough();
+  const out = new PassThrough();
+  const safety = new SafetyManager({ PLUGIN_DATA: tmpData });
+  const { server } = createComputerUseServer({ backend: mockBackend, safety, liveManager: mockLiveManager });
+  server.start(inp, out);
+
+  let buf = '';
+  const waiters = new Map();
+  out.on('data', (chunk) => {
+    buf += chunk.toString('utf8');
+    let nl;
+    while ((nl = buf.indexOf('\n')) !== -1) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      const w = waiters.get(msg.id);
+      if (w) { waiters.delete(msg.id); w(msg); }
+    }
+  });
+  let seq = 1;
+  const call = async (name, args = {}) => {
+    const id = seq++;
+    const res = await new Promise((resolve) => {
+      waiters.set(id, resolve);
+      inp.write(`${JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } })}\n`);
+    });
+    assert.ok(!res.error);
+    return { isError: Boolean(res.result.isError), meta: JSON.parse(res.result.content[0].text) };
+  };
+
+  try {
+    assert.equal((await call('live_session', { action: 'status' })).meta.running, false);
+    const st = await call('live_session', { action: 'start', voice: 'Aoede', thinkingLevel: 'minimal' });
+    assert.equal(st.isError, false);
+    assert.equal(st.meta.running, true);
+    assert.equal((await call('live_session', { action: 'send_text', text: 'Open Notepad' })).meta.sent, true);
+    assert.equal((await call('live_session', { action: 'mute' })).meta.muted, true);
+    assert.equal((await call('live_session', { action: 'unmute' })).meta.muted, false);
+    assert.equal((await call('live_session', { action: 'stop' })).meta.stopped, true);
+    assert.equal((await call('live_session', { action: 'status' })).meta.running, false);
+
+    // Real LiveSessionManager rejects start cleanly with MISSING_API_KEY when no key is set in env
+    const { LiveSessionManager, AdaptiveFrameGate } = await import('../scripts/lib/live-manager.mjs');
+    const noKeyMgr = new LiveSessionManager({ env: {} });
+    assert.equal(noKeyMgr.getStatus().hasApiKey, false);
+    await assert.rejects(() => noKeyMgr.start({}), (e) => e.code === 'MISSING_API_KEY');
+
+    // AdaptiveFrameGate skips identical frames, sends on visual change, force, or heartbeat
+    const gate = new AdaptiveFrameGate({ heartbeatMs: 10000 });
+    const frameA = Buffer.from([1, 2, 3, 4]);
+    const frameB = Buffer.from([1, 2, 3, 5]);
+    assert.equal(gate.shouldSend(frameA, { now: 1000 }).send, true);
+    assert.equal(gate.shouldSend(frameA, { now: 2000 }).send, false);
+    assert.equal(gate.shouldSend(frameA, { force: true, now: 2500 }).send, true);
+    assert.equal(gate.shouldSend(frameA, { now: 13000 }).send, true);
+    assert.equal(gate.shouldSend(frameB, { now: 13500 }).send, true);
   } finally {
     inp.end();
     fs.rmSync(tmpData, { recursive: true, force: true });
