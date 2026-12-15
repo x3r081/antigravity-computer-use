@@ -272,6 +272,23 @@ const UI_ALIAS_GROUPS = [
   ['edit', 'redigera'],
   ['view', 'visa'],
   ['share', 'dela'],
+  // Office / Word Ribbon controls (English <-> Swedish)
+  ['font size', 'fontsize', 'teckenstorlek'],
+  ['font', 'teckensnitt'],
+  ['grow font', 'increase font size', 'öka teckenstorlek', 'fontsizeincreaseword'],
+  ['shrink font', 'decrease font size', 'minska teckenstorlek', 'fontsizedecreaseword'],
+  ['font color', 'teckenfärg', 'fontcolorpicker'],
+  ['bold', 'fet'],
+  ['italic', 'kursiv'],
+  ['underline', 'understruken'],
+  ['paste', 'klistra in'],
+  ['copy', 'kopiera'],
+  ['cut', 'klipp ut'],
+  ['home', 'start'],
+  ['insert', 'infoga'],
+  ['review', 'granska'],
+  ['find', 'search', 'sök'],
+  ['replace', 'ersätt'],
 ];
 
 const UI_ALIAS_LOOKUP = new Map();

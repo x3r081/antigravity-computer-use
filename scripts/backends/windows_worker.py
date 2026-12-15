@@ -21,6 +21,7 @@ Communicates with the parent Node.js MCP server over UTF-8 JSON-Lines stdio.
 
 import base64
 import ctypes
+import ctypes.wintypes as wt
 import io
 import json
 import os
@@ -382,12 +383,34 @@ def describe_window(hwnd_str: str = ""):
     return _describe_hwnd(hwnd, fg)
 
 
+_U32 = ctypes.windll.user32
+_DWM = ctypes.windll.dwmapi
+_U32.GetTopWindow.argtypes = [wt.HWND]
+_U32.GetTopWindow.restype = wt.HWND
+_U32.GetWindow.argtypes = [wt.HWND, wt.UINT]
+_U32.GetWindow.restype = wt.HWND
+_U32.IsWindowVisible.argtypes = [wt.HWND]
+_U32.IsWindowVisible.restype = wt.BOOL
+_U32.IsIconic.argtypes = [wt.HWND]
+_U32.IsIconic.restype = wt.BOOL
+_U32.GetWindowLongW.argtypes = [wt.HWND, ctypes.c_int]
+_U32.GetWindowLongW.restype = ctypes.c_long
+_U32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
+_U32.GetWindowRect.restype = wt.BOOL
+_U32.GetWindowTextLengthW.argtypes = [wt.HWND]
+_U32.GetWindowTextLengthW.restype = ctypes.c_int
+_U32.GetWindowTextW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
+_U32.GetWindowTextW.restype = ctypes.c_int
+_U32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+_U32.GetWindowThreadProcessId.restype = wt.DWORD
+
+
 def _is_click_through_window(hwnd_str: str) -> bool:
     try:
         hwnd = int(str(hwnd_str), 0)
         if not hwnd:
             return False
-        ex = int(ctypes.windll.user32.GetWindowLongW(hwnd, -20))
+        ex = int(_U32.GetWindowLongW(hwnd, -20))
         return bool(ex & 0x00000020)  # WS_EX_TRANSPARENT
     except Exception:
         return False
@@ -395,19 +418,45 @@ def _is_click_through_window(hwnd_str: str) -> bool:
 
 def window_at_point(x: int, y: int):
     px, py = int(x), int(y)
-    # Fast path (<1ms): front-to-back Z-order top-level window bounds hit-test via UIA root children.
-    # Avoids the ~200ms cross-process ControlFromPoint COM round-trip while skipping click-through
-    # transparent HUD overlays (e.g. NVIDIA GeForce Overlay).
+    fg = int(auto.GetForegroundWindow() or 0)
+    own_pids = {os.getpid()}
+    ov_pid = OVERLAY.overlay_pid()
+    if ov_pid:
+        own_pids.add(ov_pid)
+
+    # Ultra-fast pure Win32 Z-order hit-test (<0.5ms vs ~70-150ms COM UIA list_windows).
+    # Respects exact front-to-back Z-order while skipping minimized, invisible, cloaked,
+    # own-overlay, and WS_EX_TRANSPARENT click-through HUD windows (e.g. NVIDIA GeForce Overlay).
     try:
-        for w in list_windows("")["windows"]:
-            if w.get("isMinimized"):
-                continue
-            if _is_click_through_window(w.get("hwnd", "")):
-                continue
-            b = w.get("bounds") or {}
-            if b.get("width", 0) > 0 and b.get("height", 0) > 0:
-                if b["x"] <= px < b["x"] + b["width"] and b["y"] <= py < b["y"] + b["height"]:
-                    return w
+        hwnd = _U32.GetTopWindow(None)
+        rect = wt.RECT()
+        cloaked = ctypes.c_int()
+        pid = wt.DWORD()
+        steps = 0
+        while hwnd and steps < 512:
+            steps += 1
+            if _U32.IsWindowVisible(hwnd) and not _U32.IsIconic(hwnd):
+                ex = int(_U32.GetWindowLongW(hwnd, -20))
+                if not (ex & 0x00000020):  # not WS_EX_TRANSPARENT
+                    cloaked.value = 0
+                    try:
+                        _DWM.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked))
+                    except Exception:
+                        cloaked.value = 0
+                    if cloaked.value == 0 and _U32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                        w = rect.right - rect.left
+                        h = rect.bottom - rect.top
+                        if w > 10 and h > 10 and rect.left <= px < rect.right and rect.top <= py < rect.bottom:
+                            _U32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                            if int(pid.value) not in own_pids:
+                                tlen = _U32.GetWindowTextLengthW(hwnd)
+                                if tlen > 0:
+                                    buf = ctypes.create_unicode_buffer(tlen + 1)
+                                    _U32.GetWindowTextW(hwnd, buf, tlen + 1)
+                                    title = buf.value.strip()
+                                    if title and title.lower() not in ("program manager", "windows input experience"):
+                                        return _describe_hwnd(int(hwnd), fg)
+            hwnd = _U32.GetWindow(hwnd, 2)  # GW_HWNDNEXT
     except Exception:
         pass
 
@@ -750,12 +799,54 @@ def inspect_ui(
     }
 
 
+def _get_focused_control_brief() -> dict | None:
+    """Fast (~2ms) read of the currently keyboard-focused UIA control (never reads password values)."""
+    try:
+        fc = auto.GetFocusedControl()
+        if fc is None:
+            return None
+        ct = str(getattr(fc, "ControlTypeName", "") or "")
+        if ct.endswith("Control"):
+            ct = ct[:-7]
+        info = {
+            "name": str(getattr(fc, "Name", "") or "").strip()[:80],
+            "controlType": ct,
+        }
+        aid = str(getattr(fc, "AutomationId", "") or "").strip()[:60]
+        if aid:
+            info["automationId"] = aid
+        try:
+            br = fc.BoundingRectangle
+            if br and br.width() > 0 and br.height() > 0:
+                info["bounds"] = {"x": int(br.left), "y": int(br.top), "width": int(br.width()), "height": int(br.height())}
+        except Exception:
+            pass
+        return info
+    except Exception:
+        return None
+
+
+def _fast_fg_sig() -> tuple:
+    try:
+        hwnd = int(_U32.GetForegroundWindow() or 0)
+        if not hwnd:
+            return (None, "")
+        tlen = _U32.GetWindowTextLengthW(hwnd)
+        title = ""
+        if tlen > 0:
+            buf = ctypes.create_unicode_buffer(tlen + 1)
+            _U32.GetWindowTextW(hwnd, buf, tlen + 1)
+            title = buf.value.strip()
+        return (f"0x{hwnd:X}", title)
+    except Exception:
+        return (None, "")
+
+
 def _capture_validation_snapshot(region: dict | None = None) -> dict:
-    """Fast (~6ms) in-RAM downsampled RGB + foreground snapshot for before/after visual verification."""
-    fg = get_foreground_window()
-    fg_sig = (fg["hwnd"], fg["title"]) if fg else (None, "")
+    """Ultra-fast (~10ms) strided raw-BGRA pixel sample + foreground signature (zero PIL resize)."""
+    fg_sig = _fast_fg_sig()
     if not VERIFY_VISUAL:
-        return {"fg": fg_sig, "rgb": None, "size": (0, 0), "region": None, "disabled": True}
+        return {"fg": fg_sig, "samples": None, "count": 0, "region": None, "disabled": True}
     try:
         sct = _get_sct()
         virt = sct.monitors[0]
@@ -765,11 +856,14 @@ def _capture_validation_snapshot(region: dict | None = None) -> dict:
         target = None
         if region and region.get("width", 0) >= 8 and region.get("height", 0) >= 8:
             target = region
-        elif fg and fg.get("bounds") and fg["bounds"].get("width", 0) >= 32 and fg["bounds"].get("height", 0) >= 32:
-            target = fg["bounds"]
+        elif fg_sig[0]:
+            rect = wt.RECT()
+            hwnd = int(fg_sig[0], 16)
+            if _U32.GetWindowRect(hwnd, ctypes.byref(rect)) and (rect.right - rect.left) >= 32 and (rect.bottom - rect.top) >= 32:
+                target = {"x": rect.left, "y": rect.top, "width": rect.right - rect.left, "height": rect.bottom - rect.top}
 
         if not target:
-            return {"fg": fg_sig, "rgb": None, "size": (0, 0), "region": None}
+            return {"fg": fg_sig, "samples": None, "count": 0, "region": None}
 
         rx = int(target.get("x", target.get("left", 0)))
         ry = int(target.get("y", target.get("top", 0)))
@@ -780,23 +874,26 @@ def _capture_validation_snapshot(region: dict | None = None) -> dict:
         x2 = min(vx + vw, rx + rw)
         y2 = min(vy + vh, ry + rh)
         if x2 - x1 < 8 or y2 - y1 < 8:
-            return {"fg": fg_sig, "rgb": None, "size": (0, 0), "region": None}
+            return {"fg": fg_sig, "samples": None, "count": 0, "region": None}
 
         mon = {"left": x1, "top": y1, "width": x2 - x1, "height": y2 - y1}
         raw = sct.grab(mon)
-        img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
-        tw = min(160, max(16, img.width))
-        th = min(120, max(16, img.height))
-        if img.width != tw or img.height != th:
-            img = img.resize((tw, th), Image.Resampling.BILINEAR)
+        bgra = raw.bgra
+        n_px = max(1, len(bgra) // 4)
+        # Sample ~2,400 evenly spaced pixels directly from BGRA buffer in <0.2ms (C-level slice!)
+        px_stride = max(1, n_px // 2400)
+        byte_stride = px_stride * 4
+        b_ch = bgra[0::byte_stride]
+        g_ch = bgra[1::byte_stride]
+        r_ch = bgra[2::byte_stride]
         return {
             "fg": fg_sig,
-            "rgb": img.tobytes(),
-            "size": (tw, th),
+            "samples": (b_ch, g_ch, r_ch),
+            "count": len(b_ch),
             "region": {"x": x1, "y": y1, "width": x2 - x1, "height": y2 - y1},
         }
     except Exception:
-        return {"fg": fg_sig, "rgb": None, "size": (0, 0), "region": None}
+        return {"fg": fg_sig, "samples": None, "count": 0, "region": None}
 
 
 def _compare_validation_snapshots(before: dict, after: dict, action: str = "action", extra: dict | None = None) -> dict:
@@ -807,29 +904,40 @@ def _compare_validation_snapshots(before: dict, after: dict, action: str = "acti
         return out
 
     fg_changed = before.get("fg") != after.get("fg")
-    b1, b2 = before.get("rgb"), after.get("rgb")
-    if not b1 or not b2 or len(b1) != len(b2):
-        out = {
-            "checked": False,
-            "verified": fg_changed,
-            "visualChanged": fg_changed,
-            "foregroundChanged": fg_changed,
-            "changedPct": None,
-        }
-        if extra:
-            out.update(extra)
-        return out
 
-    w, h = before["size"]
-    im1 = Image.frombytes("RGB", (w, h), b1)
-    im2 = Image.frombytes("RGB", (w, h), b2)
-    diff = ImageChops.difference(im1, im2).convert("L")
-    hist = diff.histogram()
-    total = max(1, w * h)
-    # Ignore tiny <=10/255 intensity noise (caret blink / subpixel AA)
-    changed_px = int(sum(hist[11:]))
-    changed_pct = round((changed_px / total) * 100.0, 2)
-    visual_changed = bool(fg_changed or (changed_px >= 4 and changed_pct >= 0.04))
+    s1, s2 = before.get("samples"), after.get("samples")
+    if s1 and s2 and len(s1[0]) == len(s2[0]) and len(s1[0]) > 0:
+        b1, g1, r1 = s1
+        b2, g2, r2 = s2
+        total = len(b1)
+        changed_px = 0
+        for i in range(total):
+            if abs(b1[i] - b2[i]) > 10 or abs(g1[i] - g2[i]) > 10 or abs(r1[i] - r2[i]) > 10:
+                changed_px += 1
+        changed_pct = round((changed_px / total) * 100.0, 2)
+    else:
+        rgb1, rgb2 = before.get("rgb"), after.get("rgb")
+        if not rgb1 or not rgb2 or len(rgb1) != len(rgb2):
+            out = {
+                "checked": False,
+                "verified": fg_changed,
+                "visualChanged": fg_changed,
+                "foregroundChanged": fg_changed,
+                "changedPct": None,
+            }
+            if extra:
+                out.update(extra)
+            return out
+        w, h = before["size"]
+        im1 = Image.frombytes("RGB", (w, h), rgb1)
+        im2 = Image.frombytes("RGB", (w, h), rgb2)
+        diff = ImageChops.difference(im1, im2).convert("L")
+        hist = diff.histogram()
+        total = max(1, w * h)
+        changed_px = int(sum(hist[11:]))
+        changed_pct = round((changed_px / total) * 100.0, 2)
+
+    visual_changed = bool(fg_changed or (changed_px >= 2 and changed_pct >= 0.04))
 
     out = {
         "checked": True,
@@ -890,9 +998,13 @@ def click_element(ref_id: str = "", method: str = "auto", button: str = "left", 
     if ctrl is not None:
         try:
             el_name = (ctrl.Name or ref_id).strip()[:28]
+            el_ct = str(getattr(ctrl, "ControlTypeName", "") or "")
             br = ctrl.BoundingRectangle
             if br and br.width() > 0 and br.height() > 0:
-                cx = int(br.left + br.width() // 2)
+                if "ComboBox" in el_ct:
+                    cx = int(br.left + max(6, int(br.width() * 0.35)))
+                else:
+                    cx = int(br.left + br.width() // 2)
                 cy = int(br.top + br.height() // 2)
         except Exception:
             pass
@@ -913,8 +1025,8 @@ def click_element(ref_id: str = "", method: str = "auto", button: str = "left", 
         if invoked is not None:
             OVERLAY.set_status(f"Computer Use • Background UIA: {el_name}", "invoke")
             OVERLAY.show_click_ripple(cx, cy, "invoke", f"Computer Use • UIA: {el_name}")
-            if VERIFY_VISUAL and before_snap.get("rgb") is not None:
-                time.sleep(0.055)
+            if VERIFY_VISUAL and before_snap.get("samples") is not None:
+                time.sleep(0.03)
             after_snap = _capture_validation_snapshot(before_snap.get("region") or val_region)
             invoked["background"] = True
             invoked["x"] = cx
@@ -940,18 +1052,47 @@ def click_element(ref_id: str = "", method: str = "auto", button: str = "left", 
         raise
 
 
+def _is_focus_matching_target(fc: dict | None, target_name: str, target_aid: str, target_rect) -> bool:
+    if not fc:
+        return False
+    fn = (fc.get("name") or "").strip().lower()
+    fa = (fc.get("automationId") or "").strip().lower()
+    tn = (target_name or "").strip().lower()
+    ta = (target_aid or "").strip().lower()
+    if tn and fn and (fn == tn or tn in fn or fn in tn):
+        return True
+    if ta and fa and (fa == ta or ta in fa or fa in ta):
+        return True
+    fb = fc.get("bounds")
+    if fb and target_rect and target_rect.width() > 0 and target_rect.height() > 0:
+        fx = fb["x"] + fb["width"] / 2.0
+        fy = fb["y"] + fb["height"] / 2.0
+        if (target_rect.left - 14) <= fx <= (target_rect.right + 14) and (target_rect.top - 14) <= fy <= (target_rect.bottom + 14):
+            return True
+    return False
+
+
 def set_element_value(ref_id: str = "", value: str = "", clear_first: bool = True, press_enter: bool = False, fallback_x: int = 0, fallback_y: int = 0) -> dict:
     _ensure_overlay()
     _assert_not_user_stopped()
     ctrl = ELEMENT_CACHE.get(ref_id)
     cx, cy = int(fallback_x), int(fallback_y)
     el_name = ref_id
+    el_ct = ""
+    el_aid = ""
+    el_rect = None
     if ctrl is not None:
         try:
-            el_name = (ctrl.Name or ref_id).strip()[:28]
+            el_name = (ctrl.Name or ref_id).strip()[:48]
+            el_ct = str(getattr(ctrl, "ControlTypeName", "") or "")
+            el_aid = str(getattr(ctrl, "AutomationId", "") or "").strip()
             br = ctrl.BoundingRectangle
             if br and br.width() > 0 and br.height() > 0:
-                cx = int(br.left + br.width() // 2)
+                el_rect = br
+                if "ComboBox" in el_ct:
+                    cx = int(br.left + max(6, int(br.width() * 0.35)))
+                else:
+                    cx = int(br.left + br.width() // 2)
                 cy = int(br.top + br.height() // 2)
         except Exception:
             pass
@@ -988,11 +1129,43 @@ def set_element_value(ref_id: str = "", value: str = "", clear_first: bool = Tru
         except Exception:
             pass
 
-    click_element(ref_id=ref_id, method="click", button="left", clicks=1, fallback_x=cx, fallback_y=cy)
-    time.sleep(0.07)
-    res = type_text(text=value, clear_first=clear_first, press_enter=press_enter)
+    # Focus-verified click-and-type path: ensures keyboard focus ACTUALLY landed on the target
+    # control (e.g. Word's "Font Size" ComboBox) before typing, preventing accidental overwrites
+    # of selected document text!
+    click(cx, cy, button="left", clicks=1, action_label=f"Focusing {el_name}")
+    time.sleep(0.04)
+    fc = _get_focused_control_brief()
+    if ctrl is not None and fc is not None and not _is_focus_matching_target(fc, el_name, el_aid, el_rect):
+        try:
+            ctrl.SetFocus()
+            time.sleep(0.04)
+            fc = _get_focused_control_brief()
+        except Exception:
+            pass
+    if ctrl is not None and fc is not None and not _is_focus_matching_target(fc, el_name, el_aid, el_rect):
+        return {
+            "ok": False,
+            "error": "FOCUS_NOT_ACQUIRED",
+            "ref": ref_id,
+            "targetName": el_name,
+            "focusedControl": {"name": fc.get("name", ""), "controlType": fc.get("controlType", "")},
+            "message": (
+                f'Refused to type because keyboard focus landed on "{fc.get("name") or fc.get("controlType")}" '
+                f'instead of "{el_name}". This prevents accidentally overwriting selected text in the document.'
+            ),
+        }
+
+    # For Ribbon ComboBoxes (like Word Font Size), clicking selects the current number cleanly;
+    # avoid Ctrl+A bubbling to the document if the box doesn't handle Ctrl+A locally!
+    use_clear = clear_first and ("ComboBox" not in el_ct)
+    if "ComboBox" in el_ct and clear_first:
+        press_keys(["backspace"], 1, _skip_verify=True)
+        time.sleep(0.015)
+    res = type_text(text=value, clear_first=use_clear, press_enter=press_enter)
     res["ref"] = ref_id
     res["method"] = "click_and_type"
+    if fc:
+        res["focusedControl"] = {"name": fc.get("name", ""), "controlType": fc.get("controlType", "")}
     return res
 
 
@@ -1449,12 +1622,15 @@ def click(x: int, y: int, button: str = "left", clicks: int = 1, modifiers=None,
     finally:
         OVERLAY.mark_agent_input_end()
 
-    if VERIFY_VISUAL and before_snap.get("rgb") is not None:
-        time.sleep(0.055)
+    if VERIFY_VISUAL and before_snap.get("samples") is not None:
+        time.sleep(0.03)
     after_snap = _capture_validation_snapshot(before_snap.get("region") or val_region)
     extra = {}
     if win_under and fg_before:
         extra["targetWindowFocused"] = (win_under.get("hwnd") == fg_before.get("hwnd"))
+    fc = _get_focused_control_brief()
+    if fc:
+        extra["focusedControl"] = {"name": fc.get("name", ""), "controlType": fc.get("controlType", "")}
     verification = _compare_validation_snapshots(before_snap, after_snap, action="click", extra=extra)
     return {
         "ok": True,
@@ -1539,8 +1715,8 @@ def drag(start_x: int, start_y: int, end_x: int, end_y: int, button: str = "left
     finally:
         OVERLAY.mark_agent_input_end()
 
-    if VERIFY_VISUAL and before_snap.get("rgb") is not None:
-        time.sleep(0.065)
+    if VERIFY_VISUAL and before_snap.get("samples") is not None:
+        time.sleep(0.045)
     after_snap = _capture_validation_snapshot(before_snap.get("region") or drag_region)
     extra = {"targetWindowFocused": target_focused}
     if win_under and not target_focused:
@@ -1608,8 +1784,8 @@ def press_keys(keys, repeat: int = 1, _skip_verify: bool = False) -> dict:
         OVERLAY.mark_agent_input_end("keyboard")
     res = {"ok": True, "keys": list(keys), "repeat": count}
     if before_snap is not None:
-        if VERIFY_VISUAL and before_snap.get("rgb") is not None:
-            time.sleep(0.055)
+        if VERIFY_VISUAL and before_snap.get("samples") is not None:
+            time.sleep(0.03)
         after_snap = _capture_validation_snapshot(before_snap.get("region"))
         res["verification"] = _compare_validation_snapshots(before_snap, after_snap, action=f"press_keys({'+'.join(keys)})")
     return res
@@ -1672,8 +1848,8 @@ def type_text(text: str = "", clear_first: bool = False, press_enter: bool = Fal
     finally:
         OVERLAY.mark_agent_input_end("keyboard")
 
-    if VERIFY_VISUAL and before_snap.get("rgb") is not None:
-        time.sleep(0.055)
+    if VERIFY_VISUAL and before_snap.get("samples") is not None:
+        time.sleep(0.03)
     after_snap = _capture_validation_snapshot(before_snap.get("region"))
     return {
         "ok": True,

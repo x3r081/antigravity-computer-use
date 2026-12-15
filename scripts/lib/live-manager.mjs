@@ -265,7 +265,7 @@ export class LiveSessionManager {
         maxWidth: 1280,
         maxHeight: 720,
         format: 'jpeg',
-        quality: 74,
+        quality: 68,
         annotate: this.config?.showGrid === false ? 'none' : 'grid',
         drawCursor: false,
         lastClick: activeLastClick,
@@ -621,8 +621,9 @@ export class LiveSessionManager {
 
     // Capture & send the fresh post-action video frame BEFORE sending toolResponse so Gemini
     // actually sees the updated canvas/window pixels instead of guessing before the frame arrives!
+    // (windows_worker already performs a 30-45ms repaint settle inside each tool, so only 10ms needed here.)
     if (anyMutated) {
-      await new Promise((r) => setTimeout(r, 80));
+      await new Promise((r) => setTimeout(r, 10));
       if (this.isRunning()) {
         await this.#captureAndStreamFrame(true).catch(() => {});
       }

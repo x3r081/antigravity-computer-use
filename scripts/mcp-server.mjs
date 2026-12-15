@@ -921,6 +921,20 @@ export function createComputerUseServer(options = {}) {
             maximum: 3,
             default: 1,
           },
+          value: {
+            type: 'string',
+            description: 'Optional text/value to type into this named field after focus verification (e.g. name="Font Size", value="16", pressEnter=true). Refuses to type if keyboard focus did not land on the target control, preventing accidental overwrites.',
+          },
+          clearFirst: {
+            type: 'boolean',
+            default: true,
+            description: 'When value is set, clear existing field contents first (default true).',
+          },
+          pressEnter: {
+            type: 'boolean',
+            default: true,
+            description: 'When value is set, press Enter afterward to commit (default true).',
+          },
           settleMs: {
             type: 'integer',
             minimum: 0,
@@ -954,6 +968,27 @@ export function createComputerUseServer(options = {}) {
                 message: `No UI element matching "${args.name}" was found in "${ui.windowTitle || ui.processName}".`,
                 windowTitle: ui.windowTitle ?? '',
                 availableControls: available,
+              };
+            }
+            if (args.value !== undefined && args.value !== null) {
+              if (el.windowHandle) {
+                await backend.focusWindow({ hwnd: el.windowHandle }).catch(() => {});
+                await sleep(25);
+              }
+              const res = await backend.setElementValue({
+                element: el,
+                value: String(args.value),
+                clearFirst: args.clearFirst !== false,
+                pressEnter: args.pressEnter !== false,
+              });
+              return {
+                ...res,
+                matched: {
+                  ref: el.ref,
+                  name: el.name,
+                  controlType: el.controlType,
+                  center: el.center,
+                },
               };
             }
             const method = args.method ?? 'auto';
@@ -2420,7 +2455,7 @@ export function createComputerUseServer(options = {}) {
 
   const server = new McpStdioServer({
     name: 'computer-use-desktop',
-    version: '1.3.3',
+    version: '1.3.4',
     instructions: SERVER_INSTRUCTIONS,
     tools,
     resources,

@@ -1207,6 +1207,18 @@ test('findBestUiElement and click_by_name match localized buttons/filenames accu
   assert.equal(findBestUiElement(paintControls, 'Save')?.ref, 'p6');
   assert.equal(findBestUiElement(paintControls, 'Undo')?.ref, 'p7');
 
+  // Word Ribbon controls (both English & Swedish): "Font Size" / "Teckenstorlek"
+  const wordControls = [
+    { ref: 'w1', controlType: 'ComboBox', name: 'Teckensnitt', automationId: 'Font', enabled: true },
+    { ref: 'w2', controlType: 'ComboBox', name: 'Teckenstorlek', automationId: 'FontSize', enabled: true },
+    { ref: 'w3', controlType: 'Button', name: 'Öka teckenstorlek', automationId: 'FontSizeIncreaseWord', enabled: true },
+    { ref: 'w4', controlType: 'Button', name: 'Fet', enabled: true },
+  ];
+  assert.equal(findBestUiElement(wordControls, 'Font Size')?.ref, 'w2');
+  assert.equal(findBestUiElement(wordControls, 'Font')?.ref, 'w1');
+  assert.equal(findBestUiElement(wordControls, 'Grow Font')?.ref, 'w3');
+  assert.equal(findBestUiElement(wordControls, 'Bold')?.ref, 'w4');
+
   const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'cu-click-name-'));
   let activeWin = { hwnd: '0x10', processName: 'ApplicationFrameHost', title: 'Kalkylatorn' };
   const clicked = [];
@@ -1219,7 +1231,9 @@ test('findBestUiElement and click_by_name match localized buttons/filenames accu
     async inspectUi() {
       return { windowHandle: activeWin.hwnd, windowTitle: activeWin.title, processName: activeWin.processName, isElevated: false, elements: calcControls };
     },
+    async focusWindow() { return { ok: true }; },
     async clickElement(p) { clicked.push(p.element.ref); return { ok: true, ref: p.element.ref, method: 'uia_invoke' }; },
+    async setElementValue(p) { clicked.push(`set:${p.element.ref}=${p.value}:${p.pressEnter}`); return { ok: true, ref: p.element.ref, method: 'click_and_type' }; },
   };
 
   const inp = new PassThrough();
@@ -1258,6 +1272,12 @@ test('findBestUiElement and click_by_name match localized buttons/filenames accu
     assert.equal(r1.isError, false);
     assert.equal(r1.meta.matched.ref, 'e2');
     assert.deepEqual(clicked, ['e2']);
+
+    // click_by_name with value routes through focus-verified setElementValue
+    const rVal = await call('click_by_name', { name: '2', value: '16', pressEnter: true, settleMs: 0 });
+    assert.equal(rVal.isError, false);
+    assert.equal(rVal.meta.method, 'click_and_type');
+    assert.deepEqual(clicked, ['e2', 'set:e2=16:true']);
 
     const miss = await call('click_by_name', { name: 'Missing Button', settleMs: 0 });
     assert.equal(miss.meta.ok, false);
