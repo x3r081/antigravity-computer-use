@@ -10,6 +10,7 @@ import {
   normalizeTalkbackMode,
 } from './gemini-live-ws.mjs';
 import {
+  DEFAULT_WAKE_WORD,
   IntentGatekeeper,
   VoiceActivitySegmenter,
   computePcm16Rms,
@@ -170,6 +171,7 @@ export class LiveSessionManager {
     this.muted = false;
     this.talkbackMode = normalizeTalkbackMode(env.COMPUTER_USE_TALKBACK_MODE || 'full');
     this.listenMode = normalizeListenMode(env.COMPUTER_USE_LISTEN_MODE || 'always_on');
+    this.wakeWord = String(env.COMPUTER_USE_WAKE_WORD ?? DEFAULT_WAKE_WORD).trim();
     this.gatekeeper = null;
     this.vad = null;
     this.gateQueue = Promise.resolve();
@@ -219,6 +221,7 @@ export class LiveSessionManager {
       muted: this.muted,
       talkbackMode: this.talkbackMode,
       listenMode: this.listenMode,
+      wakeWord: this.wakeWord,
       cloudConnected: Boolean(this.socket?.isOpen()),
       gatekeeper: this.gatekeeper ? this.gatekeeper.getStatus() : null,
       hasApiKey,
@@ -991,6 +994,23 @@ export class LiveSessionManager {
     });
     if (!this.active) return;
 
+    if (decision.wakeArmed) {
+      // Standalone wake word ("Nova") armed for the next 15s!
+      // Pre-warm the Gemini Live WebSocket in background so the upcoming command fires with 0ms wake lag!
+      this.#clearCloudSleep();
+      const wName = decision.wakeWord || this.wakeWord || DEFAULT_WAKE_WORD;
+      this.#emit({
+        event: 'wake_armed',
+        wakeWord: wName,
+        transcript: decision.transcript,
+        message: `${wName} armed — speak your command or question now!`,
+      });
+      this.backend?.overlayControl?.({ action: 'show', message: `⚡ ${wName} • Speak now...` }).catch(() => {});
+      this.#ensureLiveSocketConnected().catch(() => {});
+      this.#scheduleCloudSleep();
+      return;
+    }
+
     if (!decision.addressed_to_ai) {
       if (decision.transcript) {
         this.#emit({
@@ -1057,12 +1077,17 @@ export class LiveSessionManager {
     const enableAudio = opts.enableAudio !== false;
     const talkbackMode = normalizeTalkbackMode(opts.talkbackMode ?? this.talkbackMode ?? 'full');
     const listenMode = normalizeListenMode(opts.listenMode ?? this.env.COMPUTER_USE_LISTEN_MODE ?? 'always_on');
+    const wakeWord =
+      opts.wakeWord !== undefined && opts.wakeWord !== null
+        ? String(opts.wakeWord).trim()
+        : String(this.wakeWord ?? this.env.COMPUTER_USE_WAKE_WORD ?? DEFAULT_WAKE_WORD).trim();
 
     this.recentEvents = [];
     this.lastError = null;
     this.muted = false;
     this.talkbackMode = talkbackMode;
     this.listenMode = listenMode;
+    this.wakeWord = wakeWord;
     this.framesSent = 0;
     this.aiAudioEndMs = 0;
     this.aiSpeakingUntilMs = 0;
@@ -1087,6 +1112,7 @@ export class LiveSessionManager {
       proactiveVideo: Boolean(opts.proactiveVideo),
       talkbackMode,
       listenMode,
+      wakeWord,
       ollamaModel: opts.ollamaModel || this.env.COMPUTER_USE_OLLAMA_MODEL || '',
       whisperModel: opts.whisperModel || this.env.COMPUTER_USE_WHISPER_MODEL || 'base',
       activeLatchMs: Number(opts.activeLatchMs || this.env.COMPUTER_USE_ACTIVE_LATCH_MS || 20000),
@@ -1189,6 +1215,7 @@ export class LiveSessionManager {
         ollamaHost: this.env.COMPUTER_USE_OLLAMA_HOST,
         ollamaModel: this.config.ollamaModel,
         whisperModel: this.config.whisperModel,
+        wakeWord,
         apiKey: resolvedKey.value,
         activeLatchMs: this.config.activeLatchMs,
         env: this.env,

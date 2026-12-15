@@ -27,6 +27,7 @@ const els = {
   thinkingSelect: $('thinkingSelect'),
   talkbackSelect: $('talkbackSelect'),
   listenModeSelect: $('listenModeSelect'),
+  wakeWordInput: $('wakeWordInput'),
   audioCheck: $('audioCheck'),
   gridCheck: $('gridCheck'),
   proactiveCheck: $('proactiveCheck'),
@@ -147,6 +148,10 @@ function renderFeed(events) {
       tag.classList.add('tool');
       tag.textContent = 'Live';
       text.textContent = `Connected to ${ev.model || 'gemini-4-live'}${ev.resumed ? ' (resumed)' : ''}`;
+    } else if (ev.event === 'wake_armed') {
+      tag.classList.add('tool');
+      tag.textContent = 'Wake';
+      text.textContent = `⚡ ${ev.message || `${ev.wakeWord || 'Nova'} armed — speak now!`}`;
     } else if (ev.event === 'ignored') {
       row.classList.add('dim');
       tag.classList.add('ignored');
@@ -446,11 +451,14 @@ function render(state) {
   }
 
   // Keep setup-only options disabled while live, but keep talkbackSelect ALWAYS live-switchable!
-  for (const ctrl of [els.voiceSelect, els.viewSelect, els.thinkingSelect, els.listenModeSelect, els.audioCheck, els.gridCheck, els.proactiveCheck]) {
+  for (const ctrl of [els.voiceSelect, els.viewSelect, els.thinkingSelect, els.listenModeSelect, els.wakeWordInput, els.audioCheck, els.gridCheck, els.proactiveCheck]) {
     if (ctrl) ctrl.disabled = isLive || busy;
   }
   if (els.listenModeSelect && isLive && live.listenMode) {
     els.listenModeSelect.value = live.listenMode;
+  }
+  if (els.wakeWordInput && isLive && typeof live.wakeWord === 'string') {
+    els.wakeWordInput.value = live.wakeWord;
   }
   if (els.talkbackSelect) {
     els.talkbackSelect.disabled = busy;
@@ -573,6 +581,7 @@ els.liveStartStopBtn.addEventListener('click', () => {
       thinkingLevel: els.thinkingSelect.value,
       talkbackMode: els.talkbackSelect?.value || 'full',
       listenMode: els.listenModeSelect?.value || 'always_on',
+      wakeWord: els.wakeWordInput ? els.wakeWordInput.value.trim() : 'Nova',
       enableAudio: els.audioCheck.checked,
       showGrid: els.gridCheck.checked,
       proactiveVideo: els.proactiveCheck.checked,

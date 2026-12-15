@@ -2373,6 +2373,11 @@ export function createComputerUseServer(options = {}) {
             type: 'string',
             description: 'Optional faster-whisper model size for smart_local STT ("tiny", "base", "small"; default "base").',
           },
+          wakeWord: {
+            type: 'string',
+            default: 'Nova',
+            description: 'Optional force-wake name (default "Nova"). Saying "Nova, <command>" skips the intent filter immediately; saying "Nova" alone arms a 15-second forced-listen window for your next statement/question.',
+          },
           initialPrompt: {
             type: 'string',
             description: 'Optional initial instruction sent immediately once the Live session connects.',
@@ -2399,6 +2404,7 @@ export function createComputerUseServer(options = {}) {
               listenMode: args.listenMode,
               ollamaModel: args.ollamaModel,
               whisperModel: args.whisperModel,
+              wakeWord: args.wakeWord,
               fps: args.fps,
               displayIndex: args.displayIndex,
               enableAudio: args.enableAudio !== false,
@@ -2628,6 +2634,7 @@ export function createComputerUseServer(options = {}) {
           listenMode: { type: 'string', enum: ['smart_local', 'smart_cloud_lite', 'always_on'] },
           ollamaModel: { type: 'string' },
           whisperModel: { type: 'string' },
+          wakeWord: { type: 'string' },
           initialPrompt: { type: 'string' },
           text: { type: 'string' },
           automationId: { type: 'string' },
@@ -2658,6 +2665,7 @@ export function createComputerUseServer(options = {}) {
               listenMode: args.listenMode || 'always_on',
               ollamaModel: args.ollamaModel,
               whisperModel: args.whisperModel,
+              wakeWord: args.wakeWord,
               initialPrompt: args.initialPrompt,
             });
             notice = startedRes?.message || 'Gemini 4 Live session connected — speak naturally or click End to stop.';
@@ -2879,7 +2887,7 @@ export function createComputerUseServer(options = {}) {
 
   const server = new McpStdioServer({
     name: 'computer-use-desktop',
-    version: '2.0.2',
+    version: '2.0.3',
     instructions: SERVER_INSTRUCTIONS,
     tools,
     resources,

@@ -26,6 +26,7 @@ import {
 import {
   IntentGatekeeper,
   VoiceActivitySegmenter,
+  matchWakeWord,
   pcm16ToWav,
   pickBestOllamaClassifierModel,
 } from '../scripts/lib/intent-gatekeeper.mjs';
@@ -1762,6 +1763,66 @@ test('local VAD segmenter, Ollama intent gatekeeper, and cloud-lite fallback fil
   assert.equal(dCloud.intent, 'action');
   assert.equal(dCloud.transcript, 'Open Notepad');
   assert.ok(dCloud.provider.startsWith('cloud:'));
+
+  // 5. Force-wake word ("Nova"): inline bypass, standalone arming, and no substring false positives
+  assert.equal(matchWakeWord('innovative design', 'Nova').matched, false);
+  const mStandalone = matchWakeWord('Hey Nova!', 'Nova');
+  assert.equal(mStandalone.matched, true);
+  assert.equal(mStandalone.standalone, true);
+  const mInline = matchWakeWord('Nova, help me create a sales order', 'Nova');
+  assert.equal(mInline.matched, true);
+  assert.equal(mInline.standalone, false);
+  assert.equal(mInline.remainder, 'help me create a sales order');
+  const mEnd = matchWakeWord('What is the total on this order, Nova?', 'Nova');
+  assert.equal(mEnd.matched, true);
+  assert.equal(mEnd.standalone, false);
+
+  let wakeOllamaCalls = 0;
+  const wakeSttSeq = [
+    'Nova, help me create a sales order', // inline wake -> skips Ollama!
+    'Hey Nova',                           // standalone wake -> arms 15s window!
+    'Create a sales order for Acme Corp', // follows armed wake -> skips Ollama & force-accepts!
+  ];
+  let wIdx = 0;
+  const wakeGate = new IntentGatekeeper({
+    mode: 'smart_local',
+    wakeWord: 'Nova',
+    sttWorker: {
+      isReady: () => true,
+      readyInfo: { ready: true, model: 'base', device: 'cuda' },
+      async ensureStarted() { return this.readyInfo; },
+      async transcribe() { return { ok: true, text: wakeSttSeq[wIdx++], durationMs: 40 }; },
+      async close() {},
+    },
+    fetchImpl: async (url) => {
+      if (String(url).endsWith('/api/tags')) {
+        return { ok: true, async json() { return { models: [{ name: 'llama3.2:3b', size: 2e9 }] }; } };
+      }
+      wakeOllamaCalls++;
+      return { ok: true, async json() { return { message: { content: '{"addressed_to_ai":false,"intent":"ignore","confidence":0.9}' } }; } };
+    },
+  });
+  await wakeGate.initialize();
+  const baseWarmCalls = wakeOllamaCalls;
+
+  const w1 = await wakeGate.evaluateAudioUtterance(utterances[0].pcm);
+  assert.equal(w1.addressed_to_ai, true);
+  assert.equal(w1.wakeTriggered, true);
+  assert.equal(w1.transcript, 'help me create a sales order');
+  assert.equal(w1.intent, 'action');
+  assert.equal(wakeOllamaCalls, baseWarmCalls, 'Inline wake word should bypass Ollama with 0ms classifier overhead');
+
+  const w2 = await wakeGate.evaluateAudioUtterance(utterances[0].pcm);
+  assert.equal(w2.addressed_to_ai, false);
+  assert.equal(w2.wakeArmed, true);
+  assert.equal(wakeGate.isWakeArmed(), true);
+
+  const w3 = await wakeGate.evaluateAudioUtterance(utterances[0].pcm);
+  assert.equal(w3.addressed_to_ai, true);
+  assert.equal(w3.wakeTriggered, true);
+  assert.equal(w3.transcript, 'Create a sales order for Acme Corp');
+  assert.equal(wakeGate.isWakeArmed(), false, 'Armed state should be consumed after next utterance');
+  assert.equal(wakeOllamaCalls, baseWarmCalls, 'Armed utterance should bypass Ollama ignore filter');
 });
 
 // =============================================================================

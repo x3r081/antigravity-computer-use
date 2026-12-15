@@ -10,6 +10,46 @@ const LOCAL_STT_SCRIPT = path.resolve(__dirname, '..', 'live', 'local_stt.py');
 export const LISTEN_MODES = ['smart_local', 'smart_cloud_lite', 'always_on'];
 export const DEFAULT_OLLAMA_HOST = 'http://127.0.0.1:11434';
 export const DEFAULT_CLOUD_GATE_MODEL = 'gemini-3.5-flash-lite';
+export const DEFAULT_WAKE_WORD = 'Nova';
+
+function escapeRegex(str) {
+  return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Detect a force-wake name (default "Nova") either standalone ("Hey Nova", "Nova")
+ * or inline with a command ("Nova, help me create a sales order").
+ * Returns `{ matched: false }` or `{ matched: true, standalone: boolean, remainder: string }`.
+ */
+export function matchWakeWord(transcript, wakeWord = DEFAULT_WAKE_WORD) {
+  const cleanWake = String(wakeWord || '').trim();
+  const raw = String(transcript || '').trim();
+  if (!cleanWake || !raw) return { matched: false, standalone: false, remainder: raw };
+
+  const escaped = escapeRegex(cleanWake);
+  // 1. Optional greeting + wake word at the start ("Hey Nova, ...", "Hej Nova ...", "Nova ...")
+  const startRe = new RegExp(
+    `^(?:(?:hey|hi|ok|okay|yo|listen|please|hej|hall[aå]|tjena)\\s+)?${escaped}\\b[,.:;!?\\-\\s]*([\\s\\S]*)$`,
+    'i',
+  );
+  const mStart = raw.match(startRe);
+  if (mStart) {
+    const remainder = String(mStart[1] || '').trim();
+    return { matched: true, standalone: remainder.length < 2, remainder };
+  }
+
+  // 2. Wake word anywhere as a standalone word (e.g. "Could you help me, Nova?")
+  const anywhereRe = new RegExp(`(^|[^\\p{L}\\p{N}])(${escaped})(?=$|[^\\p{L}\\p{N}])`, 'iu');
+  if (anywhereRe.test(raw)) {
+    const stripped = raw
+      .replace(new RegExp(`[,.:;!?\\-\\s]*\\b${escaped}\\b[,.:;!?\\-\\s]*`, 'gi'), ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    return { matched: true, standalone: stripped.length < 2, remainder: stripped };
+  }
+
+  return { matched: false, standalone: false, remainder: raw };
+}
 
 export function normalizeListenMode(mode) {
   const m = String(mode || 'always_on').trim().toLowerCase().replace(/[\s-]+/g, '_');
@@ -468,18 +508,22 @@ export class LocalSttWorker {
 }
 
 const GATEKEEPER_SYSTEM_PROMPT = [
-  'You are an ultra-fast intent gatekeeper for an ambient desktop AI assistant (Antigravity Computer Use) that has NO wake word.',
-  'The user has an open microphone while working and may have side conversations with people in the room, take phone calls, think out loud, or speak directly to the AI.',
-  'Your job is to decide whether the latest spoken utterance is DIRECTED AT THE AI ASSISTANT to act on the computer or answer a question, OR whether it is side chatter/ambient speech that MUST BE IGNORED.',
+  'You are a fast intent gatekeeper for an ambient desktop AI assistant named Nova (Antigravity Computer Use).',
+  'The user has an open microphone while working across desktop apps AND web apps (ERP, CRM, browsers, Word, Excel, Paint, Calculator, email, IDEs). They may occasionally talk to someone else in the room or take a phone call, OR speak naturally to the AI without saying a wake word.',
+  'Decide whether the latest spoken utterance is DIRECTED AT THE AI ASSISTANT (to help with a task, operate the computer/web app, or answer a question) OR is clearly an unrelated side conversation with another human.',
   '',
-  'Classify into EXACTLY ONE JSON object:',
+  'Return ONLY ONE valid JSON object:',
   '{"addressed_to_ai": boolean, "intent": "action" | "question" | "ignore", "confidence": 0.0..1.0, "reason": "brief <=12 words"}',
   '',
   'RULES (English & Swedish):',
-  '1. "action" (addressed_to_ai: true): Direct requests or commands to do something on the computer (open/close/focus apps, click, type, edit text, change font/size/color, draw, calculate, resize windows, scroll, save, undo, switch talkback/mute, automate a workflow), OR short follow-up corrections ("undo that", "make it bigger", "no, 18", "click the red one", "yes go ahead") when recently interacting with the AI.',
-  '2. "question" (addressed_to_ai: true): Direct questions aimed at the AI about the screen, a document, math/calculations ("what is 9 times 8?"), an error, or a factual question clearly directed at an assistant.',
-  '3. "ignore" (addressed_to_ai: false): Talking to another person ("hey did you get milk?", "yeah I will call you later", "good morning", "haha nice"), phone calls, background TV/YouTube speech, filler noises ("uh", "hmm", "okay", "thank you" with no AI context), or talking ABOUT a computer to someone else in third person.',
-  '4. When in doubt and NOT inside an active AI conversation, prefer "ignore" (addressed_to_ai: false) so side conversations never trigger unwanted clicks!',
+  '1. "action" (addressed_to_ai: true): ANY request asking the AI to help with or perform work on the computer or in a web app/ERP/browser — including:',
+  '   - Business/web workflows: "help me create a sales order", "let\'s fill out this form", "create a new invoice", "look up customer X", "add a line item", "submit this order", "go to the dashboard", "open this link", "search for..."',
+  '   - Desktop controls: open/close/focus apps, click, type, edit text, change font/size/color, draw, calculate, resize windows, scroll, save, undo, switch talkback/mute, automate a workflow.',
+  '   - Collaborative phrasing: "can you help me...", "help me...", "could you...", "please...", "let\'s...", "kan du hjälpa mig...", "skapa en order..."',
+  '   - Short follow-ups during an active conversation ("undo", "bigger", "yes", "next", "click save", "18").',
+  '2. "question" (addressed_to_ai: true): Direct questions aimed at the AI about the screen, a webpage/ERP record, math/calculations ("what is 9 times 8?"), an error, or a factual question.',
+  '3. "ignore" (addressed_to_ai: false): ONLY clearly unrelated human-to-human side conversations ("hey did you get milk?", "I\'ll call you in 10 minutes", "want some coffee?", "good morning guys", phone calls), background TV/video chatter, or meaningless filler noises ("uh", "hmm").',
+  '4. Do NOT ignore genuine requests to help with work on screen (like creating an order, editing a document, or navigating a web app) just because they sound conversational!',
 ].join('\n');
 
 // Common Whisper hallucinations on brief non-speech coughs/clicks
@@ -553,8 +597,10 @@ export class IntentGatekeeper {
     whisperModel = '',
     apiKey = '',
     cloudGateModel = DEFAULT_CLOUD_GATE_MODEL,
+    wakeWord = DEFAULT_WAKE_WORD,
+    forceListenWindowMs = 15000,
     activeLatchMs = 20000,
-    minConfidence = 0.6,
+    minConfidence = 0.52,
     env = process.env,
     fetchImpl = globalThis.fetch,
     sttWorker = null,
@@ -569,8 +615,11 @@ export class IntentGatekeeper {
     this.whisperModel = whisperModel || env.COMPUTER_USE_WHISPER_MODEL || 'base';
     this.apiKey = apiKey;
     this.cloudGateModel = cloudGateModel || env.COMPUTER_USE_GATE_MODEL || DEFAULT_CLOUD_GATE_MODEL;
+    this.wakeWord = wakeWord !== undefined && wakeWord !== null ? String(wakeWord).trim() : String(env.COMPUTER_USE_WAKE_WORD ?? DEFAULT_WAKE_WORD).trim();
+    this.forceListenWindowMs = Math.max(4000, Number(forceListenWindowMs) || 15000);
+    this.forceListenUntilMs = 0;
     this.activeLatchMs = Math.max(3000, Number(activeLatchMs) || 20000);
-    this.minConfidence = Math.max(0.2, Math.min(0.95, Number(minConfidence) || 0.6));
+    this.minConfidence = Math.max(0.2, Math.min(0.95, Number(minConfidence) || 0.52));
     this.env = env;
     this.fetchImpl = fetchImpl;
     this.sttWorker = sttWorker;
@@ -588,6 +637,25 @@ export class IntentGatekeeper {
 
   isInActiveLatch(now = Date.now()) {
     return this.lastAiActivityTs > 0 && now - this.lastAiActivityTs <= this.activeLatchMs;
+  }
+
+  isWakeArmed(now = Date.now()) {
+    return this.forceListenUntilMs > now;
+  }
+
+  armWakeWord(now = Date.now()) {
+    this.forceListenUntilMs = now + this.forceListenWindowMs;
+    this.lastAiActivityTs = now;
+    return this.forceListenUntilMs;
+  }
+
+  clearWakeArmed() {
+    this.forceListenUntilMs = 0;
+  }
+
+  setWakeWord(word) {
+    this.wakeWord = String(word ?? '').trim();
+    return this.wakeWord;
   }
 
   touchAiActivity(now = Date.now()) {
@@ -619,6 +687,8 @@ export class IntentGatekeeper {
       sttDevice: this.sttWorker?.readyInfo?.device || null,
       sttError: this.sttError,
       cloudGateModel: this.cloudGateModel,
+      wakeWord: this.wakeWord || null,
+      wakeArmed: this.isWakeArmed(),
       inActiveLatch: this.isInActiveLatch(),
       ignoredCount: this.ignoredCount,
       acceptedCount: this.acceptedCount,
@@ -841,7 +911,7 @@ export class IntentGatekeeper {
         const norm = transcript.toLowerCase().replace(/[^\p{L}\p{N}\s.]/gu, '').trim();
 
         // Filter empty audio or classic short Whisper noise hallucinations
-        if (!transcript || transcript.length < 2 || (WHISPER_NOISE_HALLUCINATIONS.has(norm) && !this.isInActiveLatch(now))) {
+        if (!transcript || transcript.length < 2 || (WHISPER_NOISE_HALLUCINATIONS.has(norm) && !this.isInActiveLatch(now) && !this.isWakeArmed(now))) {
           return {
             addressed_to_ai: false,
             intent: 'ignore',
@@ -849,6 +919,69 @@ export class IntentGatekeeper {
             reason: 'Empty or ambient noise',
             transcript,
             provider: `local-stt:${this.whisperModel}`,
+            sttMs: stt?.durationMs ?? 0,
+            classifyMs: 0,
+            totalMs: Date.now() - t0,
+          };
+        }
+
+        // Force-wake override (default "Nova"):
+        // 1) Standalone "Nova" / "Hey Nova" -> arms a 15s forced-listen window for the next utterance!
+        // 2) Inline "Nova, help me create a sales order" -> bypasses classifier (0ms, never ignored)!
+        const wakeMatch = matchWakeWord(transcript, this.wakeWord);
+        if (wakeMatch.matched) {
+          if (wakeMatch.standalone) {
+            this.armWakeWord(now);
+            return {
+              addressed_to_ai: false,
+              wakeArmed: true,
+              wakeWord: this.wakeWord,
+              intent: 'wake',
+              confidence: 1.0,
+              reason: `Wake word "${this.wakeWord}" armed for next command`,
+              transcript,
+              provider: `wake:${this.wakeWord}`,
+              sttMs: stt?.durationMs ?? 0,
+              classifyMs: 0,
+              totalMs: Date.now() - t0,
+            };
+          }
+          this.clearWakeArmed();
+          const inferred = classifyUtteranceIntent(wakeMatch.remainder);
+          const wakeIntent = inferred === 'question' ? 'question' : 'action';
+          this.acceptedCount++;
+          this.recordHistory('user', wakeMatch.remainder, wakeIntent, now);
+          return {
+            addressed_to_ai: true,
+            wakeTriggered: true,
+            wakeWord: this.wakeWord,
+            intent: wakeIntent,
+            confidence: 1.0,
+            reason: `Forced via wake word "${this.wakeWord}"`,
+            transcript: wakeMatch.remainder,
+            provider: `wake:${this.wakeWord}`,
+            sttMs: stt?.durationMs ?? 0,
+            classifyMs: 0,
+            totalMs: Date.now() - t0,
+          };
+        }
+
+        // If user previously said standalone "Nova" within the last 15s, force-accept this utterance!
+        if (this.isWakeArmed(now)) {
+          this.clearWakeArmed();
+          const inferred = classifyUtteranceIntent(transcript);
+          const armedIntent = inferred === 'question' ? 'question' : 'action';
+          this.acceptedCount++;
+          this.recordHistory('user', transcript, armedIntent, now);
+          return {
+            addressed_to_ai: true,
+            wakeTriggered: true,
+            wakeWord: this.wakeWord,
+            intent: armedIntent,
+            confidence: 1.0,
+            reason: `Forced by armed wake word "${this.wakeWord}"`,
+            transcript,
+            provider: `wake-armed:${this.wakeWord}`,
             sttMs: stt?.durationMs ?? 0,
             classifyMs: 0,
             totalMs: Date.now() - t0,
@@ -875,6 +1008,43 @@ export class IntentGatekeeper {
     } else {
       result = await this.classifyAudioWithCloudLite(pcmBuffer, { activeWindow, now });
       result.totalMs = Date.now() - t0;
+
+      // Also honor wake word & armed wake window in Cloud Lite mode!
+      if (result.transcript) {
+        const wakeMatch = matchWakeWord(result.transcript, this.wakeWord);
+        if (wakeMatch.matched) {
+          if (wakeMatch.standalone) {
+            this.armWakeWord(now);
+            return {
+              addressed_to_ai: false,
+              wakeArmed: true,
+              wakeWord: this.wakeWord,
+              intent: 'wake',
+              confidence: 1.0,
+              reason: `Wake word "${this.wakeWord}" armed for next command`,
+              transcript: result.transcript,
+              provider: `wake:${this.wakeWord}`,
+              totalMs: result.totalMs,
+            };
+          }
+          this.clearWakeArmed();
+          const inferred = classifyUtteranceIntent(wakeMatch.remainder);
+          result.addressed_to_ai = true;
+          result.wakeTriggered = true;
+          result.transcript = wakeMatch.remainder;
+          result.intent = inferred === 'question' ? 'question' : 'action';
+          result.confidence = 1.0;
+          result.reason = `Forced via wake word "${this.wakeWord}"`;
+        } else if (this.isWakeArmed(now)) {
+          this.clearWakeArmed();
+          const inferred = classifyUtteranceIntent(result.transcript);
+          result.addressed_to_ai = true;
+          result.wakeTriggered = true;
+          result.intent = inferred === 'question' ? 'question' : 'action';
+          result.confidence = 1.0;
+          result.reason = `Forced by armed wake word "${this.wakeWord}"`;
+        }
+      }
     }
 
     // Apply confidence floor when outside active conversation latch

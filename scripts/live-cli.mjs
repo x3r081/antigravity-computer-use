@@ -31,6 +31,7 @@ function parseArgs(argv) {
     listenMode: process.env.COMPUTER_USE_LISTEN_MODE || 'always_on',
     ollamaModel: process.env.COMPUTER_USE_OLLAMA_MODEL || '',
     whisperModel: process.env.COMPUTER_USE_WHISPER_MODEL || 'base',
+    wakeWord: process.env.COMPUTER_USE_WAKE_WORD ?? 'Nova',
     initialPrompt: '',
     dryRun: false,
   };
@@ -48,6 +49,7 @@ function parseArgs(argv) {
     else if (a === '--listen' && argv[i + 1]) opts.listenMode = argv[++i];
     else if (a === '--ollama-model' && argv[i + 1]) opts.ollamaModel = argv[++i];
     else if (a === '--whisper-model' && argv[i + 1]) opts.whisperModel = argv[++i];
+    else if (a === '--wake-word' && argv[i + 1]) opts.wakeWord = argv[++i];
     else if (a === '--fps' && argv[i + 1]) opts.fps = Number(argv[++i]);
     else if (a === '--display' && argv[i + 1]) opts.displayIndex = Number(argv[++i]);
     else if (a === '--initial-prompt' && argv[i + 1]) opts.initialPrompt = argv[++i];
@@ -84,6 +86,8 @@ async function main() {
         console.log(
           `[LIVE] Connected to ${ev.model} (${ev.resumed ? 'resumed' : 'new session'}). Speak naturally or type commands (/mute, /unmute, /talkback full|questions_only|off, /quit).`,
         );
+      } else if (ev.event === 'wake_armed') {
+        console.log(`[WAKE] ⚡ ${ev.message}`);
       } else if (ev.event === 'ignored') {
         console.log(`[IGNORED] "${ev.transcript}" (${ev.reason}, ${ev.totalMs ?? 0}ms, $0 cloud)`);
       } else if (ev.event === 'intent_accepted') {
