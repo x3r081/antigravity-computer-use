@@ -2,7 +2,7 @@
 
 When using `computer-use_desktop` MCP tools to inspect or control the user's desktop:
 
-1. **Inspect before acting:** Always orient with `list_windows`, `inspect_ui`, or `screenshot` before sending clicks or keystrokes, and verify state transitions after actions instead of chaining blind inputs.
+1. **Inspect & verify before claiming success:** Always orient with `list_windows`, `inspect_ui`, or `screenshot` before sending clicks or keystrokes, and check `verification.visualChanged` (or inspect the updated screen) before telling the user an action succeeded. If a tool returns `verification.warning: "NO_VISUAL_CHANGE"`, do NOT claim success — diagnose why nothing changed (focus, selected tool, coordinates) and retry or inform the user.
 2. **Confirm high-impact actions:** Ask the user for explicit confirmation before performing destructive or externally visible desktop actions (deleting files, emptying trash, sending emails/messages, submitting purchases/payments, changing OS security settings, or closing apps with unsaved work).
 3. **Never bypass credential or security prompts:** Do not interact with UAC prompts, OS login screens, password managers, banking portals, or 2FA dialogs without explicit user approval. Never pass `allowProtected: true` unless the user explicitly confirmed the specific action.
 4. **Respect manual stops and fail-safes immediately:** If any tool returns `USER_STOPPED` (from the top-bar Pause/End buttons, Control Center, or `Ctrl+Alt+Esc`) or `FAILSAFE_TRIGGERED` (from the top-left corner), stop all desktop automation immediately and ask the user before resuming. Never call `overlay(action="resume")` unless the user explicitly asks to resume.

@@ -13,6 +13,76 @@ export const DEFAULT_LIVE_MODEL = 'gemini-4-live';
 const LIVE_WS_ENDPOINT =
   'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
 
+function normalizeUtterance(text) {
+  return String(text || '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Coalesces streaming Gemini Live transcription fragments into clean turn
+ * utterances and suppresses duplicate / repeated adjacent talk-back messages.
+ */
+export class TranscriptDeduplicator {
+  constructor({ dedupWindowMs = 10000 } = {}) {
+    this.dedupWindowMs = dedupWindowMs;
+    this.buffers = { user: '', model: '' };
+    this.lastEmitted = { user: { norm: '', ts: 0 }, model: { norm: '', ts: 0 } };
+  }
+
+  push(role, chunk) {
+    const key = role === 'user' ? 'user' : 'model';
+    const raw = String(chunk || '');
+    if (!raw.trim()) return;
+    const prev = this.buffers[key];
+    if (!prev) {
+      this.buffers[key] = raw.trimStart();
+      return;
+    }
+    // Some streams resend cumulative text or repeat the same tail phrase — avoid duplicating it.
+    const prevNorm = normalizeUtterance(prev);
+    const rawNorm = normalizeUtterance(raw);
+    if (!rawNorm) return;
+    if (rawNorm === prevNorm || prevNorm.endsWith(rawNorm)) {
+      return;
+    }
+    if (rawNorm.startsWith(prevNorm)) {
+      this.buffers[key] = raw.trimStart();
+      return;
+    }
+    const needsSpace = !/\s$/.test(prev) && !/^[\s.,!?;:'")\]-]/.test(raw);
+    this.buffers[key] = prev + (needsSpace ? ' ' : '') + raw;
+  }
+
+  flush(role, now = Date.now()) {
+    const key = role === 'user' ? 'user' : 'model';
+    const text = this.buffers[key].replace(/\s+/g, ' ').trim();
+    this.buffers[key] = '';
+    if (!text) return null;
+    const norm = normalizeUtterance(text);
+    if (!norm) return null;
+    const last = this.lastEmitted[key];
+    if (last.norm && now - last.ts <= this.dedupWindowMs) {
+      if (norm === last.norm || (norm.length >= 16 && (last.norm.includes(norm) || norm.includes(last.norm)))) {
+        return null;
+      }
+    }
+    this.lastEmitted[key] = { norm, ts: now };
+    return text;
+  }
+
+  flushAll(now = Date.now()) {
+    const out = [];
+    for (const role of ['user', 'model']) {
+      const t = this.flush(role, now);
+      if (t) out.push({ role, text: t });
+    }
+    return out;
+  }
+}
+
 export function buildLiveToolDeclarations() {
   const fn = (name, description, properties, required = null) => ({
     name,
@@ -207,13 +277,14 @@ export function buildLiveSystemInstruction(width = 1920, height = 1080) {
   return [
     `You are Antigravity Computer Use Live — a fast, accurate, collaborative real-time desktop co-pilot. You continuously see the user's screen (monitor ${width}x${height} px) as a live video stream overlaid with a labeled cyan 0..1000 coordinate grid, and speak with the user in real time.`,
     '',
-    'CRITICAL ACCURACY RULES:',
-    '1. ALWAYS PREFER SEMANTIC UIA OVER RAW PIXEL CLICKS: Whenever clicking any named button, calculator key, menu item, tab, link, or Word/Explorer filename, call `click_by_name(name=...)` FIRST (or `batch` of `click_by_name` steps). It uses OS UI Automation for 0-pixel-error accuracy across English and localized apps. If `click_by_name` returns `availableControls`, pick the exact control name from that list!',
-    '2. USE THE GRID & LAST-CLICK CROSSHAIR FOR VISUAL CLICKS: When using `click(x, y)`, read (x, y) carefully from the labeled cyan 0..1000 grid lines on the live video frame (0..1000 ALWAYS matches the exact image you currently see — whether zoomed onto the active window or full display). After clicking, look at the magenta crosshair marker drawn on the next frame to verify where your click actually landed — never blindly repeat the exact same missed coordinates; adjust using the grid or switch to `click_by_name` / `inspect_ui`!',
-    '3. NEVER GUESS NUMERIC `hwnd` HANDLES: Omit `hwnd` in `inspect_ui` to inspect the active foreground window immediately, or copy exact hex handles from `list_windows`.',
-    '4. SMART VIEW ZOOM: On ultrawide displays, the stream automatically zooms into the active window for crisp accuracy. Call `set_view(scope="display")` if you need to see the whole monitor or taskbar, and `set_view(scope="auto")` to zoom back in.',
-    '5. Keep spoken responses brief and natural (1 short sentence while acting). Use `annotate_screen` to highlight elements visually when guiding the user.',
-    '6. SAFETY FIRST: Pause and ask the user verbally before destructive or externally visible actions (deleting files, sending messages/emails, submitting payments, changing security settings, or touching password managers/credential prompts). If any tool returns USER_STOPPED, FAILSAFE_TRIGGERED, USER_ACTIVE, WINDOW_FOCUS_CHANGED, or PROTECTED_WINDOW, stop immediately and tell the user briefly.',
+    'CRITICAL ACCURACY & VERIFICATION RULES:',
+    '1. ALWAYS PREFER SEMANTIC UIA OVER RAW PIXEL CLICKS: Whenever clicking any named button, calculator key, shape tool (e.g. "Oval" in Paint), menu item, tab, link, or Word/Explorer filename, call `click_by_name(name=...)` FIRST (or `batch` of `click_by_name` steps). It uses OS UI Automation for 0-pixel-error accuracy across English and localized apps. If `click_by_name` returns `availableControls`, pick the exact control name from that list!',
+    '2. USE THE GRID & LAST-CLICK CROSSHAIR FOR VISUAL CLICKS: When using `click(x, y)` or `drag(...)`, read coordinates carefully from the labeled cyan 0..1000 grid lines on the live video frame (0..1000 ALWAYS matches the exact image you currently see — whether zoomed onto the active window or full display). After clicking, look at the magenta crosshair marker on the next frame to verify where your click landed; never blindly repeat missed coordinates.',
+    '3. VERIFY BEFORE CLAIMING SUCCESS (MANDATORY): Every mutating action returns a `verification` object (`visualChanged`, `changedPct`, `warning: "NO_VISUAL_CHANGE"`, `targetWindowFocused`) alongside an updated post-action video frame. NEVER claim a task succeeded unless BOTH (a) `verification.visualChanged` is `true` (NOT `NO_VISUAL_CHANGE`) AND (b) you visibly confirm the expected outcome (e.g., the drawn circle, typed text, opened file, or result) in the latest video frame! If `NO_VISUAL_CHANGE` or `targetWindowFocused: false` occurs — or nothing visibly changed — do NOT say it succeeded; briefly tell the user what happened and fix it (e.g., call `focus_window` first, select the Oval/Brush tool in Paint, ensure non-white foreground color, and drag strictly inside the white canvas).',
+    '4. NEVER GUESS NUMERIC `hwnd` HANDLES: Omit `hwnd` in `inspect_ui` to inspect the active foreground window immediately, or copy exact hex handles from `list_windows`.',
+    '5. SMART VIEW ZOOM: On ultrawide displays, the stream automatically zooms into the active window for crisp accuracy. Call `set_view(scope="display")` if you need to see the whole monitor or taskbar, and `set_view(scope="auto")` to zoom back in.',
+    '6. NO REPETITION & CONCISE SPEECH: Never repeat an acknowledgment, status update, or completion sentence you already spoke. Stay silent during intermediate steps in a multi-step workflow and speak ONE brief, verified confirmation only after the task is visibly complete. Use `annotate_screen` to highlight elements visually when guiding the user.',
+    '7. SAFETY FIRST: Pause and ask the user verbally before destructive or externally visible actions (deleting files, sending messages/emails, submitting payments, changing security settings, or touching password managers/credential prompts). If any tool returns USER_STOPPED, FAILSAFE_TRIGGERED, USER_ACTIVE, WINDOW_FOCUS_CHANGED, or PROTECTED_WINDOW, stop immediately and tell the user briefly.',
   ].join('\n');
 }
 
@@ -297,6 +368,19 @@ export class GeminiLiveSocket {
     this.setupDone = false;
     this.resumptionHandle = null;
     this.reconnecting = false;
+    this.transcripts = new TranscriptDeduplicator();
+  }
+
+  #supportsScheduling() {
+    const tl = String(this.thinkingLevel || 'minimal').trim().toLowerCase();
+    return tl !== 'low' && tl !== 'medium' && tl !== 'high';
+  }
+
+  #flushTranscript(role) {
+    const text = this.transcripts.flush(role);
+    if (text) {
+      this.#emit({ event: 'transcript', role, text });
+    }
   }
 
   isOpen() {
@@ -408,6 +492,7 @@ export class GeminiLiveSocket {
         if (msg.serverContent) {
           const sc = msg.serverContent;
           if (sc.interrupted === true) {
+            this.#flushTranscript('model');
             if (typeof this.onInterrupted === 'function') this.onInterrupted();
             this.#emit({ event: 'interrupted' });
           }
@@ -423,16 +508,18 @@ export class GeminiLiveSocket {
           }
 
           if (sc.inputTranscription?.text) {
-            const txt = sc.inputTranscription.text.trim();
-            if (txt) this.#emit({ event: 'transcript', role: 'user', text: txt });
+            this.#flushTranscript('model');
+            this.transcripts.push('user', sc.inputTranscription.text);
           }
           if (sc.outputTranscription?.text) {
-            const txt = sc.outputTranscription.text.trim();
-            if (txt) this.#emit({ event: 'transcript', role: 'model', text: txt });
+            this.#flushTranscript('user');
+            this.transcripts.push('model', sc.outputTranscription.text);
           }
 
           const statusStr = String(sc.interactionStatus || '').toUpperCase();
           if (statusStr === 'IDLE' || (sc.turnComplete && statusStr !== 'IN_PROGRESS')) {
+            this.#flushTranscript('user');
+            this.#flushTranscript('model');
             this.#emit({ event: 'idle' });
           }
         }
@@ -441,15 +528,15 @@ export class GeminiLiveSocket {
           this.#emit({ event: 'tool_call_cancellation', ids: msg.toolCallCancellation.ids });
         }
 
-        if (Array.isArray(msg.toolCall?.functionCalls)) {
-          for (const fc of msg.toolCall.functionCalls) {
-            this.#emit({
-              event: 'tool_call',
-              id: fc.id,
-              name: fc.name,
-              args: fc.args || {},
-            });
-          }
+        if (Array.isArray(msg.toolCall?.functionCalls) && msg.toolCall.functionCalls.length > 0) {
+          this.#flushTranscript('user');
+          this.#flushTranscript('model');
+          const calls = msg.toolCall.functionCalls.map((fc) => ({
+            id: fc.id,
+            name: fc.name,
+            args: fc.args || {},
+          }));
+          this.#emit({ event: 'tool_call_batch', calls });
         }
       });
 
@@ -550,19 +637,23 @@ export class GeminiLiveSocket {
     return this.#sendJson({ realtimeInput: { text: String(text) } });
   }
 
-  sendToolResponse({ id, name, response }) {
-    if (!this.isOpen()) return false;
-    return this.#sendJson({
-      toolResponse: {
-        functionResponses: [
-          {
-            id,
-            name,
-            response: response && typeof response === 'object' ? response : { result: response },
-          },
-        ],
-      },
+  sendToolResponses(items, { scheduling = 'WHEN_IDLE' } = {}) {
+    if (!this.isOpen() || !Array.isArray(items) || items.length === 0) return false;
+    const allowSched = this.#supportsScheduling();
+    const functionResponses = items.map((item) => {
+      const sched = item.scheduling ?? scheduling;
+      return {
+        id: item.id,
+        name: item.name,
+        response: item.response && typeof item.response === 'object' ? item.response : { result: item.response },
+        ...(allowSched && sched ? { scheduling: sched } : {}),
+      };
     });
+    return this.#sendJson({ toolResponse: { functionResponses } });
+  }
+
+  sendToolResponse({ id, name, response, scheduling = 'WHEN_IDLE' }) {
+    return this.sendToolResponses([{ id, name, response }], { scheduling });
   }
 
   close() {

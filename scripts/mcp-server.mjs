@@ -34,8 +34,8 @@ import { createBackend } from './backends/index.mjs';
 
 const SERVER_INSTRUCTIONS = [
   'Computer Use Desktop MCP server.',
-  'Fast Workflow: 1) Orient once via status or list_windows. 2) Use inspect_ui or screenshot(scope="active_window", annotate="ui", format="jpeg") for fast vision + semantic refs (e1..eN). 3) Chain deterministic multi-step sequences in ONE turn using batch(steps=[...], observeAfter="screenshot"|"ui"), or pass observeAfter on click/click_element/type_text/press_keys to skip separate verification turns. 4) Prefer background UIA (click_element, set_element_value) so the user cursor stays undisturbed. 5) Use annotate_screen to visually highlight elements for the user, and call overlay(action="hide") when finished.',
-  'Safety: Moving the mouse to the top-left corner (FAILSAFE_TRIGGERED), clicking the top-bar Stop button, or pressing Ctrl+Alt+Esc (USER_STOPPED) immediately halts automation. Window-scoped pointer actions and active typing abort with WINDOW_FOCUS_CHANGED if the user switched to another app. Protected credential/password-manager windows are blocked across foreground, background UIA, window-management, launch, and under-pointer targets unless explicitly confirmed.',
+  'Fast Workflow: 1) Orient once via status or list_windows. 2) Use inspect_ui or screenshot(scope="active_window", annotate="ui", format="jpeg") for fast vision + semantic refs (e1..eN). 3) Chain deterministic multi-step sequences in ONE turn using batch(steps=[...], observeAfter="screenshot"|"ui"), or pass observeAfter on click/click_element/type_text/press_keys to skip separate verification turns. 4) Prefer background UIA (click_element, click_by_name, set_element_value) so the user cursor stays undisturbed. 5) Light Visual Validation: check the `verification` object (`visualChanged`, `warning: "NO_VISUAL_CHANGE"`, `targetWindowFocused`) returned by mutating actions — NEVER claim success when `NO_VISUAL_CHANGE` is reported without visually verifying the screen or retrying. 6) Use annotate_screen to visually highlight elements for the user, and call overlay(action="hide") when finished.',
+  'Safety: Moving the mouse to the top-left corner (FAILSAFE_TRIGGERED), clicking the top-bar Pause/End buttons, or pressing Ctrl+Alt+Esc (USER_STOPPED) immediately halts automation. Window-scoped pointer actions and active typing abort with WINDOW_FOCUS_CHANGED if the user switched to another app. Protected credential/password-manager windows are blocked across foreground, background UIA, window-management, launch, and under-pointer targets unless explicitly confirmed.',
 ].join(' ');
 
 const OBSERVE_AFTER_PROPS = {
@@ -2419,7 +2419,7 @@ export function createComputerUseServer(options = {}) {
 
   const server = new McpStdioServer({
     name: 'computer-use-desktop',
-    version: '1.3.0',
+    version: '1.3.1',
     instructions: SERVER_INSTRUCTIONS,
     tools,
     resources,

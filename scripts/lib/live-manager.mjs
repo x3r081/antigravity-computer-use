@@ -511,52 +511,47 @@ export class LiveSessionManager {
     }
   }
 
-  #enqueueLiveToolCall(ev) {
-    // Execute desktop tool calls strictly sequentially (FIFO) so bursts of NON_BLOCKING
-    // calls (e.g. click "2", click "×", click "2", click "=") never race on the OS cursor!
+  #enqueueLiveToolBatch(calls) {
+    // Execute every call in a toolCall batch strictly sequentially (FIFO), then
+    // capture the post-action video frame BEFORE sending ONE combined toolResponse
+    // with scheduling="WHEN_IDLE" so Gemini sees the actual updated pixels and
+    // never repeats itself across burst tool responses!
     this.toolQueue = this.toolQueue
-      .then(() => this.#handleLiveToolCall(ev))
+      .then(() => this.#handleLiveToolBatch(calls))
       .catch(() => {});
   }
 
-  async #handleLiveToolCall(ev) {
-    const callId = ev.id;
-    const name = ev.name;
-    const rawArgs = ev.args || {};
+  async #executeSingleLiveTool(call) {
+    const callId = call.id;
+    const name = call.name;
+    const rawArgs = call.args || {};
     const started = Date.now();
 
     if (this.cancelledCallIds.has(callId)) {
       this.cancelledCallIds.delete(callId);
-      return;
+      return null;
     }
+
+    this.#emit({ event: 'tool_call', id: callId, name, args: rawArgs });
 
     if (name === 'set_view') {
       const requested = String(rawArgs.scope || 'auto').toLowerCase();
       if (!['auto', 'active_window', 'display'].includes(requested)) {
-        this.socket?.sendToolResponse({
-          id: callId,
-          name,
-          response: { ok: false, error: 'INVALID_VIEW', message: 'Use scope "auto", "active_window", or "display".' },
-        });
-        return;
+        const resp = { ok: false, error: 'INVALID_VIEW', message: 'Use scope "auto", "active_window", or "display".' };
+        this.#emit({ event: 'tool_result', id: callId, name, ok: false, error: 'INVALID_VIEW', durationMs: Date.now() - started });
+        return { id: callId, name, response: resp, mutated: false };
       }
       this.viewMode = requested;
       await this.#captureAndStreamFrame(true);
       const resp = { ok: true, viewMode: this.viewMode, activeView: this.latestStreamView };
       this.#emit({ event: 'tool_result', id: callId, name, ok: true, error: null, durationMs: Date.now() - started });
-      if (this.isRunning()) {
-        this.socket?.sendToolResponse({ id: callId, name, response: resp });
-      }
-      return;
+      return { id: callId, name, response: resp, mutated: false };
     }
 
     if (typeof this.invokeTool !== 'function') {
-      this.socket?.sendToolResponse({
-        id: callId,
-        name,
-        response: { ok: false, error: 'NO_TOOL_EXECUTOR', message: 'Desktop tool executor is not attached.' },
-      });
-      return;
+      const resp = { ok: false, error: 'NO_TOOL_EXECUTOR', message: 'Desktop tool executor is not attached.' };
+      this.#emit({ event: 'tool_result', id: callId, name, ok: false, error: 'NO_TOOL_EXECUTOR', durationMs: Date.now() - started });
+      return { id: callId, name, response: resp, mutated: false };
     }
 
     let response;
@@ -583,33 +578,71 @@ export class LiveSessionManager {
 
     this.#recordLastClick(name, response);
 
+    const noVisualWarn = response?.verification?.warning === 'NO_VISUAL_CHANGE' ? 'NO_VISUAL_CHANGE' : null;
     this.#emit({
       event: 'tool_result',
       id: callId,
       name,
       ok: response?.ok !== false,
-      error: response?.error || null,
+      error: response?.error || noVisualWarn || null,
       durationMs: Date.now() - started,
     });
 
     if (this.cancelledCallIds.has(callId)) {
       this.cancelledCallIds.delete(callId);
-      return;
+      return null;
     }
 
-    if (this.isRunning()) {
-      const enriched =
-        response && typeof response === 'object'
-          ? { ...response, activeView: this.latestStreamView }
-          : response;
-      this.socket?.sendToolResponse({ id: callId, name, response: enriched });
-      if (name !== 'list_windows' && name !== 'inspect_ui') {
-        // Trigger an immediate fresh desktop frame (with lastClick crosshair) so Gemini sees the result right away.
-        setTimeout(() => this.#captureAndStreamFrame(true).catch(() => {}), 60).unref?.();
-        if (name === 'launch_app' || name === 'focus_window') {
-          setTimeout(() => this.#captureAndStreamFrame(true).catch(() => {}), 650).unref?.();
+    const mutated = name !== 'list_windows' && name !== 'inspect_ui';
+    return { id: callId, name, response, mutated };
+  }
+
+  async #handleLiveToolBatch(calls) {
+    const list = Array.isArray(calls) ? calls : [];
+    if (list.length === 0) return;
+
+    const results = [];
+    let anyMutated = false;
+    let needsSlowFollowup = false;
+
+    for (const call of list) {
+      if (!this.isRunning()) return;
+      const item = await this.#executeSingleLiveTool(call);
+      if (item) {
+        results.push(item);
+        if (item.mutated) anyMutated = true;
+        if (item.name === 'launch_app' || item.name === 'focus_window') {
+          needsSlowFollowup = true;
         }
       }
+    }
+
+    if (!this.isRunning() || results.length === 0) return;
+
+    // Capture & send the fresh post-action video frame BEFORE sending toolResponse so Gemini
+    // actually sees the updated canvas/window pixels instead of guessing before the frame arrives!
+    if (anyMutated) {
+      await new Promise((r) => setTimeout(r, 80));
+      if (this.isRunning()) {
+        await this.#captureAndStreamFrame(true).catch(() => {});
+      }
+    }
+
+    if (!this.isRunning()) return;
+
+    const payload = results.map((item) => ({
+      id: item.id,
+      name: item.name,
+      response:
+        item.response && typeof item.response === 'object'
+          ? { ...item.response, activeView: this.latestStreamView }
+          : item.response,
+    }));
+
+    this.socket?.sendToolResponses(payload, { scheduling: 'WHEN_IDLE' });
+
+    if (needsSlowFollowup) {
+      setTimeout(() => this.#captureAndStreamFrame(true).catch(() => {}), 650).unref?.();
     }
   }
 
@@ -637,9 +670,12 @@ export class LiveSessionManager {
       this.#emit(ev);
       return;
     }
+    if (ev.event === 'tool_call_batch') {
+      this.#enqueueLiveToolBatch(ev.calls || []);
+      return;
+    }
     if (ev.event === 'tool_call') {
-      this.#emit(ev);
-      this.#enqueueLiveToolCall(ev);
+      this.#enqueueLiveToolBatch([ev]);
       return;
     }
     if (ev.event === 'tool_call_cancellation') {

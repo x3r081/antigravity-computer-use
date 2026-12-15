@@ -13,9 +13,11 @@ Pure local audio I/O only (zero network, zero desktop/input APIs).
 """
 
 import json
+import math
 import struct
 import sys
 import threading
+import time
 
 import sounddevice as sd
 
@@ -23,6 +25,20 @@ IN_RATE = 16000
 IN_FRAMES = 1600   # 100ms chunks (3,200 bytes)
 OUT_RATE = 24000
 OUT_FRAMES = 1200  # 50ms chunks
+
+
+def _chunk_rms(raw: bytes) -> float:
+    n_samples = len(raw) // 2
+    if n_samples <= 0:
+        return 0.0
+    step = 4
+    total = 0.0
+    count = 0
+    for off in range(0, n_samples * 2, step * 2):
+        sample = struct.unpack_from("<h", raw, off)[0]
+        total += sample * sample
+        count += 1
+    return math.sqrt(total / count) if count > 0 else 0.0
 
 
 def probe_devices():
@@ -49,6 +65,8 @@ def run_pipe():
     out_buf = bytearray()
     out_lock = threading.Lock()
     muted = [False]
+    speaking_until = [0.0]
+    out_rms_level = [0.0]
     stop_event = threading.Event()
     stdout_bin = sys.stdout.buffer
     stdin_bin = sys.stdin.buffer
@@ -58,6 +76,14 @@ def run_pipe():
         if muted[0] or stop_event.is_set():
             return
         raw = bytes(indata)
+        # Soft acoustic echo gate: suppress low-level speaker bleed while the AI
+        # is speaking so it never hears its own voice and repeats itself, while
+        # still letting loud direct user barge-in speech pass through cleanly.
+        if time.monotonic() < speaking_until[0]:
+            in_rms = _chunk_rms(raw)
+            gate = max(900.0, out_rms_level[0] * 0.45)
+            if in_rms < gate:
+                raw = b"\x00" * len(raw)
         with stdout_lock:
             try:
                 stdout_bin.write(raw)
@@ -67,13 +93,24 @@ def run_pipe():
 
     def out_cb(outdata, frames, time_info, status):
         needed = frames * 2
+        chunk = None
         with out_lock:
             avail = min(needed, len(out_buf))
             if avail > 0:
-                outdata[:avail] = out_buf[:avail]
+                chunk = bytes(out_buf[:avail])
+                outdata[:avail] = chunk
                 del out_buf[:avail]
             if avail < needed:
                 outdata[avail:needed] = b"\x00" * (needed - avail)
+        if chunk:
+            rms = _chunk_rms(chunk)
+            if rms > 120.0:
+                speaking_until[0] = time.monotonic() + 0.35
+                out_rms_level[0] = max(rms, out_rms_level[0] * 0.7)
+            else:
+                out_rms_level[0] *= 0.7
+        else:
+            out_rms_level[0] *= 0.6
 
     def stdin_loop():
         try:
@@ -95,6 +132,8 @@ def run_pipe():
                 elif tag == b"C":
                     with out_lock:
                         out_buf.clear()
+                    speaking_until[0] = 0.0
+                    out_rms_level[0] = 0.0
                 elif tag == b"M":
                     muted[0] = bool(payload and payload[0] != 0)
                 elif tag == b"Q":

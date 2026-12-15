@@ -345,7 +345,9 @@ async function main() {
     });
     assert.equal(setRes.isError, false);
     assert.equal(setRes.meta.method, 'uia_value_pattern');
-    console.log(`[PASS] set_element_value(${nameInput.ref}): method=${setRes.meta.method}, Unicode text entered`);
+    assert.equal(setRes.meta.verification?.checked, true);
+    assert.equal(setRes.meta.verification?.verified, true);
+    console.log(`[PASS] set_element_value(${nameInput.ref}): method=${setRes.meta.method}, verified=${setRes.meta.verification.verified}, Unicode text entered`);
 
     // Native COM UIA TogglePattern on CheckBox
     const togRes = await client.callTool('click_element', {
@@ -364,7 +366,8 @@ async function main() {
     });
     assert.equal(invRes.isError, false);
     assert.equal(invRes.meta.method, 'uia_invoke');
-    console.log(`[PASS] click_element(${submitBtn.ref}, invoke): method=${invRes.meta.method}`);
+    assert.ok(invRes.meta.verification && typeof invRes.meta.verification.checked === 'boolean', 'click_element should attach verification metadata');
+    console.log(`[PASS] click_element(${submitBtn.ref}, invoke): method=${invRes.meta.method}, verification=${JSON.stringify(invRes.meta.verification)}`);
 
     // Verify live GUI state updated authoritatively!
     const liveState = JSON.parse(fs.readFileSync(stateFile, 'utf8'));

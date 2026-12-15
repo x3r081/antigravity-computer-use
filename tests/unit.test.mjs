@@ -1051,11 +1051,55 @@ test('live_session MCP tool manages lifecycle cleanly and enforces MISSING_API_K
     assert.equal(gate.shouldSend(frameB, { now: 13500 }).send, true);
 
     // Pure Node.js Gemini 4 Live WebSocket setup payload & 16 NON_BLOCKING tool declarations
-    const { buildLiveSetupMessage, buildLiveToolDeclarations } = await import('../scripts/lib/gemini-live-ws.mjs');
+    const {
+      buildLiveSetupMessage,
+      buildLiveToolDeclarations,
+      TranscriptDeduplicator,
+      GeminiLiveSocket,
+    } = await import('../scripts/lib/gemini-live-ws.mjs');
     const decls = buildLiveToolDeclarations();
     assert.equal(decls.length, 16);
     assert.equal(decls[0].name, 'click_by_name');
     assert.ok(decls.every((d) => d.behavior === 'NON_BLOCKING'));
+
+    // TranscriptDeduplicator coalesces streaming fragments & blocks repeated talk-back messages
+    const dedup = new TranscriptDeduplicator({ dedupWindowMs: 10000 });
+    dedup.push('model', 'I ');
+    dedup.push('model', 'drew ');
+    dedup.push('model', 'a circle.');
+    assert.equal(dedup.flush('model', 1000), 'I drew a circle.');
+    // Immediate repeat (even without punctuation) is suppressed
+    dedup.push('model', 'I drew a circle');
+    assert.equal(dedup.flush('model', 3000), null);
+    // Cumulative / tail-duplicate fragments within one turn don't double up
+    dedup.push('model', 'Opening Paint.');
+    dedup.push('model', 'Opening Paint.');
+    assert.equal(dedup.flush('model', 4000), 'Opening Paint.');
+    // After dedup window expires, same phrase is allowed again
+    dedup.push('model', 'Opening Paint.');
+    assert.equal(dedup.flush('model', 20000), 'Opening Paint.');
+
+    // GeminiLiveSocket batches multi-call toolResponses with WHEN_IDLE only in minimal mode
+    const sentFrames = [];
+    const fakeWs = { readyState: 1, send: (s) => sentFrames.push(JSON.parse(s)) };
+    const origOpen = WebSocket.OPEN;
+    const minSock = new GeminiLiveSocket({ apiKey: 'test', thinkingLevel: 'minimal' });
+    minSock.ws = { ...fakeWs, readyState: origOpen };
+    minSock.setupDone = true;
+    minSock.sendToolResponses([
+      { id: 'c1', name: 'click_by_name', response: { ok: true } },
+      { id: 'c2', name: 'drag', response: { ok: true, verification: { visualChanged: false, warning: 'NO_VISUAL_CHANGE' } } },
+    ]);
+    assert.equal(sentFrames.length, 1);
+    assert.equal(sentFrames[0].toolResponse.functionResponses.length, 2);
+    assert.equal(sentFrames[0].toolResponse.functionResponses[0].scheduling, 'WHEN_IDLE');
+    assert.equal(sentFrames[0].toolResponse.functionResponses[1].scheduling, 'WHEN_IDLE');
+
+    const lowSock = new GeminiLiveSocket({ apiKey: 'test', thinkingLevel: 'low' });
+    lowSock.ws = { ...fakeWs, readyState: origOpen };
+    lowSock.setupDone = true;
+    lowSock.sendToolResponses([{ id: 'c3', name: 'click', response: { ok: true } }]);
+    assert.equal(sentFrames[1].toolResponse.functionResponses[0].scheduling, undefined);
 
     const minSetup = buildLiveSetupMessage({ model: 'gemini-4-live', width: 3840, height: 1080, voice: 'Aoede', thinkingLevel: 'minimal' });
     assert.equal(minSetup.setup.model, 'models/gemini-4-live');

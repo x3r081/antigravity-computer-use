@@ -38,7 +38,7 @@ import mss
 import psutil
 import pyperclip
 import uiautomation as auto
-from PIL import Image, ImageDraw, ImageFont, ImageGrab
+from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageGrab
 from pynput import keyboard as pynput_kb
 from pynput import mouse as pynput_mouse
 
@@ -66,6 +66,7 @@ OVERLAY_ENABLED = _env_bool("COMPUTER_USE_OVERLAY", True)
 OVERLAY_EXCLUDE_CAPTURE = _env_bool("COMPUTER_USE_OVERLAY_EXCLUDE_CAPTURE", True)
 RESTORE_CURSOR = _env_bool("COMPUTER_USE_RESTORE_CURSOR", True)
 BACKGROUND_FIRST = _env_bool("COMPUTER_USE_BACKGROUND_FIRST", True)
+VERIFY_VISUAL = _env_bool("COMPUTER_USE_VERIFY_VISUAL", True)
 USER_YIELD_MS = _env_int("COMPUTER_USE_USER_YIELD_MS", 1200, 0, 15000)
 
 _STDOUT_LOCK = threading.Lock()
@@ -733,6 +734,110 @@ def inspect_ui(
     }
 
 
+def _capture_validation_snapshot(region: dict | None = None) -> dict:
+    """Fast (~6ms) in-RAM downsampled RGB + foreground snapshot for before/after visual verification."""
+    fg = get_foreground_window()
+    fg_sig = (fg["hwnd"], fg["title"]) if fg else (None, "")
+    if not VERIFY_VISUAL:
+        return {"fg": fg_sig, "rgb": None, "size": (0, 0), "region": None, "disabled": True}
+    try:
+        sct = _get_sct()
+        virt = sct.monitors[0]
+        vx, vy = int(virt["left"]), int(virt["top"])
+        vw, vh = int(virt["width"]), int(virt["height"])
+
+        target = None
+        if region and region.get("width", 0) >= 8 and region.get("height", 0) >= 8:
+            target = region
+        elif fg and fg.get("bounds") and fg["bounds"].get("width", 0) >= 32 and fg["bounds"].get("height", 0) >= 32:
+            target = fg["bounds"]
+
+        if not target:
+            return {"fg": fg_sig, "rgb": None, "size": (0, 0), "region": None}
+
+        x1 = max(vx, int(target["x"]))
+        y1 = max(vy, int(target["y"]))
+        x2 = min(vx + vw, int(target["x"]) + int(target["width"]))
+        y2 = min(vy + vh, int(target["y"]) + int(target["height"]))
+        if x2 - x1 < 8 or y2 - y1 < 8:
+            return {"fg": fg_sig, "rgb": None, "size": (0, 0), "region": None}
+
+        mon = {"left": x1, "top": y1, "width": x2 - x1, "height": y2 - y1}
+        raw = sct.grab(mon)
+        img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+        tw = min(160, max(16, img.width))
+        th = min(120, max(16, img.height))
+        if img.width != tw or img.height != th:
+            img = img.resize((tw, th), Image.Resampling.BILINEAR)
+        return {"fg": fg_sig, "rgb": img.tobytes(), "size": (tw, th), "region": mon}
+    except Exception:
+        return {"fg": fg_sig, "rgb": None, "size": (0, 0), "region": None}
+
+
+def _compare_validation_snapshots(before: dict, after: dict, action: str = "action", extra: dict | None = None) -> dict:
+    if before.get("disabled"):
+        out = {"checked": False, "verified": True, "visualChanged": None, "foregroundChanged": False}
+        if extra:
+            out.update(extra)
+        return out
+
+    fg_changed = before.get("fg") != after.get("fg")
+    b1, b2 = before.get("rgb"), after.get("rgb")
+    if not b1 or not b2 or len(b1) != len(b2):
+        out = {
+            "checked": False,
+            "verified": fg_changed,
+            "visualChanged": fg_changed,
+            "foregroundChanged": fg_changed,
+            "changedPct": None,
+        }
+        if extra:
+            out.update(extra)
+        return out
+
+    w, h = before["size"]
+    im1 = Image.frombytes("RGB", (w, h), b1)
+    im2 = Image.frombytes("RGB", (w, h), b2)
+    diff = ImageChops.difference(im1, im2).convert("L")
+    hist = diff.histogram()
+    total = max(1, w * h)
+    # Ignore tiny <=10/255 intensity noise (caret blink / subpixel AA)
+    changed_px = int(sum(hist[11:]))
+    changed_pct = round((changed_px / total) * 100.0, 2)
+    visual_changed = bool(fg_changed or (changed_px >= 4 and changed_pct >= 0.04))
+
+    out = {
+        "checked": True,
+        "verified": visual_changed,
+        "visualChanged": visual_changed,
+        "foregroundChanged": fg_changed,
+        "changedPct": changed_pct,
+        "changedPixels": changed_px,
+    }
+    if extra:
+        out.update(extra)
+    if not visual_changed:
+        out["warning"] = "NO_VISUAL_CHANGE"
+        if action == "drag":
+            out["hint"] = (
+                f"NO_VISUAL_CHANGE: 0% visible pixel change (changedPct={changed_pct}%) in the drag region. "
+                "Nothing was visibly drawn or moved — do NOT claim success yet! Verify the target app is focused "
+                "(targetWindowFocused), the right drawing/shape tool is selected, color contrasts with the canvas, "
+                "and start/end coordinates lie inside the active canvas."
+            )
+        else:
+            out["hint"] = (
+                f"NO_VISUAL_CHANGE: No visible screen change detected after {action} (changedPct={changed_pct}%) "
+                "and foreground window did not change. Do NOT claim success yet — inspect the updated screen to "
+                "verify whether the action took effect."
+            )
+    return out
+
+
+def _region_around_point(x: int, y: int, half: int = 160) -> dict:
+    return {"x": int(x) - half, "y": int(y) - half, "width": half * 2, "height": half * 2}
+
+
 def _try_uia_invoke(ctrl, ref_id: str):
     tp = ctrl.GetPattern(auto.PatternId.TogglePattern)
     if tp:
@@ -772,13 +877,19 @@ def click_element(ref_id: str = "", method: str = "auto", button: str = "left", 
     # the background WITHOUT touching the user's real mouse cursor or focus!
     prefer_bg = (mode == "invoke") or (mode == "auto" and BACKGROUND_FIRST and button == "left" and clicks == 1)
     if ctrl is not None and prefer_bg:
+        val_region = _region_around_point(cx, cy, 220) if (cx or cy) else None
+        before_snap = _capture_validation_snapshot(val_region)
         invoked = _try_uia_invoke(ctrl, ref_id)
         if invoked is not None:
             OVERLAY.set_status(f"Computer Use • Background UIA: {el_name}", "invoke")
             OVERLAY.show_click_ripple(cx, cy, "invoke", f"Computer Use • UIA: {el_name}")
+            if VERIFY_VISUAL and before_snap.get("rgb") is not None:
+                time.sleep(0.055)
+            after_snap = _capture_validation_snapshot(before_snap.get("region") or val_region)
             invoked["background"] = True
             invoked["x"] = cx
             invoked["y"] = cy
+            invoked["verification"] = _compare_validation_snapshots(before_snap, after_snap, action=f"click_element({el_name})")
             return invoked
 
     try:
@@ -821,13 +932,28 @@ def set_element_value(ref_id: str = "", value: str = "", clear_first: bool = Tru
             if vp and not vp.IsReadOnly:
                 OVERLAY.set_status(f"Computer Use • Setting {el_name}", "invoke")
                 OVERLAY.show_click_ripple(cx, cy, "invoke", f"Computer Use • UIA Set: {el_name}")
-                vp.SetValue(str(value or ""), waitTime=0)
+                target_val = str(value or "")
+                vp.SetValue(target_val, waitTime=0)
+                readback_ok = True
+                try:
+                    if not bool(ctrl.IsPassword):
+                        actual = vp.Value
+                        readback_ok = (actual == target_val)
+                except Exception:
+                    pass
                 return {
                     "ok": True,
                     "ref": ref_id,
                     "method": "uia_value_pattern",
                     "background": True,
-                    "length": len(str(value or "")),
+                    "length": len(target_val),
+                    "verification": {
+                        "checked": True,
+                        "verified": readback_ok,
+                        "visualChanged": readback_ok,
+                        "method": "uia_value_readback",
+                        **({} if readback_ok else {"warning": "NO_VISUAL_CHANGE", "hint": "UIA ValuePattern readback did not match the requested text."}),
+                    },
                 }
         except Exception:
             pass
@@ -1223,6 +1349,16 @@ def click(x: int, y: int, button: str = "left", clicks: int = 1, modifiers=None,
     orig_x, orig_y = auto.GetCursorPos()
     rkind = "right" if button == "right" else ("double" if int(clicks or 1) >= 2 else "left")
     lbl = action_label or f"Computer Use • Click ({tx}, {ty})"
+
+    win_under = window_at_point(tx, ty)
+    fg_before = get_foreground_window()
+    val_region = None
+    if win_under and win_under.get("bounds") and win_under["bounds"].get("width", 0) >= 32:
+        val_region = win_under["bounds"]
+    else:
+        val_region = _region_around_point(tx, ty, 200)
+    before_snap = _capture_validation_snapshot(val_region)
+
     OVERLAY.set_status(lbl, "active")
     OVERLAY.show_click_ripple(tx, ty, rkind, lbl)
     OVERLAY.mark_agent_input_start()
@@ -1246,7 +1382,23 @@ def click(x: int, y: int, button: str = "left", clicks: int = 1, modifiers=None,
             MOUSE.position = (orig_x, orig_y)
     finally:
         OVERLAY.mark_agent_input_end()
-    return {"ok": True, "x": tx, "y": ty, "button": button, "clicks": count, "cursorRestored": RESTORE_CURSOR}
+
+    if VERIFY_VISUAL and before_snap.get("rgb") is not None:
+        time.sleep(0.055)
+    after_snap = _capture_validation_snapshot(before_snap.get("region") or val_region)
+    extra = {}
+    if win_under and fg_before:
+        extra["targetWindowFocused"] = (win_under.get("hwnd") == fg_before.get("hwnd"))
+    verification = _compare_validation_snapshots(before_snap, after_snap, action="click", extra=extra)
+    return {
+        "ok": True,
+        "x": tx,
+        "y": ty,
+        "button": button,
+        "clicks": count,
+        "cursorRestored": RESTORE_CURSOR,
+        "verification": verification,
+    }
 
 
 def mouse_button(x: int, y: int, button: str = "left", action: str = "down") -> dict:
@@ -1277,16 +1429,32 @@ def drag(start_x: int, start_y: int, end_x: int, end_y: int, button: str = "left
     sx, sy, ex, ey = int(start_x), int(start_y), int(end_x), int(end_y)
     orig_x, orig_y = auto.GetCursorPos()
     btn = _pynput_button(button)
-    OVERLAY.show_click_ripple(sx, sy, "left", f"Computer Use • Dragging...")
+
+    # Check whether the window under drag start is actually focused (unfocused apps like
+    # WinUI 3 Paint often swallow the first drag stroke as WM_MOUSEACTIVATE!).
+    win_under = window_at_point(sx, sy)
+    fg_before = get_foreground_window()
+    target_focused = bool(win_under and fg_before and win_under.get("hwnd") == fg_before.get("hwnd"))
+
+    pad = 64
+    drag_region = {
+        "x": min(sx, ex) - pad,
+        "y": min(sy, ey) - pad,
+        "width": abs(ex - sx) + pad * 2,
+        "height": abs(ey - sy) + pad * 2,
+    }
+    before_snap = _capture_validation_snapshot(drag_region)
+
+    OVERLAY.show_click_ripple(sx, sy, "left", "Computer Use • Dragging...")
     OVERLAY.mark_agent_input_start()
     try:
         MOUSE.position = (sx, sy)
-        time.sleep(0.03)
+        time.sleep(0.035)
         _verify_cursor_moved(sx, sy)
         MOUSE.press(btn)
-        time.sleep(0.035)
-        n = max(2, min(60, int(steps or 16)))
-        step_s = max(0.005, (int(duration_ms or 300) / 1000.0) / n)
+        time.sleep(0.045)
+        n = max(4, min(60, int(steps or 18)))
+        step_s = max(0.006, (int(duration_ms or 320) / 1000.0) / n)
         for i in range(1, n + 1):
             if OVERLAY.is_user_stopped():
                 MOUSE.release(btn)
@@ -1296,15 +1464,29 @@ def drag(start_x: int, start_y: int, end_x: int, end_y: int, button: str = "left
             MOUSE.position = (nx, ny)
             OVERLAY.move_ai_cursor(nx, ny)
             time.sleep(step_s)
-        time.sleep(0.025)
+        time.sleep(0.04)
         MOUSE.release(btn)
         OVERLAY.show_click_ripple(ex, ey, "left", "Computer Use • Drag complete")
         if RESTORE_CURSOR:
-            time.sleep(0.015)
+            time.sleep(0.045)
             MOUSE.position = (orig_x, orig_y)
     finally:
         OVERLAY.mark_agent_input_end()
-    return {"ok": True, "start": {"x": sx, "y": sy}, "end": {"x": ex, "y": ey}, "button": button}
+
+    if VERIFY_VISUAL and before_snap.get("rgb") is not None:
+        time.sleep(0.065)
+    after_snap = _capture_validation_snapshot(before_snap.get("region") or drag_region)
+    extra = {"targetWindowFocused": target_focused}
+    if win_under and not target_focused:
+        extra["windowUnderStart"] = win_under.get("title") or win_under.get("processName") or ""
+    verification = _compare_validation_snapshots(before_snap, after_snap, action="drag", extra=extra)
+    return {
+        "ok": True,
+        "start": {"x": sx, "y": sy},
+        "end": {"x": ex, "y": ey},
+        "button": button,
+        "verification": verification,
+    }
 
 
 def scroll(x=None, y=None, delta_y: float = 0.0, delta_x: float = 0.0) -> dict:
@@ -1329,12 +1511,13 @@ def scroll(x=None, y=None, delta_y: float = 0.0, delta_x: float = 0.0) -> dict:
     return {"ok": True, "deltaY": delta_y, "deltaX": delta_x}
 
 
-def press_keys(keys, repeat: int = 1) -> dict:
+def press_keys(keys, repeat: int = 1, _skip_verify: bool = False) -> dict:
     _ensure_overlay()
     _assert_not_user_stopped()
     _yield_if_user_moving("keyboard")
     if not keys:
         raise ValueError("No keys specified.")
+    before_snap = None if _skip_verify else _capture_validation_snapshot(None)
     OVERLAY.set_status(f"Computer Use • Keys: {'+'.join(keys)}", "active")
     resolved = [_resolve_key(k) for k in keys]
     count = max(1, min(50, int(repeat or 1)))
@@ -1357,7 +1540,13 @@ def press_keys(keys, repeat: int = 1) -> dict:
                 time.sleep(0.035)
     finally:
         OVERLAY.mark_agent_input_end("keyboard")
-    return {"ok": True, "keys": list(keys), "repeat": count}
+    res = {"ok": True, "keys": list(keys), "repeat": count}
+    if before_snap is not None:
+        if VERIFY_VISUAL and before_snap.get("rgb") is not None:
+            time.sleep(0.055)
+        after_snap = _capture_validation_snapshot(before_snap.get("region"))
+        res["verification"] = _compare_validation_snapshots(before_snap, after_snap, action=f"press_keys({'+'.join(keys)})")
+    return res
 
 
 def _assert_same_foreground_window(initial_fg: int):
@@ -1381,13 +1570,14 @@ def type_text(text: str = "", clear_first: bool = False, press_enter: bool = Fal
     _assert_not_user_stopped()
     _yield_if_user_moving("keyboard")
     initial_fg = int(auto.GetForegroundWindow() or 0)
+    before_snap = _capture_validation_snapshot(None)
     OVERLAY.set_status(f"Computer Use • Typing ({len(str(text or ''))} chars)", "active")
     OVERLAY.mark_agent_input_start("keyboard")
     try:
         if clear_first:
-            press_keys(["ctrl", "a"], 1)
+            press_keys(["ctrl", "a"], 1, _skip_verify=True)
             time.sleep(0.025)
-            press_keys(["backspace"], 1)
+            press_keys(["backspace"], 1, _skip_verify=True)
             time.sleep(0.025)
 
         s = str(text or "")
@@ -1416,7 +1606,14 @@ def type_text(text: str = "", clear_first: bool = False, press_enter: bool = Fal
     finally:
         OVERLAY.mark_agent_input_end("keyboard")
 
-    return {"ok": True, "length": len(s)}
+    if VERIFY_VISUAL and before_snap.get("rgb") is not None:
+        time.sleep(0.055)
+    after_snap = _capture_validation_snapshot(before_snap.get("region"))
+    return {
+        "ok": True,
+        "length": len(s),
+        "verification": _compare_validation_snapshots(before_snap, after_snap, action="type_text"),
+    }
 
 
 # =============================================================================
