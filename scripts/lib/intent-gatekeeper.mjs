@@ -583,6 +583,7 @@ export class IntentGatekeeper {
     this.ignoredCount = 0;
     this.acceptedCount = 0;
     this.sttError = null;
+    this.ollamaWarmed = false;
   }
 
   isInActiveLatch(now = Date.now()) {
@@ -703,6 +704,7 @@ export class IntentGatekeeper {
           messages: [{ role: 'user', content: 'hi' }],
         }),
       });
+      this.ollamaWarmed = true;
     } finally {
       clearTimeout(timer);
     }
@@ -728,10 +730,11 @@ export class IntentGatekeeper {
     return [winLine, latchLine, histBlock, '', uttLine].join('\n');
   }
 
-  async classifyTextWithOllama(transcript, { activeWindow = null, now = Date.now(), timeoutMs = 20000 } = {}) {
+  async classifyTextWithOllama(transcript, { activeWindow = null, now = Date.now(), timeoutMs = null } = {}) {
     const t0 = Date.now();
+    const effectiveTimeout = timeoutMs ?? (this.ollamaWarmed ? 12000 : 45000);
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    const timer = setTimeout(() => ctrl.abort(), effectiveTimeout);
     try {
       const res = await this.fetchImpl(`${this.ollamaHost}/api/chat`, {
         method: 'POST',
@@ -753,6 +756,7 @@ export class IntentGatekeeper {
         throw new Error(`Ollama returned HTTP ${res.status}`);
       }
       const data = await res.json();
+      this.ollamaWarmed = true;
       const raw = data?.message?.content || '';
       const decision = parseDecisionJson(raw, transcript);
       return {

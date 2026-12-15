@@ -173,6 +173,8 @@ export class LiveSessionManager {
     this.recentEvents = [];
     this.frameTimer = null;
     this.frameBusy = false;
+    this.frameInFlight = null;
+    this.aiSpeakingUntilMs = 0;
     this.frameGate = new AdaptiveFrameGate();
     this.latestStreamCaptureId = null;
     this.latestStreamView = { scope: 'display', windowTitle: null, width: 1920, height: 1080 };
@@ -267,76 +269,89 @@ export class LiveSessionManager {
   }
 
   async #captureAndStreamFrame(force = false) {
-    if (!this.isRunning() || !this.socket?.isOpen() || this.frameBusy || !this.backend || typeof this.backend.screenshot !== 'function') {
+    if (!this.isRunning() || !this.socket?.isOpen() || !this.backend || typeof this.backend.screenshot !== 'function') {
       return;
     }
+    if (this.frameBusy) {
+      if (!force) return;
+      // Wait for the in-flight frame capture to finish so forced post-wake / post-action frames are never skipped!
+      try { await this.frameInFlight; } catch {}
+      if (!this.isRunning() || !this.socket?.isOpen()) return;
+    }
     this.frameBusy = true;
-    try {
-      const scope = await this.#resolveStreamScope();
-      const activeLastClick =
-        this.lastClick && Date.now() - this.lastClick.ts < 4500
-          ? { x: this.lastClick.x, y: this.lastClick.y }
-          : null;
+    const runCapture = (async () => {
+      try {
+        const scope = await this.#resolveStreamScope();
+        const activeLastClick =
+          this.lastClick && Date.now() - this.lastClick.ts < 4500
+            ? { x: this.lastClick.x, y: this.lastClick.y }
+            : null;
 
-      const shot = await this.backend.screenshot({
-        scope,
-        displayIndex: this.config?.displayIndex ?? 0,
-        maxWidth: 1280,
-        maxHeight: 720,
-        format: 'jpeg',
-        quality: 68,
-        annotate: this.config?.showGrid === false ? 'none' : 'grid',
-        drawCursor: false,
-        lastClick: activeLastClick,
-      });
-      if (!shot?.buffer || !this.isRunning() || !this.socket?.isOpen()) return;
+        const shot = await this.backend.screenshot({
+          scope,
+          displayIndex: this.config?.displayIndex ?? 0,
+          maxWidth: 1280,
+          maxHeight: 720,
+          format: 'jpeg',
+          quality: 68,
+          annotate: this.config?.showGrid === false ? 'none' : 'grid',
+          drawCursor: false,
+          lastClick: activeLastClick,
+        });
+        if (!shot?.buffer || !this.isRunning() || !this.socket?.isOpen()) return;
 
-      const prevViewKey = `${this.latestStreamView.scope}:${this.latestStreamView.windowTitle || ''}`;
-      const nextViewKey = `${shot.scope}:${shot.windowTitle || ''}`;
-      const viewChanged = prevViewKey !== nextViewKey;
+        const prevViewKey = `${this.latestStreamView.scope}:${this.latestStreamView.windowTitle || ''}`;
+        const nextViewKey = `${shot.scope}:${shot.windowTitle || ''}`;
+        const viewChanged = prevViewKey !== nextViewKey;
 
-      if (this.captures) {
-        const rec = this.captures.register({
+        if (this.captures) {
+          const rec = this.captures.register({
+            scope: shot.scope,
+            originX: shot.originX,
+            originY: shot.originY,
+            captureWidth: shot.captureWidth,
+            captureHeight: shot.captureHeight,
+            imageWidth: shot.imageWidth,
+            imageHeight: shot.imageHeight,
+            windowHandle: shot.windowHandle ?? null,
+            windowTitle: shot.windowTitle ?? null,
+            processName: shot.processName ?? null,
+            filePath: null,
+          });
+          this.latestStreamCaptureId = rec.captureId;
+        }
+
+        this.latestStreamView = {
           scope: shot.scope,
-          originX: shot.originX,
-          originY: shot.originY,
-          captureWidth: shot.captureWidth,
-          captureHeight: shot.captureHeight,
-          imageWidth: shot.imageWidth,
-          imageHeight: shot.imageHeight,
           windowHandle: shot.windowHandle ?? null,
           windowTitle: shot.windowTitle ?? null,
-          processName: shot.processName ?? null,
-          filePath: null,
-        });
-        this.latestStreamCaptureId = rec.captureId;
-      }
+          width: shot.captureWidth,
+          height: shot.captureHeight,
+        };
 
-      this.latestStreamView = {
-        scope: shot.scope,
-        windowHandle: shot.windowHandle ?? null,
-        windowTitle: shot.windowTitle ?? null,
-        width: shot.captureWidth,
-        height: shot.captureHeight,
-      };
-
-      const decision = this.frameGate.shouldSend(shot.buffer, { force: force || viewChanged });
-      if (decision.send && this.isRunning() && this.socket?.isOpen()) {
-        if (this.socket.sendVideoJpeg(shot.buffer)) {
-          this.framesSent++;
+        const decision = this.frameGate.shouldSend(shot.buffer, { force: force || viewChanged });
+        if (decision.send && this.isRunning() && this.socket?.isOpen()) {
+          if (this.socket.sendVideoJpeg(shot.buffer)) {
+            this.framesSent++;
+          }
         }
+      } catch {
+        // Best-effort frame tick; never crash session on transient capture glitch.
+      } finally {
+        this.frameBusy = false;
+        this.frameInFlight = null;
       }
-    } catch {
-      // Best-effort frame tick; never crash session on transient capture glitch.
-    } finally {
-      this.frameBusy = false;
-    }
+    })();
+    this.frameInFlight = runCapture;
+    return runCapture;
   }
 
-  #startFrameLoop(fps) {
+  #startFrameLoop(fps, { skipInitial = false } = {}) {
     this.#stopFrameLoop();
     const intervalMs = Math.max(1000, Math.round(1000 / Math.max(0.2, Math.min(1.0, fps))));
-    this.#captureAndStreamFrame(true).catch(() => {});
+    if (!skipInitial) {
+      this.#captureAndStreamFrame(true).catch(() => {});
+    }
     this.frameTimer = setInterval(() => {
       if (!this.isRunning()) {
         this.#stopFrameLoop();
@@ -367,10 +382,14 @@ export class LiveSessionManager {
   #playAudioOut(pcmBuf) {
     if (!pcmBuf || pcmBuf.length === 0) return;
     if (this.talkbackMode === 'off') return;
+    // Track playback window (24kHz 16-bit mono = 48 bytes/ms) so local VAD ignores AI self-echo
+    const chunkMs = Math.ceil(pcmBuf.length / 48);
+    this.aiSpeakingUntilMs = Math.max(this.aiSpeakingUntilMs, Date.now()) + chunkMs + 350;
     this.#writeAudioPacket('A', pcmBuf);
   }
 
   #clearAudioOut() {
+    this.aiSpeakingUntilMs = 0;
     this.#writeAudioPacket('C');
   }
 
@@ -403,6 +422,10 @@ export class LiveSessionManager {
         const frame = this.micPending.subarray(0, MIC_CHUNK_BYTES);
         this.micPending = this.micPending.subarray(MIC_CHUNK_BYTES);
         if (this.listenMode !== 'always_on' && this.vad) {
+          // Suppress local VAD while AI is speaking out loud so speaker playback never re-triggers Whisper!
+          if (Date.now() < this.aiSpeakingUntilMs) {
+            continue;
+          }
           this.vad.push(frame);
         } else if (this.socket?.isOpen()) {
           this.socket.sendAudioPcm(frame);
@@ -765,10 +788,13 @@ export class LiveSessionManager {
   #handleSocketEvent(ev) {
     if (ev.event === 'connected') {
       this.state = 'connected';
-      this.#startFrameLoop(this.config?.fps ?? 1.0);
-      this.backend?.overlayControl?.({ action: 'live_on', message: this.listenMode !== 'always_on' ? 'Live • Active' : 'Live • Listening...' }).catch(() => {});
-      this.backend?.overlayControl?.({ action: 'talkback', message: this.talkbackMode }).catch(() => {});
-      if (this.listenMode !== 'always_on') {
+      if (this.listenMode === 'always_on') {
+        this.#startFrameLoop(this.config?.fps ?? 1.0);
+        this.backend?.overlayControl?.({ action: 'live_on', message: 'Live • Listening...' }).catch(() => {});
+        this.backend?.overlayControl?.({ action: 'talkback', message: this.talkbackMode }).catch(() => {});
+      } else {
+        // In Smart Listener modes, #processGatedUtterance sends the crisp first frame cleanly
+        // BEFORE sending the command text, then starts the frame loop & idle sleep timer.
         this.#scheduleCloudSleep();
       }
       this.#emit(ev);
@@ -974,6 +1000,9 @@ export class LiveSessionManager {
     const sock = await this.#ensureLiveSocketConnected();
     if (!this.active || !sock?.isOpen()) return;
     await this.#captureAndStreamFrame(true).catch(() => {});
+    if (!this.frameTimer) {
+      this.#startFrameLoop(this.config?.fps ?? 1.0, { skipInitial: true });
+    }
     sock.sendText(decision.transcript, { intent: decision.intent });
     this.#scheduleCloudSleep();
   }
