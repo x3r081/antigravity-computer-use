@@ -21,31 +21,35 @@ function escapeRegex(str) {
  * or inline with a command ("Nova, help me create a sales order").
  * Returns `{ matched: false }` or `{ matched: true, standalone: boolean, remainder: string }`.
  */
+const GREETING_ONLY_RE = /^(?:hey|hi|ok|okay|yo|listen|please|hej|hall[aå]|tjena)[,.:;!?\-\s]*$/iu;
+
 export function matchWakeWord(transcript, wakeWord = DEFAULT_WAKE_WORD) {
   const cleanWake = String(wakeWord || '').trim();
   const raw = String(transcript || '').trim();
   if (!cleanWake || !raw) return { matched: false, standalone: false, remainder: raw };
 
   const escaped = escapeRegex(cleanWake);
-  // 1. Optional greeting + wake word at the start ("Hey Nova, ...", "Hej Nova ...", "Nova ...")
+  // 1. Optional greeting (with optional comma/pause) + wake word at the start ("Hey, Nova.", "Hej Nova ...", "Nova ...")
   const startRe = new RegExp(
-    `^(?:(?:hey|hi|ok|okay|yo|listen|please|hej|hall[aå]|tjena)\\s+)?${escaped}\\b[,.:;!?\\-\\s]*([\\s\\S]*)$`,
-    'i',
+    `^(?:(?:hey|hi|ok|okay|yo|listen|please|hej|hall[aå]|tjena)[,.:;!?\\-\\s]+)?${escaped}(?![\\p{L}\\p{N}])[,.:;!?\\-\\s]*([\\s\\S]*)$`,
+    'iu',
   );
   const mStart = raw.match(startRe);
   if (mStart) {
     const remainder = String(mStart[1] || '').trim();
-    return { matched: true, standalone: remainder.length < 2, remainder };
+    const isStandalone = remainder.length < 2 || GREETING_ONLY_RE.test(remainder);
+    return { matched: true, standalone: isStandalone, remainder: isStandalone ? '' : remainder };
   }
 
   // 2. Wake word anywhere as a standalone word (e.g. "Could you help me, Nova?")
-  const anywhereRe = new RegExp(`(^|[^\\p{L}\\p{N}])(${escaped})(?=$|[^\\p{L}\\p{N}])`, 'iu');
+  const anywhereRe = new RegExp(`(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`, 'iu');
   if (anywhereRe.test(raw)) {
     const stripped = raw
-      .replace(new RegExp(`[,.:;!?\\-\\s]*\\b${escaped}\\b[,.:;!?\\-\\s]*`, 'gi'), ' ')
+      .replace(new RegExp(`[,.:;!?\\-\\s]*(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])[,.:;!?\\-\\s]*`, 'giu'), ' ')
       .replace(/\s+/g, ' ')
       .trim();
-    return { matched: true, standalone: stripped.length < 2, remainder: stripped };
+    const isStandalone = stripped.length < 2 || GREETING_ONLY_RE.test(stripped);
+    return { matched: true, standalone: isStandalone, remainder: isStandalone ? '' : stripped };
   }
 
   return { matched: false, standalone: false, remainder: raw };
@@ -349,7 +353,6 @@ export class LocalSttWorker {
     this.proc = null;
     this.startPromise = null;
     this.pending = new Map();
-    this.stdoutBuf = '';
     this.seq = 0;
     this.readyInfo = null;
     this.closed = false;
@@ -380,14 +383,22 @@ export class LocalSttWorker {
         env: childEnv,
       });
       this.proc = child;
-      this.stdoutBuf = '';
+      let stdoutBuf = '';
       let settled = false;
       let stderrLog = '';
+
+      // Prevent unhandled EPIPE on child stdin if the worker exits mid-write.
+      child.stdin.on('error', () => {});
 
       // First run via uv may download faster-whisper wheels + base model (~74MB), so allow generous startup timeout.
       const timer = setTimeout(() => {
         if (!settled) {
           settled = true;
+          if (this.proc === child) {
+            this.proc = null;
+            this.readyInfo = null;
+            this.startPromise = null;
+          }
           try { child.kill(); } catch {}
           reject(new Error(`Local STT worker timed out starting. ${stderrLog.trim()}`));
         }
@@ -399,11 +410,12 @@ export class LocalSttWorker {
       });
 
       child.stdout.on('data', (chunk) => {
-        this.stdoutBuf += chunk.toString('utf8');
+        if (this.proc !== child && settled) return;
+        stdoutBuf += chunk.toString('utf8');
         let nl;
-        while ((nl = this.stdoutBuf.indexOf('\n')) !== -1) {
-          const line = this.stdoutBuf.slice(0, nl).trim();
-          this.stdoutBuf = this.stdoutBuf.slice(nl + 1);
+        while ((nl = stdoutBuf.indexOf('\n')) !== -1) {
+          const line = stdoutBuf.slice(0, nl).trim();
+          stdoutBuf = stdoutBuf.slice(nl + 1);
           if (!line) continue;
           let msg;
           try {
@@ -433,6 +445,16 @@ export class LocalSttWorker {
       });
 
       child.on('error', (err) => {
+        if (this.proc === child) {
+          this.proc = null;
+          this.readyInfo = null;
+          this.startPromise = null;
+          for (const [, p] of this.pending) {
+            clearTimeout(p.timer);
+            p.reject(err);
+          }
+          this.pending.clear();
+        }
         if (!settled) {
           settled = true;
           clearTimeout(timer);
@@ -445,17 +467,17 @@ export class LocalSttWorker {
           this.proc = null;
           this.readyInfo = null;
           this.startPromise = null;
+          for (const [, p] of this.pending) {
+            clearTimeout(p.timer);
+            p.reject(new Error(`Local STT worker exited (code=${code}).`));
+          }
+          this.pending.clear();
         }
         if (!settled) {
           settled = true;
           clearTimeout(timer);
           reject(new Error(`Local STT worker exited early (code=${code}). ${stderrLog.trim()}`));
         }
-        for (const [, p] of this.pending) {
-          clearTimeout(p.timer);
-          p.reject(new Error(`Local STT worker exited (code=${code}).`));
-        }
-        this.pending.clear();
       });
     });
 
@@ -638,6 +660,7 @@ export class IntentGatekeeper {
     this.acceptedCount = 0;
     this.sttError = null;
     this.ollamaWarmed = false;
+    this.closed = false;
   }
 
   isInActiveLatch(now = Date.now()) {
@@ -711,6 +734,7 @@ export class IntentGatekeeper {
       preferredModel: this.preferredOllamaModel,
       fetchImpl: this.fetchImpl,
     });
+    if (this.closed) return this.getStatus();
     this.ollamaAvailable = ollama.available;
     this.ollamaModels = ollama.models;
     if (ollama.selectedModel) {
@@ -726,12 +750,14 @@ export class IntentGatekeeper {
         }
         // Warm up both local STT and Ollama model in background so first command is snappy!
         this.sttWorker.ensureStarted().then((info) => {
+          if (this.closed) return;
           this.sttError = null;
           this.onEvent?.({
             event: 'status',
             message: `Smart Local Listener ready: faster-whisper (${info.model}/${info.device}) + Ollama (${this.ollamaModel}).`,
           });
         }).catch((err) => {
+          if (this.closed) return;
           this.sttError = err?.message || String(err);
           if (this.apiKey) {
             this.effectiveProvider = 'smart_cloud_lite';
@@ -850,7 +876,7 @@ export class IntentGatekeeper {
     }
     const t0 = Date.now();
     const wav = pcm16ToWav(pcmBuffer, 16000);
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(this.cloudGateModel)}:generateContent?key=${encodeURIComponent(this.apiKey)}`;
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(this.cloudGateModel)}:generateContent`;
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
@@ -863,7 +889,10 @@ export class IntentGatekeeper {
 
       const res = await this.fetchImpl(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': this.apiKey,
+        },
         signal: ctrl.signal,
         body: JSON.stringify({
           contents: [
@@ -893,6 +922,9 @@ export class IntentGatekeeper {
         provider: `cloud:${this.cloudGateModel}`,
         classifyMs: Date.now() - t0,
       };
+    } catch (err) {
+      const safe = String(err?.message || err).replace(/([?&]key=)[^&\s]+/gi, '$1<redacted>');
+      throw new Error(safe);
     } finally {
       clearTimeout(timer);
     }
@@ -907,8 +939,57 @@ export class IntentGatekeeper {
     const isBadgeSelectionUtterance = (txt) => {
       if (!hasActiveBadges) return false;
       const clean = String(txt || '').trim();
-      return /^(?:(?:click|press|number|badge|select|klicka|nummer|ta|välj)\s+)?#?\d{1,2}\b/i.test(clean) ||
-        /^(?:hide|clear|dismiss|close|dölj|rensa)\s+(?:the\s+)?(?:numbers?|badges?|nummer)\b/i.test(clean);
+      return (
+        /^(?:(?:click|press|number|badge|select|klicka|nummer|ta|välj)\s+)?#?(?:[1-9]|[1-5]\d|60)[.!?,]*$/i.test(clean) ||
+        /^(?:hide|clear|dismiss|close|dölj|rensa)\s+(?:the\s+)?(?:numbers?|badges?|nummer)[.!?,]*$/i.test(clean)
+      );
+    };
+
+    const applyCloudShortcuts = (cloudRes) => {
+      if (!cloudRes?.transcript) return null;
+      if (isBadgeSelectionUtterance(cloudRes.transcript)) {
+        this.clearWakeArmed();
+        cloudRes.addressed_to_ai = true;
+        cloudRes.badgeTriggered = true;
+        cloudRes.intent = 'action';
+        cloudRes.confidence = 1.0;
+        cloudRes.reason = 'Active number badge selection';
+        return null;
+      }
+      const wakeMatch = matchWakeWord(cloudRes.transcript, this.wakeWord);
+      if (wakeMatch.matched) {
+        if (wakeMatch.standalone) {
+          this.armWakeWord(now);
+          return {
+            addressed_to_ai: false,
+            wakeArmed: true,
+            wakeWord: this.wakeWord,
+            intent: 'wake',
+            confidence: 1.0,
+            reason: `Wake word "${this.wakeWord}" armed for next command`,
+            transcript: cloudRes.transcript,
+            provider: `wake:${this.wakeWord}`,
+            totalMs: cloudRes.totalMs,
+          };
+        }
+        this.clearWakeArmed();
+        const inferred = classifyUtteranceIntent(wakeMatch.remainder);
+        cloudRes.addressed_to_ai = true;
+        cloudRes.wakeTriggered = true;
+        cloudRes.transcript = wakeMatch.remainder;
+        cloudRes.intent = inferred === 'question' ? 'question' : 'action';
+        cloudRes.confidence = 1.0;
+        cloudRes.reason = `Forced via wake word "${this.wakeWord}"`;
+      } else if (this.isWakeArmed(now)) {
+        this.clearWakeArmed();
+        const inferred = classifyUtteranceIntent(cloudRes.transcript);
+        cloudRes.addressed_to_ai = true;
+        cloudRes.wakeTriggered = true;
+        cloudRes.intent = inferred === 'question' ? 'question' : 'action';
+        cloudRes.confidence = 1.0;
+        cloudRes.reason = `Forced by armed wake word "${this.wakeWord}"`;
+      }
+      return null;
     };
 
     if (this.effectiveProvider === 'smart_local') {
@@ -1060,6 +1141,8 @@ export class IntentGatekeeper {
           result = await this.classifyAudioWithCloudLite(pcmBuffer, { activeWindow, now });
           result.totalMs = Date.now() - t0;
           result.fallbackFrom = 'smart_local';
+          const early = applyCloudShortcuts(result);
+          if (early) return early;
         } else {
           throw err;
         }
@@ -1067,43 +1150,8 @@ export class IntentGatekeeper {
     } else {
       result = await this.classifyAudioWithCloudLite(pcmBuffer, { activeWindow, now });
       result.totalMs = Date.now() - t0;
-
-      // Also honor wake word & armed wake window in Cloud Lite mode!
-      if (result.transcript) {
-        const wakeMatch = matchWakeWord(result.transcript, this.wakeWord);
-        if (wakeMatch.matched) {
-          if (wakeMatch.standalone) {
-            this.armWakeWord(now);
-            return {
-              addressed_to_ai: false,
-              wakeArmed: true,
-              wakeWord: this.wakeWord,
-              intent: 'wake',
-              confidence: 1.0,
-              reason: `Wake word "${this.wakeWord}" armed for next command`,
-              transcript: result.transcript,
-              provider: `wake:${this.wakeWord}`,
-              totalMs: result.totalMs,
-            };
-          }
-          this.clearWakeArmed();
-          const inferred = classifyUtteranceIntent(wakeMatch.remainder);
-          result.addressed_to_ai = true;
-          result.wakeTriggered = true;
-          result.transcript = wakeMatch.remainder;
-          result.intent = inferred === 'question' ? 'question' : 'action';
-          result.confidence = 1.0;
-          result.reason = `Forced via wake word "${this.wakeWord}"`;
-        } else if (this.isWakeArmed(now)) {
-          this.clearWakeArmed();
-          const inferred = classifyUtteranceIntent(result.transcript);
-          result.addressed_to_ai = true;
-          result.wakeTriggered = true;
-          result.intent = inferred === 'question' ? 'question' : 'action';
-          result.confidence = 1.0;
-          result.reason = `Forced by armed wake word "${this.wakeWord}"`;
-        }
-      }
+      const early = applyCloudShortcuts(result);
+      if (early) return early;
     }
 
     // Apply confidence floor when outside active conversation latch
@@ -1139,6 +1187,7 @@ export class IntentGatekeeper {
   }
 
   async close() {
+    this.closed = true;
     if (this.ownsSttWorker && this.sttWorker) {
       await this.sttWorker.close().catch(() => {});
       this.sttWorker = null;

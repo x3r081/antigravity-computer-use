@@ -44,6 +44,15 @@ export class McpStdioServer {
 
     this.input.on('data', (chunk) => {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
+      if (this.buffer.length + buf.length > 32 * 1024 * 1024) {
+        this.buffer = Buffer.alloc(0);
+        this.#send({
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32700, message: 'Message exceeds maximum 32 MB buffer size.' },
+        });
+        return;
+      }
       this.buffer = Buffer.concat([this.buffer, buf]);
       this.#drainBuffer();
     });
@@ -77,9 +86,9 @@ export class McpStdioServer {
       }
       if (this.buffer.length === 0) return;
 
-      // Detect Content-Length header framing.
-      const prefix = this.buffer.subarray(0, Math.min(32, this.buffer.length)).toString('ascii');
-      if (/^Content-Length:\s*\d+/i.test(prefix)) {
+      // Detect Content-Length or Content-Type header framing (LSP/MCP style).
+      const prefix = this.buffer.subarray(0, Math.min(48, this.buffer.length)).toString('ascii');
+      if (/^Content-(?:Length|Type):/i.test(prefix)) {
         this.framing = 'content-length';
         const sepIdx = this.buffer.indexOf('\r\n\r\n');
         const altSepIdx = sepIdx === -1 ? this.buffer.indexOf('\n\n') : -1;

@@ -19,30 +19,79 @@ import { createComputerUseServer } from './mcp-server.mjs';
 function parseArgs(argv) {
   let intervalMs = 1200;
   for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === '--interval-ms' && argv[i + 1]) {
-      intervalMs = Math.max(500, Number(argv[++i]) || 1200);
+    if (argv[i] === '--interval-ms' && argv[i + 1] !== undefined) {
+      const parsed = Number(argv[++i]);
+      if (Number.isFinite(parsed)) {
+        intervalMs = Math.max(500, parsed);
+      }
     }
   }
   return { intervalMs };
 }
 
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
 async function main() {
   const { intervalMs } = parseArgs(process.argv.slice(2));
   const dataDir = process.env.PLUGIN_DATA || path.join(os.tmpdir(), 'antigravity-computer-use');
-  const pidPath = path.join(dataDir, 'automations', 'watcher.pid');
-  fs.mkdirSync(path.dirname(pidPath), { recursive: true });
-  fs.writeFileSync(pidPath, String(process.pid), 'utf8');
+  const autoDir = path.join(dataDir, 'automations');
+  const lockPath = path.join(autoDir, 'watcher.lock.json');
+  const stopFlagPath = path.join(autoDir, 'watcher.stop');
+  fs.mkdirSync(autoDir, { recursive: true, mode: 0o700 });
+
+  // Single-instance check: never orphan a running background watcher
+  if (fs.existsSync(lockPath)) {
+    try {
+      const existing = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+      if (existing?.pid && existing.pid !== process.pid && isPidAlive(Number(existing.pid))) {
+        console.log(`[WATCHER] Already running (pid=${existing.pid}). Exiting.`);
+        process.exit(0);
+      }
+    } catch {}
+  }
+
+  // Clear any stale stop signal before starting
+  try {
+    if (fs.existsSync(stopFlagPath)) fs.unlinkSync(stopFlagPath);
+  } catch {}
+
+  const lockPayload = {
+    pid: process.pid,
+    startedAt: new Date().toISOString(),
+    script: 'automation-watcher.mjs',
+  };
+  fs.writeFileSync(lockPath, JSON.stringify(lockPayload, null, 2), { encoding: 'utf8', mode: 0o600 });
 
   const { backend, automations } = createComputerUseServer({
+    dataDir,
+    skipAutoWatcher: true,
     onAutomationEvent: (ev) => {
       console.log(`[AUTO] ${ev.event}${ev.name ? ` (${ev.name})` : ''}${ev.message ? `: ${ev.message}` : ''}`);
     },
   });
 
+  let shuttingDown = false;
   const cleanup = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     try {
-      if (fs.existsSync(pidPath) && fs.readFileSync(pidPath, 'utf8').trim() === String(process.pid)) {
-        fs.unlinkSync(pidPath);
+      clearInterval(stopPoll);
+    } catch {}
+    try {
+      if (fs.existsSync(stopFlagPath)) fs.unlinkSync(stopFlagPath);
+    } catch {}
+    try {
+      if (fs.existsSync(lockPath)) {
+        const cur = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+        if (cur?.pid === process.pid) fs.unlinkSync(lockPath);
       }
     } catch {}
     await automations.close().catch(() => {});
@@ -50,10 +99,17 @@ async function main() {
     process.exit(0);
   };
 
+  // Cooperative cross-platform stop flag (allows graceful shutdown on Windows without TerminateProcess)
+  const stopPoll = setInterval(() => {
+    if (fs.existsSync(stopFlagPath)) {
+      cleanup().catch(() => process.exit(0));
+    }
+  }, 500);
+
   process.on('SIGINT', cleanup);
   process.on('SIGTERM', cleanup);
 
-  await automations.startWatcher({ pollIntervalMs: intervalMs });
+  await automations.startWatcher({ pollIntervalMs: intervalMs, keepAlive: true, isStandalone: true });
   const st = automations.getStatus();
   console.log(
     `[WATCHER] Running (pid=${process.pid}, enabled=${st.enabledCount}/${st.totalCount}, poll=${intervalMs}ms). Press Ctrl+C to stop.`,

@@ -14,6 +14,7 @@ Pure local audio I/O only (zero network, zero desktop/input APIs).
 
 import json
 import math
+import queue
 import struct
 import sys
 import threading
@@ -25,6 +26,8 @@ IN_RATE = 16000
 IN_FRAMES = 1600   # 100ms chunks (3,200 bytes)
 OUT_RATE = 24000
 OUT_FRAMES = 1200  # 50ms chunks
+MAX_FRAME_BYTES = 1_048_576  # 1 MB cap on single framed stdin command
+MAX_OUT_BUF_BYTES = 288_000  # ~6 seconds at 24kHz mono 16-bit PCM
 
 
 def _chunk_rms(raw: bytes) -> float:
@@ -67,10 +70,11 @@ def run_pipe():
     muted = [False]
     speaking_until = [0.0]
     out_rms_level = [0.0]
+    clear_gen = [0]
     stop_event = threading.Event()
+    mic_queue: queue.Queue[bytes] = queue.Queue(maxsize=32)
     stdout_bin = sys.stdout.buffer
     stdin_bin = sys.stdin.buffer
-    stdout_lock = threading.Lock()
 
     def in_cb(indata, frames, time_info, status):
         if muted[0] or stop_event.is_set():
@@ -79,22 +83,46 @@ def run_pipe():
         # Soft acoustic echo gate: suppress low-level speaker bleed while the AI
         # is speaking so it never hears its own voice and repeats itself, while
         # still letting loud direct user barge-in speech pass through cleanly.
-        if time.monotonic() < speaking_until[0]:
+        with out_lock:
+            sp_until = speaking_until[0]
+            rms_lvl = out_rms_level[0]
+        if time.monotonic() < sp_until:
             in_rms = _chunk_rms(raw)
-            gate = max(900.0, out_rms_level[0] * 0.45)
+            gate = max(900.0, rms_lvl * 0.45)
             if in_rms < gate:
                 raw = b"\x00" * len(raw)
-        with stdout_lock:
+        # Never block inside the PortAudio real-time callback — push to a bounded queue.
+        try:
+            mic_queue.put_nowait(raw)
+        except queue.Full:
             try:
+                mic_queue.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                mic_queue.put_nowait(raw)
+            except queue.Full:
+                pass
+
+    def stdout_writer():
+        try:
+            while not stop_event.is_set():
+                try:
+                    raw = mic_queue.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                if stop_event.is_set():
+                    break
                 stdout_bin.write(raw)
                 stdout_bin.flush()
-            except Exception:
-                stop_event.set()
+        except Exception:
+            stop_event.set()
 
     def out_cb(outdata, frames, time_info, status):
         needed = frames * 2
         chunk = None
         with out_lock:
+            gen_snapshot = clear_gen[0]
             avail = min(needed, len(out_buf))
             if avail > 0:
                 chunk = bytes(out_buf[:avail])
@@ -102,15 +130,17 @@ def run_pipe():
                 del out_buf[:avail]
             if avail < needed:
                 outdata[avail:needed] = b"\x00" * (needed - avail)
-        if chunk:
-            rms = _chunk_rms(chunk)
-            if rms > 120.0:
+        rms = _chunk_rms(chunk) if chunk else 0.0
+        with out_lock:
+            if clear_gen[0] != gen_snapshot:
+                return
+            if chunk and rms > 120.0:
                 speaking_until[0] = time.monotonic() + 0.15
                 out_rms_level[0] = max(rms, out_rms_level[0] * 0.7)
-            else:
+            elif chunk:
                 out_rms_level[0] *= 0.7
-        else:
-            out_rms_level[0] *= 0.6
+            else:
+                out_rms_level[0] *= 0.6
 
     def stdin_loop():
         try:
@@ -119,21 +149,30 @@ def run_pipe():
                 if len(hdr) < 5:
                     break
                 tag = hdr[0:1]
+                if tag not in (b"A", b"C", b"M", b"Q"):
+                    break
                 length = struct.unpack("<I", hdr[1:5])[0]
+                if length > MAX_FRAME_BYTES:
+                    break
                 payload = _read_exact(stdin_bin, length) if length > 0 else b""
                 if length > 0 and len(payload) < length:
                     break
 
                 if tag == b"A":
-                    with out_lock:
-                        if len(out_buf) > 288000:
-                            del out_buf[: len(out_buf) - 144000]
-                        out_buf.extend(payload)
+                    even_len = len(payload) & ~1
+                    if even_len > 0:
+                        with out_lock:
+                            out_buf.extend(payload[:even_len])
+                            if len(out_buf) > MAX_OUT_BUF_BYTES:
+                                trim = (len(out_buf) - (MAX_OUT_BUF_BYTES // 2)) & ~1
+                                if trim > 0:
+                                    del out_buf[:trim]
                 elif tag == b"C":
                     with out_lock:
                         out_buf.clear()
-                    speaking_until[0] = 0.0
-                    out_rms_level[0] = 0.0
+                        clear_gen[0] += 1
+                        speaking_until[0] = 0.0
+                        out_rms_level[0] = 0.0
                 elif tag == b"M":
                     muted[0] = bool(payload and payload[0] != 0)
                 elif tag == b"Q":
@@ -143,38 +182,46 @@ def run_pipe():
         finally:
             stop_event.set()
 
-    in_stream = sd.RawInputStream(
-        samplerate=IN_RATE,
-        channels=1,
-        dtype="int16",
-        blocksize=IN_FRAMES,
-        callback=in_cb,
-    )
-    out_stream = sd.RawOutputStream(
-        samplerate=OUT_RATE,
-        channels=1,
-        dtype="int16",
-        blocksize=OUT_FRAMES,
-        callback=out_cb,
-    )
-
-    reader = threading.Thread(target=stdin_loop, daemon=True)
-    in_stream.start()
-    out_stream.start()
-    reader.start()
-    sys.stderr.write("AUDIO_READY\n")
-    sys.stderr.flush()
-
+    streams = []
     try:
+        in_stream = sd.RawInputStream(
+            samplerate=IN_RATE,
+            channels=1,
+            dtype="int16",
+            blocksize=IN_FRAMES,
+            callback=in_cb,
+        )
+        streams.append(in_stream)
+        out_stream = sd.RawOutputStream(
+            samplerate=OUT_RATE,
+            channels=1,
+            dtype="int16",
+            blocksize=OUT_FRAMES,
+            callback=out_cb,
+        )
+        streams.append(out_stream)
+
+        writer = threading.Thread(target=stdout_writer, daemon=True)
+        reader = threading.Thread(target=stdin_loop, daemon=True)
+        in_stream.start()
+        out_stream.start()
+        writer.start()
+        reader.start()
+        sys.stderr.write("AUDIO_READY\n")
+        sys.stderr.flush()
+
         while not stop_event.is_set():
             stop_event.wait(0.2)
     except KeyboardInterrupt:
         pass
     finally:
         stop_event.set()
-        for st in (in_stream, out_stream):
+        for st in streams:
             try:
-                st.stop()
+                st.abort()
+            except Exception:
+                pass
+            try:
                 st.close()
             except Exception:
                 pass

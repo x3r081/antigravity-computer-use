@@ -104,6 +104,17 @@ export class SafetyManager {
         if (base && base !== target) fields.push(base);
         if (stem && stem !== base) fields.push(stem);
       }
+      if (Array.isArray(candidate.args)) {
+        for (const a of candidate.args) {
+          const rawA = String(a || '').trim().toLowerCase();
+          if (!rawA) continue;
+          fields.push(rawA);
+          const baseA = path.basename(rawA.replace(/\\/g, '/'));
+          const stemA = baseA.replace(/\.(exe|app|lnk|bat|cmd|msi|sh)$/i, '');
+          if (baseA && baseA !== rawA) fields.push(baseA);
+          if (stemA && stemA !== baseA) fields.push(stemA);
+        }
+      }
     }
     if (fields.length === 0) return null;
     return this.protectedApps.find((pattern) =>
@@ -289,7 +300,7 @@ export function sanitizeForAudit(params) {
     return params.map((item) => sanitizeForAudit(item));
   }
   if (!params || typeof params !== 'object') return params;
-  const redactedKeys = new Set(['text', 'value', 'content', 'password', 'secret']);
+  const redactedKeys = new Set(['text', 'value', 'content', 'password', 'secret', 'token', 'apikey', 'api_key']);
   const out = {};
   for (const [k, v] of Object.entries(params)) {
     if (redactedKeys.has(k.toLowerCase()) && typeof v === 'string') {

@@ -100,8 +100,9 @@ def _ensure_overlay():
     global _OVERLAY_STARTED
     if not OVERLAY_ENABLED:
         return
-    if _OVERLAY_STARTED:
+    if _OVERLAY_STARTED and OVERLAY.is_running():
         return
+    _OVERLAY_STARTED = False
     # Skip launching visual overlay on non-interactive/headless sandbox desktops
     # so automated CI/sandbox tests stay fast and clean.
     try:
@@ -112,8 +113,8 @@ def _ensure_overlay():
         disp = list_displays()
         primary = next((d for d in disp["displays"] if d.get("primary")), disp["displays"][0] if disp["displays"] else None)
         bounds = primary["bounds"] if primary else disp["virtualBounds"]
-        OVERLAY.start(bounds)
-        _OVERLAY_STARTED = True
+        OVERLAY.start(bounds, virtual_bounds=disp["virtualBounds"])
+        _OVERLAY_STARTED = OVERLAY.is_running()
     except Exception:
         pass
 
@@ -173,8 +174,40 @@ auto.SetGlobalSearchTimeout(1.0)
 MOUSE = pynput_mouse.Controller()
 KEYBOARD = pynput_kb.Controller()
 
-# Cached live uiautomation.Control objects from the latest inspection.
+# Cached live uiautomation.Control objects + owning window metadata from the latest inspection.
 ELEMENT_CACHE: dict[str, auto.Control] = {}
+ELEMENT_CACHE_META: dict[str, dict] = {}
+_ELEMENT_CACHE_GEN = 0
+
+_PROTECTED_PROCESS_HINTS = (
+    "1password", "bitwarden", "keepass", "keepassxc", "lastpass", "dashlane",
+    "enpass", "roboform", "authy", "consent", "credentialuibroker", "logonui",
+    "lockapp", "sechealthui",
+)
+
+
+def _is_protected_process_name(proc_name: str) -> bool:
+    low = (proc_name or "").strip().lower().removesuffix(".exe")
+    if not low:
+        return False
+    return any(h in low for h in _PROTECTED_PROCESS_HINTS)
+
+
+def _is_password_control_or_ancestor(ctrl, max_levels: int = 3) -> bool:
+    cur = ctrl
+    for _ in range(max_levels + 1):
+        if cur is None:
+            return False
+        try:
+            if bool(getattr(cur, "IsPassword", False)):
+                return True
+        except Exception:
+            pass
+        try:
+            cur = cur.GetParentControl()
+        except Exception:
+            break
+    return False
 
 INTERACTIVE_TYPES = {
     "ButtonControl",
@@ -331,11 +364,13 @@ def list_displays(use_cache: bool = False) -> dict:
         mons = sct.monitors
         virtual = mons[0]
         displays = []
+        has_origin_primary = any(int(m["left"]) == 0 and int(m["top"]) == 0 for m in mons[1:])
         for idx, m in enumerate(mons[1:]):
+            is_primary = (int(m["left"]) == 0 and int(m["top"]) == 0) if has_origin_primary else (idx == 0)
             displays.append({
                 "index": idx,
                 "name": m.get("name") or f"DISPLAY{idx + 1}",
-                "primary": bool(m.get("is_primary", idx == 0)),
+                "primary": is_primary,
                 "scaleFactor": 1.0,
                 "bounds": {
                     "x": int(m["left"]),
@@ -403,6 +438,8 @@ _U32.GetWindowTextW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
 _U32.GetWindowTextW.restype = ctypes.c_int
 _U32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
 _U32.GetWindowThreadProcessId.restype = wt.DWORD
+_DWM.DwmGetWindowAttribute.argtypes = [wt.HWND, wt.DWORD, ctypes.c_void_p, wt.DWORD]
+_DWM.DwmGetWindowAttribute.restype = ctypes.c_long
 
 
 def _is_click_through_window(hwnd_str: str) -> bool:
@@ -448,13 +485,28 @@ def window_at_point(x: int, y: int):
                         h = rect.bottom - rect.top
                         if w > 10 and h > 10 and rect.left <= px < rect.right and rect.top <= py < rect.bottom:
                             _U32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-                            if int(pid.value) not in own_pids:
+                            pid_val = int(pid.value)
+                            if pid_val not in own_pids:
                                 tlen = _U32.GetWindowTextLengthW(hwnd)
+                                title = ""
                                 if tlen > 0:
                                     buf = ctypes.create_unicode_buffer(tlen + 1)
                                     _U32.GetWindowTextW(hwnd, buf, tlen + 1)
                                     title = buf.value.strip()
-                                    if title and title.lower() not in ("program manager", "windows input experience"):
+                                if title:
+                                    if title.lower() not in ("program manager", "windows input experience"):
+                                        return _describe_hwnd(int(hwnd), fg)
+                                else:
+                                    # Do not ignore untitled elevated, protected, or non-tool windows
+                                    # (e.g. borderless credential/UAC/password dialogs).
+                                    pname, is_elev = _process_info(pid_val)
+                                    pname_low = pname.lower()
+                                    is_toolwin = bool(ex & 0x00000080)  # WS_EX_TOOLWINDOW
+                                    shell_chrome = pname_low in (
+                                        "explorer", "shellexperiencehost", "searchhost",
+                                        "startmenuexperiencehost", "textinputhost", "dwm",
+                                    )
+                                    if is_elev or _is_protected_process_name(pname) or (not is_toolwin and not shell_chrome and pname_low):
                                         return _describe_hwnd(int(hwnd), fg)
             hwnd = _U32.GetWindow(hwnd, 2)  # GW_HWNDNEXT
     except Exception:
@@ -625,13 +677,14 @@ def manage_window(hwnd_str: str = "", action: str = "", x=None, y=None, width=No
     elif act == "close":
         auto.PostMessage(target, 0x0010, 0, 0)  # WM_CLOSE
     elif act == "move_resize":
+        if auto.IsIconic(target) or auto.IsZoomed(target):
+            auto.ShowWindow(target, auto.SW.Restore)
+            time.sleep(0.05)
         rect = auto.GetWindowRect(target)
         nx = int(x) if x is not None else (int(rect.left) if rect else 0)
         ny = int(y) if y is not None else (int(rect.top) if rect else 0)
         nw = int(width) if width is not None else (max(100, int(rect.width())) if rect else 640)
         nh = int(height) if height is not None else (max(100, int(rect.height())) if rect else 480)
-        if auto.IsIconic(target) or auto.IsZoomed(target):
-            auto.ShowWindow(target, auto.SW.Restore)
         auto.MoveWindow(target, nx, ny, nw, nh, 1)
     else:
         raise RuntimeError(f"Unsupported window action: {action}")
@@ -687,11 +740,12 @@ def inspect_ui(
     if not target or not root:
         raise RuntimeError("No foreground window available to inspect.")
 
+    global _ELEMENT_CACHE_GEN
     win_info = _describe_hwnd(target, fg)
     proc_low = (win_info.get("processName") or "").lower().removesuffix(".exe")
     is_web_host = proc_low in _WEB_HOST_PROCESSES
 
-    ELEMENT_CACHE.clear()
+    new_cache: dict[str, auto.Control] = {}
     results = []
     q = (query or "").strip().lower()
     effective_depth = max(int(max_depth), 26 if (is_web_host or q) else int(max_depth))
@@ -759,7 +813,10 @@ def inspect_ui(
                             if query_match:
                                 patterns = []
                                 val = None
-                                is_pwd = bool(ctrl.IsPassword) if ct_full in ("EditControl", "DocumentControl", "CustomControl") else False
+                                try:
+                                    is_pwd = bool(getattr(ctrl, "IsPassword", False))
+                                except Exception:
+                                    is_pwd = False
 
                                 # Query only relevant COM patterns for known standard control types (~55% fewer COM calls).
                                 check_all = ct_full not in (
@@ -843,7 +900,7 @@ def inspect_ui(
 
                                 if include:
                                     ref_id = f"e{len(results) + 1}"
-                                    ELEMENT_CACHE[ref_id] = ctrl
+                                    new_cache[ref_id] = ctrl
                                     b = _rect_to_dict(br)
                                     item = {
                                         "ref": ref_id,
@@ -875,6 +932,25 @@ def inspect_ui(
             except Exception:
                 pass
 
+    # Only replace cached e* refs when we actually collected results OR ran an unfiltered full inspection
+    # (prevents an empty filtered query from wiping valid live refs; preserves cursor_0).
+    if new_cache or not q:
+        _ELEMENT_CACHE_GEN += 1
+        gen = _ELEMENT_CACHE_GEN
+        for k in list(ELEMENT_CACHE.keys()):
+            if k != "cursor_0":
+                ELEMENT_CACHE.pop(k, None)
+                ELEMENT_CACHE_META.pop(k, None)
+        meta_entry = {
+            "hwnd": int(target),
+            "pid": int(win_info.get("pid") or 0),
+            "isElevated": bool(win_info.get("isElevated")),
+            "gen": gen,
+        }
+        for k, c in new_cache.items():
+            ELEMENT_CACHE[k] = c
+            ELEMENT_CACHE_META[k] = dict(meta_entry)
+
     return {
         "windowHandle": win_info["hwnd"],
         "windowTitle": win_info["title"],
@@ -901,9 +977,16 @@ def inspect_point(x=None, y=None) -> dict:
         win = _describe_hwnd(fg, fg)
     win_bounds = (win or {}).get("bounds") or {"x": 0, "y": 0, "width": 0, "height": 0}
 
+    own_pids = {os.getpid()}
+    ov_pid = OVERLAY.overlay_pid()
+    if ov_pid:
+        own_pids.add(ov_pid)
+
     ctrl = None
     try:
-        ctrl = auto.ControlFromPoint(px, py)
+        cand_ctrl = auto.ControlFromPoint(px, py)
+        if cand_ctrl is not None and int(getattr(cand_ctrl, "ProcessId", 0) or 0) not in own_pids:
+            ctrl = cand_ctrl
     except Exception:
         ctrl = None
 
@@ -931,12 +1014,13 @@ def inspect_point(x=None, y=None) -> dict:
     nearby_label = ""
     if ctrl is not None:
         try:
+            is_pwd = _is_password_control_or_ancestor(ctrl, max_levels=3)
             ct_full = ctrl.ControlTypeName or "Unknown"
             ct_short = _short_type(ct_full)
-            name = (ctrl.Name or "").strip()
+            name = "" if is_pwd else (ctrl.Name or "").strip()
             auto_id = (ctrl.AutomationId or "").strip()
             try:
-                help_text = (ctrl.HelpText or "").strip()
+                help_text = "" if is_pwd else (ctrl.HelpText or "").strip()
             except Exception:
                 help_text = ""
             try:
@@ -962,7 +1046,7 @@ def inspect_point(x=None, y=None) -> dict:
 
             # If the hovered icon has no visible name/tooltip (e.g. a tiny dropdown arrow next to "Search a product"),
             # grab the closest named sibling or parent label for context!
-            if not name and not help_text:
+            if not is_pwd and not name and not help_text:
                 try:
                     par = ctrl.GetParentControl()
                     if par is not None:
@@ -974,6 +1058,8 @@ def inspect_point(x=None, y=None) -> dict:
                             best_dist = 1e9
                             for sib in (par.GetChildren() or [])[:12]:
                                 try:
+                                    if bool(getattr(sib, "IsPassword", False)):
+                                        continue
                                     sn = (sib.Name or "").strip()
                                     if not sn or len(sn) > 80:
                                         continue
@@ -994,16 +1080,25 @@ def inspect_point(x=None, y=None) -> dict:
 
             ref_id = "cursor_0"
             ELEMENT_CACHE[ref_id] = ctrl
+            ELEMENT_CACHE_META[ref_id] = {
+                "hwnd": _parse_hwnd((win or {}).get("hwnd", "")),
+                "pid": int((win or {}).get("pid") or getattr(ctrl, "ProcessId", 0) or 0),
+                "isElevated": bool((win or {}).get("isElevated")),
+                "gen": _ELEMENT_CACHE_GEN,
+            }
             element = {
                 "ref": ref_id,
                 "controlType": ct_short,
-                "name": name[:120],
+                "name": "<password>" if is_pwd else name[:120],
                 "enabled": bool(ctrl.IsEnabled),
                 "focused": bool(ctrl.HasKeyboardFocus),
                 "bounds": b,
                 "center": {"x": b["x"] + b["width"] // 2, "y": b["y"] + b["height"] // 2},
                 "patterns": patterns,
             }
+            if is_pwd:
+                element["isPassword"] = True
+                element["value"] = "<password>"
             if help_text:
                 element["helpText"] = help_text[:120]
             if auto_id:
@@ -1133,6 +1228,7 @@ def _capture_validation_snapshot(region: dict | None = None) -> dict:
             "region": {"x": x1, "y": y1, "width": x2 - x1, "height": y2 - y1},
         }
     except Exception:
+        _reset_sct()
         return {"fg": fg_sig, "samples": None, "count": 0, "region": None}
 
 
@@ -1238,13 +1334,61 @@ def _try_uia_invoke(ctrl, ref_id: str):
     return None
 
 
-def click_element(ref_id: str = "", method: str = "auto", button: str = "left", clicks: int = 1, fallback_x: int = 0, fallback_y: int = 0) -> dict:
+def _resolve_cached_element(ref_id: str, expected_hwnd_str: str = ""):
+    """Return (ctrl, meta) only if the cached UIA element still matches the expected/live owning window."""
+    ctrl = ELEMENT_CACHE.get(ref_id)
+    meta = ELEMENT_CACHE_META.get(ref_id) or {}
+    expected_hwnd = _parse_hwnd(expected_hwnd_str)
+    meta_hwnd = int(meta.get("hwnd") or 0)
+    if ctrl is not None:
+        if expected_hwnd and meta_hwnd and expected_hwnd != meta_hwnd:
+            return None, {"hwnd": expected_hwnd}
+        if meta_hwnd:
+            try:
+                if not auto.IsWindow(meta_hwnd):
+                    ELEMENT_CACHE.pop(ref_id, None)
+                    ELEMENT_CACHE_META.pop(ref_id, None)
+                    return None, meta
+            except Exception:
+                pass
+    return ctrl, (meta or ({"hwnd": expected_hwnd} if expected_hwnd else {}))
+
+
+def _assert_point_not_obscured_by_other_window(cx: int, cy: int, meta: dict):
+    """Before a physical click fallback, ensure a covering/elevated window hasn't moved over the element."""
+    owner_hwnd = int((meta or {}).get("hwnd") or 0)
+    owner_pid = int((meta or {}).get("pid") or 0)
+    owner_elev = bool((meta or {}).get("isElevated"))
+    win_at = window_at_point(cx, cy)
+    if not win_at:
+        return
+    at_hwnd = _parse_hwnd(win_at.get("hwnd", ""))
+    at_pid = int(win_at.get("pid") or 0)
+    at_elev = bool(win_at.get("isElevated"))
+    at_proc = win_at.get("processName") or ""
+    if (at_elev and not owner_elev) or _is_protected_process_name(at_proc):
+        if not owner_hwnd or at_hwnd != owner_hwnd:
+            lbl = win_at.get("title") or at_proc or win_at.get("hwnd") or "protected window"
+            raise WindowFocusChangedError(
+                f'WINDOW_FOCUS_CHANGED: Protected/elevated window "{lbl}" now covers target coordinates ({cx}, {cy}). '
+                "Refusing to click through onto another window."
+            )
+    if owner_hwnd and at_hwnd and at_hwnd != owner_hwnd and (not owner_pid or at_pid != owner_pid):
+        lbl = win_at.get("title") or at_proc or win_at.get("hwnd") or "another window"
+        raise WindowFocusChangedError(
+            f'WINDOW_FOCUS_CHANGED: Window "{lbl}" now covers the target element at ({cx}, {cy}). '
+            "Focus the target window or re-inspect UI before clicking."
+        )
+
+
+def click_element(ref_id: str = "", method: str = "auto", button: str = "left", clicks: int = 1, fallback_x=None, fallback_y=None, expected_hwnd: str = "") -> dict:
     _ensure_overlay()
     _assert_not_user_stopped()
-    ctrl = ELEMENT_CACHE.get(ref_id)
+    ctrl, meta = _resolve_cached_element(ref_id, expected_hwnd)
     mode = (method or "auto").lower()
 
-    cx, cy = int(fallback_x), int(fallback_y)
+    cx = int(fallback_x) if fallback_x is not None else None
+    cy = int(fallback_y) if fallback_y is not None else None
     el_name = ref_id
     if ctrl is not None:
         try:
@@ -1260,12 +1404,20 @@ def click_element(ref_id: str = "", method: str = "auto", button: str = "left", 
         except Exception:
             pass
 
+    if ctrl is None and (cx is None or cy is None):
+        return {
+            "ok": False,
+            "error": "ELEMENT_STALE",
+            "ref": ref_id,
+            "message": f'Element "{ref_id}" is no longer cached or its window changed, and no fallback coordinates were supplied. Re-run inspect_ui.',
+        }
+
     # Prefer background UI Automation patterns when method="invoke" OR when
     # method="auto" with BACKGROUND_FIRST enabled (left single-click): acts in
     # the background WITHOUT touching the user's real mouse cursor or focus!
     prefer_bg = (mode == "invoke") or (mode == "auto" and BACKGROUND_FIRST and button == "left" and clicks == 1)
     if ctrl is not None and prefer_bg:
-        val_region = _region_around_point(cx, cy, 220) if (cx or cy) else None
+        val_region = _region_around_point(cx, cy, 220) if (cx is not None and cy is not None and (cx or cy)) else None
         before_snap = _capture_validation_snapshot(val_region)
         try:
             invoked = _try_uia_invoke(ctrl, ref_id)
@@ -1275,15 +1427,26 @@ def click_element(ref_id: str = "", method: str = "auto", button: str = "left", 
             invoked = None
         if invoked is not None:
             OVERLAY.set_status(f"Computer Use • Background UIA: {el_name}", "invoke")
-            OVERLAY.show_click_ripple(cx, cy, "invoke", f"Computer Use • UIA: {el_name}")
+            if cx is not None and cy is not None:
+                OVERLAY.show_click_ripple(cx, cy, "invoke", f"Computer Use • UIA: {el_name}")
             if VERIFY_VISUAL and before_snap.get("samples") is not None:
                 time.sleep(0.015)
             after_snap = _capture_validation_snapshot(before_snap.get("region") or val_region)
             invoked["background"] = True
-            invoked["x"] = cx
-            invoked["y"] = cy
+            invoked["x"] = cx if cx is not None else 0
+            invoked["y"] = cy if cy is not None else 0
             invoked["verification"] = _compare_validation_snapshots(before_snap, after_snap, action=f"click_element({el_name})")
             return invoked
+
+    if cx is None or cy is None:
+        return {
+            "ok": False,
+            "error": "ELEMENT_NO_BOUNDS",
+            "ref": ref_id,
+            "message": f'Element "{el_name}" has no clickable screen bounds for physical click fallback.',
+        }
+
+    _assert_point_not_obscured_by_other_window(cx, cy, meta)
 
     try:
         res = click(cx, cy, button=button, clicks=clicks, action_label=f"Clicking {el_name}")
@@ -1344,11 +1507,12 @@ def _is_focus_matching_target(fc: dict | None, target_name: str, target_aid: str
     return False
 
 
-def set_element_value(ref_id: str = "", value: str = "", clear_first: bool = True, press_enter: bool = False, fallback_x: int = 0, fallback_y: int = 0) -> dict:
+def set_element_value(ref_id: str = "", value: str = "", clear_first: bool = True, press_enter: bool = False, fallback_x=None, fallback_y=None, expected_hwnd: str = "") -> dict:
     _ensure_overlay()
     _assert_not_user_stopped()
-    ctrl = ELEMENT_CACHE.get(ref_id)
-    cx, cy = int(fallback_x), int(fallback_y)
+    ctrl, meta = _resolve_cached_element(ref_id, expected_hwnd)
+    cx = int(fallback_x) if fallback_x is not None else None
+    cy = int(fallback_y) if fallback_y is not None else None
     el_name = ref_id
     el_ct = ""
     el_aid = ""
@@ -1369,6 +1533,14 @@ def set_element_value(ref_id: str = "", value: str = "", clear_first: bool = Tru
         except Exception:
             pass
 
+    if ctrl is None and (cx is None or cy is None):
+        return {
+            "ok": False,
+            "error": "ELEMENT_STALE",
+            "ref": ref_id,
+            "message": f'Element "{ref_id}" is no longer cached or its window changed, and no fallback coordinates were supplied. Re-run inspect_ui.',
+        }
+
     # Hard guard: never click a column header, tab, or titlebar when trying to edit a value!
     if el_ct in ("HeaderItemControl", "HeaderControl", "TitleBarControl", "TabItemControl"):
         return {
@@ -1388,7 +1560,8 @@ def set_element_value(ref_id: str = "", value: str = "", clear_first: bool = Tru
             vp = ctrl.GetPattern(auto.PatternId.ValuePattern)
             if vp and not vp.IsReadOnly:
                 OVERLAY.set_status(f"Computer Use • Setting {el_name}", "invoke")
-                OVERLAY.show_click_ripple(cx, cy, "invoke", f"Computer Use • UIA Set: {el_name}")
+                if cx is not None and cy is not None:
+                    OVERLAY.show_click_ripple(cx, cy, "invoke", f"Computer Use • UIA Set: {el_name}")
                 target_val = str(value or "")
                 vp.SetValue(target_val, waitTime=0)
                 readback_ok = True
@@ -1414,6 +1587,16 @@ def set_element_value(ref_id: str = "", value: str = "", clear_first: bool = Tru
                 }
         except Exception:
             pass
+
+    if cx is None or cy is None:
+        return {
+            "ok": False,
+            "error": "ELEMENT_NO_BOUNDS",
+            "ref": ref_id,
+            "message": f'Element "{el_name}" has no clickable screen bounds to focus for typing.',
+        }
+
+    _assert_point_not_obscured_by_other_window(cx, cy, meta)
 
     # Focus-verified + editability-verified click-and-type path:
     # 1) Handles standard inputs & ComboBoxes (Word Font Size, forms),
@@ -1456,19 +1639,21 @@ def set_element_value(ref_id: str = "", value: str = "", clear_first: bool = Tru
                     f'instead of "{el_name}". This prevents accidentally overwriting selected text in the document.'
                 ),
             }
-        # CRITICAL UNIVERSAL GUARD: never send Ctrl+A or text to a non-editable header/button/label!
-        if not _is_focus_editable(fc):
-            return {
-                "ok": False,
-                "error": "NON_EDITABLE_CONTROL",
-                "ref": ref_id,
-                "targetName": el_name,
-                "focusedControl": {"name": fc.get("name", ""), "controlType": fc.get("controlType", "")},
-                "message": (
-                    f'Refused to send Ctrl+A/text because "{fc.get("name") or el_name}" ({fc.get("controlType")}) '
-                    "is not an editable text input. Click the actual editable cell/field value instead."
-                ),
-            }
+
+    # CRITICAL UNIVERSAL GUARD (even when ctrl fell back to coordinates):
+    # never send Ctrl+A or text to a non-editable header/button/label!
+    if fc is not None and not _is_focus_editable(fc):
+        return {
+            "ok": False,
+            "error": "NON_EDITABLE_CONTROL",
+            "ref": ref_id,
+            "targetName": el_name,
+            "focusedControl": {"name": fc.get("name", ""), "controlType": fc.get("controlType", "")},
+            "message": (
+                f'Refused to send Ctrl+A/text because "{fc.get("name") or el_name}" ({fc.get("controlType")}) '
+                "is not an editable text input. Click the actual editable cell/field value instead."
+            ),
+        }
 
     # For Ribbon ComboBoxes (like Word Font Size), clicking selects the current number cleanly;
     # avoid Ctrl+A bubbling to the document if the box doesn't handle Ctrl+A locally!
@@ -1621,7 +1806,7 @@ def capture_screenshot(
             f"Screen capture failed ({capture_err}). The Windows desktop may be locked or non-interactive."
         )
 
-    if out_w != w or out_h != h:
+    if img.width != out_w or img.height != out_h:
         img = img.resize((out_w, out_h), Image.Resampling.BILINEAR)
 
     has_last_click = (
@@ -1929,15 +2114,20 @@ def click(x: int, y: int, button: str = "left", clicks: int = 1, modifiers=None,
         _verify_cursor_moved(tx, ty)
 
         mod_keys = [_resolve_key(m) for m in (modifiers or [])]
-        for mk in mod_keys:
-            KEYBOARD.press(mk)
+        pressed_mods = []
         try:
+            for mk in mod_keys:
+                KEYBOARD.press(mk)
+                pressed_mods.append(mk)
             btn = _pynput_button(button)
             count = max(1, min(3, int(clicks or 1)))
             MOUSE.click(btn, count)
         finally:
-            for mk in reversed(mod_keys):
-                KEYBOARD.release(mk)
+            for mk in reversed(pressed_mods):
+                try:
+                    KEYBOARD.release(mk)
+                except Exception:
+                    pass
         if RESTORE_CURSOR:
             time.sleep(0.015)
             MOUSE.position = (orig_x, orig_y)
@@ -2011,25 +2201,33 @@ def drag(start_x: int, start_y: int, end_x: int, end_y: int, button: str = "left
 
     OVERLAY.show_click_ripple(sx, sy, "left", "Computer Use • Dragging...")
     OVERLAY.mark_agent_input_start()
+    btn_pressed = False
     try:
         _send_mouse_move(sx, sy)
         time.sleep(0.04)
         _verify_cursor_moved(sx, sy)
         MOUSE.press(btn)
-        time.sleep(0.055)
-        n = max(12, min(60, int(steps or 24)))
-        step_s = max(0.008, (max(240, int(duration_ms or 360)) / 1000.0) / n)
-        for i in range(1, n + 1):
-            if OVERLAY.is_user_stopped():
-                MOUSE.release(btn)
-                _assert_not_user_stopped()
-            t = i / float(n)
-            nx, ny = round(sx + (ex - sx) * t), round(sy + (ey - sy) * t)
-            _send_mouse_move(nx, ny)
-            OVERLAY.move_ai_cursor(nx, ny)
-            time.sleep(step_s)
-        time.sleep(0.055)
-        MOUSE.release(btn)
+        btn_pressed = True
+        try:
+            time.sleep(0.055)
+            n = max(12, min(60, int(steps or 24)))
+            step_s = max(0.008, (max(240, int(duration_ms or 360)) / 1000.0) / n)
+            for i in range(1, n + 1):
+                if OVERLAY.is_user_stopped():
+                    _assert_not_user_stopped()
+                t = i / float(n)
+                nx, ny = round(sx + (ex - sx) * t), round(sy + (ey - sy) * t)
+                _send_mouse_move(nx, ny)
+                OVERLAY.move_ai_cursor(nx, ny)
+                time.sleep(step_s)
+            time.sleep(0.055)
+        finally:
+            if btn_pressed:
+                try:
+                    MOUSE.release(btn)
+                except Exception:
+                    pass
+                btn_pressed = False
         OVERLAY.show_click_ripple(ex, ey, "left", "Computer Use • Drag complete")
         if RESTORE_CURSOR:
             time.sleep(0.05)
@@ -2091,15 +2289,22 @@ def press_keys(keys, repeat: int = 1, _skip_verify: bool = False) -> dict:
             _assert_not_user_stopped()
             if r > 0:
                 _yield_if_user_moving("keyboard")
-            for k in resolved:
-                KEYBOARD.press(k)
-                if len(resolved) > 1:
-                    time.sleep(0.012)
-            time.sleep(0.02)
-            for k in reversed(resolved):
-                KEYBOARD.release(k)
-                if len(resolved) > 1:
-                    time.sleep(0.01)
+            pressed_keys = []
+            try:
+                for k in resolved:
+                    KEYBOARD.press(k)
+                    pressed_keys.append(k)
+                    if len(resolved) > 1:
+                        time.sleep(0.012)
+                time.sleep(0.02)
+            finally:
+                for k in reversed(pressed_keys):
+                    try:
+                        KEYBOARD.release(k)
+                    except Exception:
+                        pass
+                    if len(resolved) > 1:
+                        time.sleep(0.01)
             if r + 1 < count:
                 time.sleep(0.035)
     finally:
@@ -2139,8 +2344,10 @@ def type_text(text: str = "", clear_first: bool = False, press_enter: bool = Fal
     OVERLAY.mark_agent_input_start("keyboard")
     try:
         if clear_first:
+            _assert_same_foreground_window(initial_fg)
             press_keys(["ctrl", "a"], 1, _skip_verify=True)
             time.sleep(0.025)
+            _assert_same_foreground_window(initial_fg)
             press_keys(["backspace"], 1, _skip_verify=True)
             time.sleep(0.025)
 
@@ -2223,44 +2430,55 @@ def overlay_annotate(annotations=None, duration_ms: int = 4000, clear: bool = Fa
 # Lightweight Hookless User-Action Workflow Recorder (only active on demand)
 # =============================================================================
 _REC_LOCK = threading.Lock()
-_REC_ACTIVE = False
+_REC_STOP_EVENT: threading.Event | None = None
 _REC_EVENTS: list[dict] = []
 _REC_THREAD = None
 
 
-def _user_recorder_loop():
-    global _REC_ACTIVE
+def _user_recorder_loop(stop_ev: threading.Event):
     user32 = ctypes.windll.user32
     VK_LBUTTON = 0x01
     was_down = False
     last_click_ts = 0.0
     try:
         with auto.UIAutomationInitializerInThread():
-            while True:
-                with _REC_LOCK:
-                    if not _REC_ACTIVE:
-                        break
+            while not stop_ev.is_set():
                 down = bool(user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000)
                 now = time.monotonic()
                 if down and not was_down and (now - last_click_ts) > 0.22:
                     last_click_ts = now
                     try:
                         cx, cy = auto.GetCursorPos()
+                        own_pids = {os.getpid()}
+                        ov_pid = OVERLAY.overlay_pid()
+                        if ov_pid:
+                            own_pids.add(ov_pid)
                         win = window_at_point(cx, cy) or get_foreground_window()
+                        win_pid = int((win or {}).get("pid") or 0)
+                        win_proc = (win or {}).get("processName") or ""
+                        if win_pid in own_pids or bool((win or {}).get("isElevated")) or _is_protected_process_name(win_proc):
+                            was_down = down
+                            time.sleep(0.045)
+                            continue
                         ctrl_name = ""
                         ctrl_type = ""
                         is_pwd = False
                         try:
                             el = auto.ControlFromPoint(cx, cy)
                             if el:
-                                ctrl_name = (el.Name or "").strip()
-                                ctrl_type = (el.ControlTypeName or "").replace("Control", "")
-                                is_pwd = bool(getattr(el, "IsPassword", False))
+                                if int(getattr(el, "ProcessId", 0) or 0) in own_pids:
+                                    was_down = down
+                                    time.sleep(0.045)
+                                    continue
+                                is_pwd = _is_password_control_or_ancestor(el, max_levels=3)
+                                if not is_pwd:
+                                    ctrl_name = (el.Name or "").strip()
+                                    ctrl_type = (el.ControlTypeName or "").replace("Control", "")
                         except Exception:
                             pass
                         if not is_pwd:
                             win_meta = {
-                                "processName": (win or {}).get("processName", ""),
+                                "processName": win_proc,
                                 "title": (win or {}).get("title", ""),
                             }
                             if ctrl_name and len(ctrl_name) <= 80:
@@ -2281,7 +2499,7 @@ def _user_recorder_loop():
                                     "window": win_meta,
                                 }
                             with _REC_LOCK:
-                                if _REC_ACTIVE and len(_REC_EVENTS) < 60:
+                                if _REC_STOP_EVENT is stop_ev and not stop_ev.is_set() and len(_REC_EVENTS) < 60:
                                     _REC_EVENTS.append(ev)
                     except Exception:
                         pass
@@ -2292,21 +2510,31 @@ def _user_recorder_loop():
 
 
 def start_user_recording() -> dict:
-    global _REC_ACTIVE, _REC_EVENTS, _REC_THREAD
+    global _REC_STOP_EVENT, _REC_EVENTS, _REC_THREAD
+    old_ev = None
+    old_th = None
     with _REC_LOCK:
+        old_ev = _REC_STOP_EVENT
+        old_th = _REC_THREAD
+        if old_ev is not None:
+            old_ev.set()
         _REC_EVENTS = []
-        if not _REC_ACTIVE:
-            _REC_ACTIVE = True
-            _REC_THREAD = threading.Thread(target=_user_recorder_loop, daemon=True)
-            _REC_THREAD.start()
+        new_ev = threading.Event()
+        _REC_STOP_EVENT = new_ev
+        _REC_THREAD = threading.Thread(target=_user_recorder_loop, args=(new_ev,), daemon=True)
+        _REC_THREAD.start()
+    if old_th and old_th.is_alive():
+        old_th.join(timeout=0.3)
     OVERLAY.set_status("Computer Use • ⏺ Recording workflow...", "active")
     return {"ok": True, "recording": True}
 
 
 def stop_user_recording() -> dict:
-    global _REC_ACTIVE, _REC_EVENTS, _REC_THREAD
+    global _REC_STOP_EVENT, _REC_EVENTS, _REC_THREAD
     with _REC_LOCK:
-        _REC_ACTIVE = False
+        if _REC_STOP_EVENT is not None:
+            _REC_STOP_EVENT.set()
+        _REC_STOP_EVENT = None
         events = list(_REC_EVENTS)
         _REC_EVENTS = []
         th = _REC_THREAD
@@ -2335,6 +2563,7 @@ def overlay_control(action: str = "status", message: str = "") -> dict:
     elif act == "resume":
         _ensure_overlay()
         OVERLAY.set_user_stopped(False)
+        OVERLAY.show()
         if message:
             OVERLAY.set_status(message, "active")
     elif act == "live_on":
@@ -2437,8 +2666,9 @@ def handle_command(cmd: str, p: dict):
             method=str(p.get("method", "auto")),
             button=str(p.get("button", "left")),
             clicks=int(p.get("clicks", 1)),
-            fallback_x=int(p.get("fallbackX", 0)),
-            fallback_y=int(p.get("fallbackY", 0)),
+            fallback_x=p.get("fallbackX"),
+            fallback_y=p.get("fallbackY"),
+            expected_hwnd=str(p.get("expectedHwnd", "") or ""),
         )
     if cmd == "set_element_value":
         return set_element_value(
@@ -2446,8 +2676,9 @@ def handle_command(cmd: str, p: dict):
             value=str(p.get("value", "")),
             clear_first=bool(p.get("clearFirst", True)),
             press_enter=bool(p.get("pressEnter", False)),
-            fallback_x=int(p.get("fallbackX", 0)),
-            fallback_y=int(p.get("fallbackY", 0)),
+            fallback_x=p.get("fallbackX"),
+            fallback_y=p.get("fallbackY"),
+            expected_hwnd=str(p.get("expectedHwnd", "") or ""),
         )
     if cmd == "mouse_button":
         return mouse_button(int(p.get("x", 0)), int(p.get("y", 0)), p.get("button", "left"), p.get("action", "down"))
@@ -2500,6 +2731,10 @@ def main():
             except Exception as exc:
                 write_msg({"id": req_id, "ok": False, "error": str(exc)})
     finally:
+        try:
+            stop_user_recording()
+        except Exception:
+            pass
         _reset_sct()
         OVERLAY.close()
 

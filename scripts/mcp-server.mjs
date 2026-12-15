@@ -98,6 +98,8 @@ const BATCH_ALLOWED_ACTIONS = new Set([
   'wait',
   'annotate_screen',
   'inspect_ui',
+  'inspect_cursor',
+  'click_number_badge',
   'overlay',
 ]);
 
@@ -155,36 +157,63 @@ export function createComputerUseServer(options = {}) {
     });
 
   // Start in-session trigger watcher automatically whenever approved+enabled triggers exist
-  if (automations.getStatus().enabledCount > 0) {
-    automations.startWatcher().catch(() => {});
+  // (skipped when launched inside standalone automation-watcher.mjs or when a standalone watcher already holds the lock)
+  if (!options.skipAutoWatcher && automations.getStatus().enabledCount > 0) {
+    const bgSt = getBackgroundWatcherStatus();
+    if (!bgSt.running) {
+      automations.startWatcher().catch(() => {});
+    }
   }
 
-  function getBgWatcherPidPath() {
-    return path.join(automations.automationsDir, 'watcher.pid');
+  function getBgWatcherLockPath() {
+    return path.join(automations.automationsDir, 'watcher.lock.json');
+  }
+
+  function getBgWatcherStopPath() {
+    return path.join(automations.automationsDir, 'watcher.stop');
+  }
+
+  function isPidAlive(pid) {
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (err) {
+      return err?.code === 'EPERM';
+    }
   }
 
   function getBackgroundWatcherStatus() {
-    const pidPath = getBgWatcherPidPath();
+    const lockPath = getBgWatcherLockPath();
     try {
-      if (!fs.existsSync(pidPath)) return { running: false, pid: null };
-      const pid = Number.parseInt(fs.readFileSync(pidPath, 'utf8').trim(), 10);
+      if (!fs.existsSync(lockPath)) return { running: false, pid: null };
+      const parsed = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+      const pid = Number.parseInt(String(parsed?.pid || ''), 10);
       if (!Number.isFinite(pid) || pid <= 0) return { running: false, pid: null };
-      try {
-        process.kill(pid, 0);
-        return { running: true, pid };
-      } catch {
-        try { fs.unlinkSync(pidPath); } catch {}
-        return { running: false, pid: null };
+      if (isPidAlive(pid)) {
+        return { running: true, pid, startedAt: parsed.startedAt || null };
       }
+      try {
+        fs.unlinkSync(lockPath);
+      } catch {}
+      return { running: false, pid: null };
     } catch {
       return { running: false, pid: null };
     }
   }
 
-  function startBackgroundWatcherProcess() {
+  async function startBackgroundWatcherProcess() {
     const cur = getBackgroundWatcherStatus();
     if (cur.running) return cur;
-    fs.mkdirSync(automations.automationsDir, { recursive: true });
+    // Pause in-session watcher so both processes never double-fire triggers concurrently
+    if (automations.watcherActive) {
+      automations.stopWatcher();
+    }
+    fs.mkdirSync(automations.automationsDir, { recursive: true, mode: 0o700 });
+    const stopPath = getBgWatcherStopPath();
+    try {
+      if (fs.existsSync(stopPath)) fs.unlinkSync(stopPath);
+    } catch {}
     const child = spawn(process.execPath, [WATCHER_SCRIPT_PATH], {
       detached: true,
       stdio: 'ignore',
@@ -192,19 +221,41 @@ export function createComputerUseServer(options = {}) {
       env: { ...process.env, PLUGIN_DATA: path.dirname(automations.automationsDir) },
     });
     child.unref();
-    return { running: true, pid: child.pid };
+    // Wait briefly for the child to write watcher.lock.json so the immediate UI snapshot reflects running=true
+    const deadline = Date.now() + 1800;
+    while (Date.now() < deadline) {
+      const st = getBackgroundWatcherStatus();
+      if (st.running) return st;
+      await sleep(60);
+    }
+    return { running: isPidAlive(child.pid), pid: child.pid };
   }
 
-  function stopBackgroundWatcherProcess() {
+  async function stopBackgroundWatcherProcess() {
     const cur = getBackgroundWatcherStatus();
+    const stopPath = getBgWatcherStopPath();
+    const lockPath = getBgWatcherLockPath();
     if (cur.running && cur.pid) {
-      try { process.kill(cur.pid, 'SIGTERM'); } catch {}
+      // Write cooperative stop flag first (clean teardown on Windows & POSIX without risking PID reuse kill!)
+      try {
+        fs.mkdirSync(automations.automationsDir, { recursive: true, mode: 0o700 });
+        fs.writeFileSync(stopPath, `${cur.pid}\n`, 'utf8');
+      } catch {}
+      const deadline = Date.now() + 1500;
+      while (Date.now() < deadline) {
+        if (!isPidAlive(cur.pid)) break;
+        await sleep(60);
+      }
+      if (isPidAlive(cur.pid) && process.platform !== 'win32') {
+        try {
+          process.kill(cur.pid, 'SIGTERM');
+        } catch {}
+      }
     }
     try {
-      const pidPath = getBgWatcherPidPath();
-      if (fs.existsSync(pidPath)) fs.unlinkSync(pidPath);
+      if (!cur.running && fs.existsSync(lockPath)) fs.unlinkSync(lockPath);
     } catch {}
-    return { running: false, pid: null };
+    return getBackgroundWatcherStatus();
   }
 
   let cachedVirtualBounds = null;
@@ -411,21 +462,25 @@ export function createComputerUseServer(options = {}) {
         obs = await runObserveAfter(args);
       }
 
+      const softFailed = result && typeof result === 'object' && result.ok === false;
       safety.writeAudit({
         tool: toolName,
         params: args,
-        ok: true,
+        ok: !softFailed,
+        errorCode: softFailed ? (result.error || 'ACTION_FAILED') : null,
         foregroundWindow,
         durationMs: Date.now() - started,
       });
 
-      automations.recorder.recordAction({
-        source: 'ai',
-        tool: toolName,
-        args,
-        result,
-        window: foregroundWindow,
-      });
+      if (!softFailed) {
+        automations.recorder.recordAction({
+          source: 'ai',
+          tool: toolName,
+          args,
+          result,
+          window: foregroundWindow,
+        });
+      }
 
       const payload = obs.meta ? { ...result, observation: obs.meta } : result;
       if (obs.imageBlock) {
@@ -519,14 +574,16 @@ export function createComputerUseServer(options = {}) {
       const win = await backend.getWindowAtPoint({ x: px, y: py }).catch(() => null);
       if (win) return { ...win, role: `window at (${px}, ${py})` };
     }
-    const res = await backend.listWindows({ query: '' }).catch(() => null);
-    if (res && Array.isArray(res.windows)) {
-      const hit = res.windows.find((w) => {
-        if (!w || w.isMinimized || !w.bounds) return false;
-        const b = w.bounds;
-        return b.width > 0 && b.height > 0 && px >= b.x && px < b.x + b.width && py >= b.y && py < b.y + b.height;
-      });
-      if (hit) return { ...hit, role: `window at (${px}, ${py})` };
+    if (typeof backend.listWindows === 'function') {
+      const res = await backend.listWindows({ query: '' }).catch(() => null);
+      if (res && Array.isArray(res.windows)) {
+        const hit = res.windows.find((w) => {
+          if (!w || w.isMinimized || !w.bounds) return false;
+          const b = w.bounds;
+          return b.width > 0 && b.height > 0 && px >= b.x && px < b.x + b.width && py >= b.y && py < b.y + b.height;
+        });
+        if (hit) return { ...hit, role: `window at (${px}, ${py})` };
+      }
     }
     return null;
   }
@@ -563,14 +620,20 @@ export function createComputerUseServer(options = {}) {
 
   async function runReadOnly(toolName, args, fn) {
     const started = Date.now();
+    // Skip flooding audit.jsonl with background UI/live status polling ticks (keep errors audited!)
+    const isStatusPoll =
+      (toolName === 'control_center_action' || toolName === 'live_session') &&
+      String(args?.action || 'status').toLowerCase() === 'status';
     try {
       const result = await fn();
-      safety.writeAudit({
-        tool: toolName,
-        params: args,
-        ok: true,
-        durationMs: Date.now() - started,
-      });
+      if (!isStatusPoll) {
+        safety.writeAudit({
+          tool: toolName,
+          params: args,
+          ok: true,
+          durationMs: Date.now() - started,
+        });
+      }
       return result;
     } catch (err) {
       safety.writeAudit({
@@ -966,7 +1029,7 @@ export function createComputerUseServer(options = {}) {
               button === 'left' &&
               clicks === 1 &&
               Array.isArray(el.patterns) &&
-              el.patterns.some((p) => p === 'Invoke' || p === 'Toggle' || p === 'SelectionItem');
+              el.patterns.some((p) => p === 'Invoke' || p === 'Toggle' || p === 'SelectionItem' || p === 'ExpandCollapse');
 
             // Only bring the owning window to the foreground when a physical mouse click is needed.
             // When background UIA invocation is available, leave the user's active window & cursor undisturbed!
@@ -1080,6 +1143,16 @@ export function createComputerUseServer(options = {}) {
                 matched = resolvedLm.element;
               } else if (resolvedLm?.clickPoint && !wantsValue) {
                 matchedLandmark = { id: savedLm.id, nickname: savedLm.nickname, strategy: resolvedLm.strategy };
+                if (needsProtectedTargetCheck(args)) {
+                  const ptWin = await resolveWindowAtPoint(resolvedLm.clickPoint.x, resolvedLm.clickPoint.y);
+                  if (ptWin && safety.matchProtectedCandidate(ptWin)) {
+                    safety.assertInputAllowed({
+                      tool: 'click_by_name',
+                      targetWindows: [ptWin],
+                      allowProtected: Boolean(args.allowProtected),
+                    });
+                  }
+                }
                 if (ui.windowHandle) {
                   await backend.focusWindow({ hwnd: ui.windowHandle }).catch(() => {});
                   await sleep(20);
@@ -1581,7 +1654,7 @@ export function createComputerUseServer(options = {}) {
           safety.assertInputAllowed({ tool: 'batch' });
         }
 
-        const stepDelay = Math.max(0, Math.min(2000, args?.stepDelayMs ?? 30));
+        const stepDelay = Math.max(0, Math.min(2000, args?.stepDelayMs ?? 10));
         const results = [];
 
         for (let i = 0; i < steps.length; i++) {
@@ -1637,7 +1710,8 @@ export function createComputerUseServer(options = {}) {
             } catch {
               parsed = res;
             }
-            if (res?.isError) {
+            const stepSoftFailed = parsed && typeof parsed === 'object' && parsed.ok === false;
+            if (res?.isError || stepSoftFailed) {
               const errCode = parsed?.error || 'STEP_FAILED';
               const errMessage = parsed?.message || `Batch step ${i} (${action}) failed.`;
               safety.writeAudit({
@@ -1717,11 +1791,31 @@ export function createComputerUseServer(options = {}) {
           durationMs: Date.now() - started,
         });
 
+        // Hoist visual verification across mutating steps so NO_VISUAL_CHANGE inside a batch is never silently swallowed
+        const mutatingStepVerifications = results
+          .map((r) => r?.result?.verification)
+          .filter((v) => v && typeof v === 'object' && v.checked);
+        let batchVerification = null;
+        if (mutatingStepVerifications.length > 0) {
+          const anyChanged = mutatingStepVerifications.some((v) => v.visualChanged);
+          const lastWarn = [...mutatingStepVerifications].reverse().find((v) => v.warning === 'NO_VISUAL_CHANGE');
+          batchVerification = anyChanged
+            ? { checked: true, verified: true, visualChanged: true }
+            : {
+                checked: true,
+                verified: false,
+                visualChanged: false,
+                warning: 'NO_VISUAL_CHANGE',
+                hint: lastWarn?.hint || 'NO_VISUAL_CHANGE: None of the batch steps caused a visible change on screen.',
+              };
+        }
+
         const payload = {
           ok: true,
           completedSteps: results.length,
           totalSteps: steps.length,
           durationMs: Date.now() - started,
+          ...(batchVerification ? { verification: batchVerification } : {}),
           results,
           ...(obs.meta ? { observation: obs.meta } : {}),
         };
@@ -2266,13 +2360,14 @@ export function createComputerUseServer(options = {}) {
               target: args.target,
               args: args.args ?? [],
             });
-            if (args.waitMs > 0) {
-              await sleep(Math.min(10000, args.waitMs));
+            const waitDur = args.waitMs === undefined || args.waitMs === null ? 500 : Number(args.waitMs);
+            if (waitDur > 0) {
+              await sleep(Math.min(10000, waitDur));
             }
             return res;
           },
           {
-            targetWindows: args?.target ? [{ role: 'launch target', target: args.target }] : [],
+            targetWindows: args?.target ? [{ role: 'launch target', target: args.target, args: args.args ?? [] }] : [],
           },
         ),
     },
@@ -2732,7 +2827,8 @@ export function createComputerUseServer(options = {}) {
           },
           () => {
             const num = Number(args?.number);
-            const target = activeNumberBadges.byNumber.get(num) || null;
+            const isExpired = !activeNumberBadges.expiresAt || Date.now() > activeNumberBadges.expiresAt + 15000;
+            const target = isExpired ? null : (activeNumberBadges.byNumber.get(num) || null);
             const targetWindows = [];
             if (target && needsProtectedTargetCheck(args)) {
               targetWindows.push({
@@ -2742,7 +2838,16 @@ export function createComputerUseServer(options = {}) {
                 processName: activeNumberBadges.processName,
               });
             }
-            return { targetWindows, context: { target } };
+            return {
+              ...(target && activeNumberBadges.windowHandle
+                ? {
+                    expectedWindowHandle: activeNumberBadges.windowHandle,
+                    expectedWindowTitle: activeNumberBadges.windowTitle,
+                  }
+                : {}),
+              targetWindows,
+              context: { target },
+            };
           },
           () => (activeNumberBadges.windowHandle ? { hwnd: activeNumberBadges.windowHandle } : {}),
         ),
@@ -2778,9 +2883,15 @@ export function createComputerUseServer(options = {}) {
             return textResult({ ok: true, count: list.length, landmarks: list });
           }
           if (act === 'delete') {
-            return textResult(landmarks.remove(args?.idOrNickname || args?.nickname || ''));
+            if (safety.readOnly) {
+              safety.assertInputAllowed({ tool: 'manage_landmarks' });
+            }
+            return textResult(landmarks.remove(args?.idOrNickname || args?.nickname || '', { processName: args?.processName || '' }));
           }
           if (act === 'save') {
+            if (safety.readOnly) {
+              safety.assertInputAllowed({ tool: 'manage_landmarks' });
+            }
             const nick = String(args?.nickname || '').trim();
             if (!nick) throw new Error('Provide "nickname" when saving a UI landmark.');
             const src = String(args?.source || (args?.badgeNumber ? 'badge' : args?.ref ? 'ref' : 'cursor')).toLowerCase();
@@ -2825,6 +2936,16 @@ export function createComputerUseServer(options = {}) {
               windowBounds = pt?.window?.bounds || null;
             }
 
+            if (safety.matchProtectedCandidate({ processName, title: windowTitle })) {
+              safety.assertInputAllowed({
+                tool: 'manage_landmarks',
+                targetWindows: [{ role: 'landmark window', processName, title: windowTitle }],
+                allowProtected: false,
+              });
+            }
+            if (element?.isPassword) {
+              throw new Error('Refusing to save a password input control as a UI landmark.');
+            }
             const saved = landmarks.save({
               nickname: nick,
               aliases: args?.aliases || [],
@@ -2994,7 +3115,7 @@ export function createComputerUseServer(options = {}) {
     {
       name: 'manage_automations',
       description:
-        'Create, inspect, edit, approve, toggle, run, record, or delete reusable .mjs desktop workflow automations with optional triggers (app_opened, window_title, schedule, or manual). Newly drafted automations ALWAYS start as pending_approval and require explicit user approval before running or triggering.',
+        'Draft, inspect, update, disable, run, record, or delete reusable .mjs desktop workflow automations with optional triggers (app_opened, window_title, schedule, or manual). Newly drafted or model-edited automations ALWAYS start as pending_approval; explicit approval & enabling is restricted to the user clicking Approve & Enable in the Control Center UI.',
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
       inputSchema: {
         type: 'object',
@@ -3006,8 +3127,6 @@ export function createComputerUseServer(options = {}) {
               'get',
               'create',
               'update_code',
-              'approve',
-              'enable',
               'disable',
               'run',
               'delete',
@@ -3015,8 +3134,6 @@ export function createComputerUseServer(options = {}) {
               'stop_recording',
               'watcher_start',
               'watcher_stop',
-              'bg_watcher_start',
-              'bg_watcher_stop',
             ],
             default: 'list',
           },
@@ -3049,6 +3166,17 @@ export function createComputerUseServer(options = {}) {
             if (!item) throw new Error(`Automation "${args.id}" not found.`);
             return textResult({ ok: true, automation: item });
           }
+          // Enforce COMPUTER_USE_READ_ONLY on all mutating automation actions
+          if (safety.readOnly) {
+            safety.assertInputAllowed({ tool: 'manage_automations' });
+          }
+          if (act === 'approve' || act === 'enable' || act === 'bg_watcher_start' || act === 'bg_watcher_stop') {
+            const err = new Error(
+              `Action "${act}" requires explicit user interaction in the Computer Use Control Center UI and cannot be self-approved by the model.`,
+            );
+            err.code = 'USER_APPROVAL_REQUIRED';
+            throw err;
+          }
           if (act === 'create') {
             let apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '';
             if (!apiKey) {
@@ -3076,20 +3204,22 @@ export function createComputerUseServer(options = {}) {
             });
           }
           if (act === 'update_code') {
+            // Model-initiated code/trigger edits reset status to pending_approval so user must re-approve!
             const updated = automations.updateCode(args.id, {
               code: args.code,
               name: args.name,
               description: args.description,
               trigger: args.trigger,
+              trustedUserEdit: false,
             });
-            return textResult({ ok: true, automation: updated });
+            return textResult({
+              ok: true,
+              automation: updated,
+              message: `Updated "${updated.name}" — status reset to pending_approval until reviewed and approved in Control Center.`,
+            });
           }
-          if (act === 'approve') {
-            const approved = automations.approve(args.id, { enable: true });
-            return textResult({ ok: true, automation: approved });
-          }
-          if (act === 'enable' || act === 'disable') {
-            const updated = automations.setEnabled(args.id, act === 'enable');
+          if (act === 'disable') {
+            const updated = automations.setEnabled(args.id, false);
             return textResult({ ok: true, automation: updated });
           }
           if (act === 'run') {
@@ -3110,12 +3240,6 @@ export function createComputerUseServer(options = {}) {
           }
           if (act === 'watcher_stop') {
             return textResult(automations.stopWatcher());
-          }
-          if (act === 'bg_watcher_start') {
-            return textResult({ ok: true, backgroundWatcher: startBackgroundWatcherProcess() });
-          }
-          if (act === 'bg_watcher_stop') {
-            return textResult({ ok: true, backgroundWatcher: stopBackgroundWatcherProcess() });
           }
           throw new Error(`Unsupported manage_automations action: ${act}`);
         }),
@@ -3181,6 +3305,7 @@ export function createComputerUseServer(options = {}) {
               'auto_watcher_stop',
               'auto_bg_watcher_start',
               'auto_bg_watcher_stop',
+              'landmark_delete',
             ],
             default: 'status',
           },
@@ -3203,6 +3328,7 @@ export function createComputerUseServer(options = {}) {
           instructions: { type: 'string' },
           code: { type: 'string' },
           trigger: { type: 'object' },
+          landmarkId: { type: 'string' },
         },
       },
       handler: (args) =>
@@ -3279,11 +3405,14 @@ export function createComputerUseServer(options = {}) {
             const dry = await liveManager.start({
               voice: args.voice,
               thinkingLevel: args.thinkingLevel || 'minimal',
+              listenMode: args.listenMode || 'always_on',
+              wakeWord: args.wakeWord,
+              language: args.language,
               enableAudio: args.enableAudio !== false,
               dryRun: true,
             });
             const ad = dry?.ready?.audioDevices;
-            notice = `Setup OK — ${dry?.ready?.model || 'gemini-4-live'}, ${dry?.ready?.toolCount || 20} tools, ${ad?.inputCount ?? 0} mic(s), ${ad?.outputCount ?? 0} speaker(s).`;
+            notice = `Setup OK — ${dry?.ready?.model || 'gemini-4-live'}, ${dry?.ready?.toolCount || 25} tools, ${ad?.inputCount ?? 0} mic(s), ${ad?.outputCount ?? 0} speaker(s).`;
           } else if (act === 'auto_create') {
             let apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '';
             if (!apiKey) {
@@ -3309,6 +3438,7 @@ export function createComputerUseServer(options = {}) {
               code: args.code,
               name: args.automationName,
               trigger: args.trigger,
+              trustedUserEdit: true,
             });
             notice = `Saved updated code for "${upd.name}".`;
           } else if (act === 'auto_approve') {
@@ -3324,8 +3454,8 @@ export function createComputerUseServer(options = {}) {
             const del = automations.remove(args.automationId);
             notice = `Deleted automation "${del.name}".`;
           } else if (act === 'auto_record_start') {
-            await automations.startRecording();
-            notice = 'Recording your desktop clicks — perform your workflow, then click Stop & Draft.';
+            const recSt = await automations.startRecording();
+            notice = recSt?.warning || 'Recording your desktop clicks — perform your workflow, then click Stop & Draft.';
           } else if (act === 'auto_record_stop') {
             const stopped = await automations.stopRecording();
             const count = stopped.capturedSteps?.length || 0;
@@ -3349,12 +3479,16 @@ export function createComputerUseServer(options = {}) {
             notice = 'In-session trigger watcher paused.';
             noticeKind = 'warn';
           } else if (act === 'auto_bg_watcher_start') {
-            const bg = startBackgroundWatcherProcess();
-            notice = `Background Windows trigger watcher started (PID ${bg.pid}) — runs even when Antigravity is closed.`;
+            const bg = await startBackgroundWatcherProcess();
+            notice = `Background trigger watcher started (PID ${bg.pid}) — runs even when Antigravity is closed.`;
           } else if (act === 'auto_bg_watcher_stop') {
-            stopBackgroundWatcherProcess();
-            notice = 'Background Windows trigger watcher stopped.';
+            await stopBackgroundWatcherProcess();
+            notice = 'Background trigger watcher stopped.';
             noticeKind = 'warn';
+          } else if (act === 'landmark_delete') {
+            const delLm = landmarks.remove(args.landmarkId || '');
+            notice = delLm.removed ? `Forgot UI landmark "${delLm.landmark?.nickname}".` : (delLm.message || 'Landmark not found.');
+            if (!delLm.removed) noticeKind = 'warn';
           } else if (act !== 'status') {
             throw new Error(`Unsupported control_center_action: ${act}`);
           }
@@ -3410,6 +3544,7 @@ export function createComputerUseServer(options = {}) {
         ...automations.getStatus(),
         backgroundWatcher: getBackgroundWatcherStatus(),
       },
+      landmarks: landmarks.list(),
       overlay: overlay || { enabled: false, visible: false, userStopped: false, endRequested: false },
       desktop: desktopStatus
         ? {
@@ -3449,7 +3584,7 @@ export function createComputerUseServer(options = {}) {
 
   const server = new McpStdioServer({
     name: 'computer-use-desktop',
-    version: '2.1.0',
+    version: '2.2.0',
     instructions: SERVER_INSTRUCTIONS,
     tools,
     resources,
@@ -3474,8 +3609,10 @@ function isDirectEntrypoint() {
 }
 
 if (isDirectEntrypoint()) {
-  const { server, backend } = createComputerUseServer();
+  const { server, backend, automations, liveManager } = createComputerUseServer();
   const shutdown = async () => {
+    await automations.close().catch(() => {});
+    await liveManager.close().catch(() => {});
     await backend.close().catch(() => {});
     process.exit(0);
   };

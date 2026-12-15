@@ -15,6 +15,11 @@
 import process from 'node:process';
 import readline from 'node:readline';
 import { createComputerUseServer } from './mcp-server.mjs';
+import { sanitizeForAudit } from './lib/safety.mjs';
+
+function redactKey(str) {
+  return String(str || '').replace(/([?&]key=)[^&\s]+/gi, '$1<redacted>');
+}
 
 function parseArgs(argv) {
   const opts = {
@@ -38,23 +43,28 @@ function parseArgs(argv) {
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
+    const hasNext = argv[i + 1] !== undefined;
     if (a === '--dry-run') opts.dryRun = true;
     else if (a === '--no-audio') opts.enableAudio = false;
     else if (a === '--no-grid') opts.showGrid = false;
     else if (a === '--proactive-video') opts.proactiveVideo = true;
-    else if (a === '--model' && argv[i + 1]) opts.model = argv[++i];
-    else if (a === '--voice' && argv[i + 1]) opts.voice = argv[++i];
-    else if (a === '--thinking' && argv[i + 1]) opts.thinkingLevel = argv[++i];
-    else if (a === '--view' && argv[i + 1]) opts.viewScope = argv[++i];
-    else if (a === '--talkback' && argv[i + 1]) opts.talkbackMode = argv[++i];
-    else if (a === '--listen' && argv[i + 1]) opts.listenMode = argv[++i];
-    else if (a === '--ollama-model' && argv[i + 1]) opts.ollamaModel = argv[++i];
-    else if (a === '--whisper-model' && argv[i + 1]) opts.whisperModel = argv[++i];
-    else if (a === '--wake-word' && argv[i + 1]) opts.wakeWord = argv[++i];
-    else if (a === '--language' && argv[i + 1]) opts.language = argv[++i];
-    else if (a === '--fps' && argv[i + 1]) opts.fps = Number(argv[++i]);
-    else if (a === '--display' && argv[i + 1]) opts.displayIndex = Number(argv[++i]);
-    else if (a === '--initial-prompt' && argv[i + 1]) opts.initialPrompt = argv[++i];
+    else if (a === '--model' && hasNext) opts.model = argv[++i];
+    else if (a === '--voice' && hasNext) opts.voice = argv[++i];
+    else if (a === '--thinking' && hasNext) opts.thinkingLevel = argv[++i];
+    else if (a === '--view' && hasNext) opts.viewScope = argv[++i];
+    else if (a === '--talkback' && hasNext) opts.talkbackMode = argv[++i];
+    else if (a === '--listen' && hasNext) opts.listenMode = argv[++i];
+    else if (a === '--ollama-model' && hasNext) opts.ollamaModel = argv[++i];
+    else if (a === '--whisper-model' && hasNext) opts.whisperModel = argv[++i];
+    else if (a === '--wake-word' && hasNext) opts.wakeWord = argv[++i];
+    else if (a === '--language' && hasNext) opts.language = argv[++i];
+    else if (a === '--fps' && hasNext) {
+      const n = Number(argv[++i]);
+      if (Number.isFinite(n)) opts.fps = n;
+    } else if (a === '--display' && hasNext) {
+      const n = Number.parseInt(argv[++i], 10);
+      if (Number.isFinite(n) && n >= 0) opts.displayIndex = n;
+    } else if (a === '--initial-prompt' && hasNext) opts.initialPrompt = argv[++i];
   }
   return opts;
 }
@@ -81,7 +91,7 @@ async function main() {
         const who = ev.role === 'user' ? 'You' : 'AI';
         console.log(`[${who}] ${ev.text}`);
       } else if (ev.event === 'tool_call') {
-        console.log(`[Tool] ${ev.name}(${JSON.stringify(ev.args || {})})`);
+        console.log(`[Tool] ${ev.name}(${JSON.stringify(sanitizeForAudit(ev.args || {}))})`);
       } else if (ev.event === 'tool_result') {
         console.log(`[Result] ${ev.name} -> ${ev.ok ? 'OK' : `BLOCKED/${ev.error}`} (${ev.durationMs}ms)`);
       } else if (ev.event === 'connected') {
@@ -97,7 +107,7 @@ async function main() {
       } else if (ev.event === 'standby') {
         console.log(`[STANDBY] ${ev.message}`);
       } else if (ev.event === 'reconnecting' || ev.event === 'error' || ev.event === 'status') {
-        console.log(`[${ev.event.toUpperCase()}] ${ev.message || JSON.stringify(ev)}`);
+        console.log(`[${ev.event.toUpperCase()}] ${redactKey(ev.message || JSON.stringify(ev))}`);
       } else if (ev.event === 'ended') {
         console.log(`[ENDED] ${ev.message || 'Live session ended.'}`);
         if (!opts.dryRun && !shuttingDown) {
@@ -141,11 +151,11 @@ async function main() {
         const mode = txt.split(/\s+/)[1] || 'full';
         liveManager.setTalkbackMode(mode);
       } else {
-        Promise.resolve(liveManager.sendText(txt)).catch((e) => console.error(`[ERROR] ${e?.message || e}`));
+        Promise.resolve(liveManager.sendText(txt)).catch((e) => console.error(`[ERROR] ${redactKey(e?.message || e)}`));
       }
     });
   } catch (err) {
-    console.error(`[ERROR] ${err?.code ? `${err.code}: ` : ''}${err?.message || err}`);
+    console.error(`[ERROR] ${err?.code ? `${err.code}: ` : ''}${redactKey(err?.message || err)}`);
     await liveManager.close().catch(() => {});
     await backend.close().catch(() => {});
     process.exit(1);

@@ -43,6 +43,11 @@ export function validatePluginDirectory(pluginRoot = DEFAULT_PLUGIN_ROOT) {
 
   const err = (file, message) => errors.push({ severity: 'error', file, message });
   const warn = (file, message) => warnings.push({ severity: 'warning', file, message });
+  const resolvedRoot = path.resolve(pluginRoot);
+  const isInsideRoot = (candidate) => {
+    const abs = path.resolve(candidate);
+    return abs === resolvedRoot || abs.startsWith(resolvedRoot + path.sep);
+  };
 
   // 1. plugin.json
   const manifestPath = path.join(pluginRoot, 'plugin.json');
@@ -104,7 +109,9 @@ export function validatePluginDirectory(pluginRoot = DEFAULT_PLUGIN_ROOT) {
       err('plugin.json', '"logo" must be a relative path inside the plugin directory.');
     }
     const logoFull = path.join(pluginRoot, manifest.logo);
-    if (!fs.existsSync(logoFull)) {
+    if (!isInsideRoot(logoFull)) {
+      err('plugin.json', `"logo" escapes plugin root directory: ${manifest.logo}`);
+    } else if (!fs.existsSync(logoFull)) {
       err('plugin.json', `Referenced logo file not found: ${manifest.logo}`);
     } else if (manifest.logo.endsWith('.svg')) {
       const svgText = fs.readFileSync(logoFull, 'utf8');
@@ -175,7 +182,10 @@ export function validatePluginDirectory(pluginRoot = DEFAULT_PLUGIN_ROOT) {
           for (const arg of cfg.args || []) {
             if (typeof arg === 'string' && arg.startsWith('${PLUGIN_ROOT}/')) {
               const relTarget = arg.slice('${PLUGIN_ROOT}/'.length);
-              if (!fs.existsSync(path.join(pluginRoot, relTarget))) {
+              const fullTarget = path.join(pluginRoot, relTarget);
+              if (!isInsideRoot(fullTarget)) {
+                err('mcp_config.json', `Server "${serverName}" script path escapes plugin root: ${relTarget}`);
+              } else if (!fs.existsSync(fullTarget)) {
                 err('mcp_config.json', `Server "${serverName}" references missing script: ${relTarget}`);
               }
             }
@@ -211,7 +221,9 @@ export function validatePluginDirectory(pluginRoot = DEFAULT_PLUGIN_ROOT) {
       // Verify relative markdown links to references/ or scripts/
       for (const m of text.matchAll(/\]\(((?:references|scripts|assets)\/[^)]+)\)/g)) {
         const linked = path.join(skillsDir, entry.name, m[1]);
-        if (!fs.existsSync(linked)) {
+        if (!isInsideRoot(linked)) {
+          err(relPath, `Relative skill link escapes plugin root: ${m[1]}`);
+        } else if (!fs.existsSync(linked)) {
           err(relPath, `Broken relative skill link: ${m[1]}`);
         }
       }
@@ -231,7 +243,10 @@ export function validatePluginDirectory(pluginRoot = DEFAULT_PLUGIN_ROOT) {
       }
       if (Array.isArray(fm?.skills)) {
         for (const sPath of fm.skills) {
-          if (!fs.existsSync(path.join(pluginRoot, sPath, 'SKILL.md'))) {
+          const skillTarget = path.join(pluginRoot, sPath, 'SKILL.md');
+          if (!isInsideRoot(skillTarget)) {
+            err(relPath, `Agent skill path escapes plugin root: ${sPath}`);
+          } else if (!fs.existsSync(skillTarget)) {
             err(relPath, `Agent references missing skill path: ${sPath}`);
           }
         }
@@ -248,6 +263,26 @@ export function validatePluginDirectory(pluginRoot = DEFAULT_PLUGIN_ROOT) {
       const size = fs.statSync(full).size;
       if (size > 24000) {
         err(`rules/${entry.name}`, `Rule exceeds 24,000 byte per-file limit (${size} bytes).`);
+      }
+    }
+  }
+
+  // 7. Cross-file version parity (plugin.json vs mcp-server.mjs & control-center.src.js)
+  if (typeof manifest.version === 'string') {
+    const mcpServerPath = path.join(pluginRoot, 'scripts', 'mcp-server.mjs');
+    if (fs.existsSync(mcpServerPath)) {
+      const serverSrc = fs.readFileSync(mcpServerPath, 'utf8');
+      const mSrv = serverSrc.match(/new\s+McpStdioServer\(\{[\s\S]*?version:\s*['"]([^'"]+)['"]/);
+      if (mSrv && mSrv[1] !== manifest.version) {
+        err('scripts/mcp-server.mjs', `Server version "${mSrv[1]}" does not match plugin.json version "${manifest.version}".`);
+      }
+    }
+    const uiSrcPath = path.join(pluginRoot, 'scripts', 'ui', 'control-center.src.js');
+    if (fs.existsSync(uiSrcPath)) {
+      const uiSrc = fs.readFileSync(uiSrcPath, 'utf8');
+      const mUi = uiSrc.match(/new\s+App\(\{[^}]*version:\s*['"]([^'"]+)['"]/);
+      if (mUi && mUi[1] !== manifest.version) {
+        err('scripts/ui/control-center.src.js', `Control Center App version "${mUi[1]}" does not match plugin.json version "${manifest.version}".`);
       }
     }
   }

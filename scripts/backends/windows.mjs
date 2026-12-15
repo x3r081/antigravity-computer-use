@@ -106,11 +106,35 @@ export class WindowsBackend {
     this.proc = null;
     this.startPromise = null;
     this.pending = new Map();
-    this.stdoutBuf = '';
     this.seq = 0;
     this.closed = false;
     this.launcher = null;
     this.overlayListeners = new Set();
+  }
+
+  #killProcessTree(child) {
+    if (!child) return;
+    const pid = child.pid;
+    try {
+      if (process.platform === 'win32' && pid) {
+        const tk = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
+          stdio: 'ignore',
+          windowsHide: true,
+        });
+        tk.on('error', () => {});
+        tk.unref?.();
+      }
+    } catch {}
+    try { child.kill('SIGKILL'); } catch {}
+  }
+
+  #recycleWorker(child, err) {
+    if (this.proc === child) {
+      this.proc = null;
+      this.startPromise = null;
+    }
+    this.#killProcessTree(child);
+    this.#failAllPending(err);
   }
 
   onOverlayEvent(listener) {
@@ -139,14 +163,22 @@ export class WindowsBackend {
       });
 
       this.proc = child;
-      this.stdoutBuf = '';
+      let stdoutBuf = '';
       let ready = false;
       let stderrLog = '';
 
+      // Prevent unhandled EPIPE errors if worker dies mid-write.
+      child.stdin.on('error', () => {});
+
       const startTimer = setTimeout(() => {
         if (!ready) {
-          reject(new Error(`Windows automation worker timed out starting. stderr: ${stderrLog.trim()}`));
-          try { child.kill(); } catch {}
+          const err = new Error(`Windows automation worker timed out starting. stderr: ${stderrLog.trim()}`);
+          if (this.proc === child) {
+            this.proc = null;
+            this.startPromise = null;
+          }
+          reject(err);
+          this.#killProcessTree(child);
         }
       }, 60000);
 
@@ -157,11 +189,12 @@ export class WindowsBackend {
       });
 
       child.stdout.on('data', (chunk) => {
-        this.stdoutBuf += chunk.toString('utf8');
+        if (this.proc !== child && ready) return;
+        stdoutBuf += chunk.toString('utf8');
         let nl;
-        while ((nl = this.stdoutBuf.indexOf('\n')) !== -1) {
-          const line = this.stdoutBuf.slice(0, nl).trim();
-          this.stdoutBuf = this.stdoutBuf.slice(nl + 1);
+        while ((nl = stdoutBuf.indexOf('\n')) !== -1) {
+          const line = stdoutBuf.slice(0, nl).trim();
+          stdoutBuf = stdoutBuf.slice(nl + 1);
           if (!line) continue;
 
           let msg;
@@ -207,19 +240,25 @@ export class WindowsBackend {
 
       child.on('error', (err) => {
         clearTimeout(startTimer);
+        if (this.proc === child) {
+          this.proc = null;
+          this.startPromise = null;
+          this.#failAllPending(err);
+        }
         if (!ready) reject(err);
-        this.#failAllPending(err);
       });
 
       child.on('exit', (code, signal) => {
         clearTimeout(startTimer);
-        this.proc = null;
-        this.startPromise = null;
         const err = new Error(
           `Windows automation worker exited unexpectedly (code=${code}, signal=${signal}). ${stderrLog.trim()}`,
         );
+        if (this.proc === child) {
+          this.proc = null;
+          this.startPromise = null;
+          this.#failAllPending(err);
+        }
         if (!ready) reject(err);
-        this.#failAllPending(err);
       });
     });
 
@@ -236,16 +275,23 @@ export class WindowsBackend {
 
   async #call(cmd, params = {}, timeoutMs = 25000) {
     await this.#ensureStarted();
+    const child = this.proc;
+    if (!child || !child.stdin || child.stdin.destroyed || !child.stdin.writable) {
+      throw new Error('Windows automation worker stdin is not writable.');
+    }
     const id = ++this.seq;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`Windows worker command "${cmd}" timed out after ${timeoutMs}ms.`));
+        const err = new Error(`Windows worker command "${cmd}" timed out after ${timeoutMs}ms.`);
+        // Recycle wedged worker so subsequent commands don't queue behind a hung COM/UIA call.
+        this.#recycleWorker(child, err);
+        reject(err);
       }, timeoutMs);
 
       this.pending.set(id, { resolve, reject, timer });
       try {
-        this.proc.stdin.write(`${JSON.stringify({ id, cmd, params })}\n`, 'utf8');
+        child.stdin.write(`${JSON.stringify({ id, cmd, params })}\n`, 'utf8');
       } catch (err) {
         clearTimeout(timer);
         this.pending.delete(id);
@@ -261,12 +307,16 @@ export class WindowsBackend {
     this.startPromise = null;
     if (child && !child.killed) {
       try {
-        child.stdin.write(`${JSON.stringify({ id: ++this.seq, cmd: 'quit', params: {} })}\n`, 'utf8');
-        child.stdin.end();
+        if (child.stdin && !child.stdin.destroyed) {
+          child.stdin.write(`${JSON.stringify({ id: ++this.seq, cmd: 'quit', params: {} })}\n`, 'utf8');
+          child.stdin.end();
+        }
       } catch {}
       setTimeout(() => {
-        try { if (child.exitCode === null) child.kill(); } catch {}
-      }, 500).unref();
+        try {
+          if (child.exitCode === null) this.#killProcessTree(child);
+        } catch {}
+      }, 600).unref();
     }
     this.#failAllPending(new Error('WindowsBackend closed.'));
   }
@@ -359,8 +409,9 @@ export class WindowsBackend {
       method,
       button,
       clicks,
-      fallbackX: element.center?.x ?? 0,
-      fallbackY: element.center?.y ?? 0,
+      fallbackX: element.center?.x ?? null,
+      fallbackY: element.center?.y ?? null,
+      expectedHwnd: element.windowHandle ?? '',
     });
   }
 
@@ -370,8 +421,9 @@ export class WindowsBackend {
       value,
       clearFirst,
       pressEnter,
-      fallbackX: element.center?.x ?? 0,
-      fallbackY: element.center?.y ?? 0,
+      fallbackX: element.center?.x ?? null,
+      fallbackY: element.center?.y ?? null,
+      expectedHwnd: element.windowHandle ?? '',
     });
   }
 

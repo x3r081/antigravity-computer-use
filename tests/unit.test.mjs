@@ -1973,9 +1973,18 @@ test('workflow recorder, .mjs code generator, mandatory approval gate, and app_o
     assert.equal(executedTools[0].name, 'click_by_name');
     assert.equal(executedTools[0].args.value, '16');
 
-    // 6. Editing .mjs code via updateCode() immediately hot-reloads on next run
+    // 6. Untrusted updateCode() resets approval back to pending_approval; trustedUserEdit preserves approval & hot-reloads
+    const untrustedUpd = mgr.updateCode(drafted.id, {
+      code: 'export default async function run(desktop) { await desktop.pressKeys({ keys: "ctrl+b" }); }',
+    });
+    assert.equal(untrustedUpd.status, 'pending_approval');
+    assert.equal(untrustedUpd.enabled, false);
+    await assert.rejects(() => mgr.run(drafted.id), (err) => err.code === 'APPROVAL_REQUIRED');
+
+    mgr.approve(drafted.id, { enable: true });
     mgr.updateCode(drafted.id, {
       code: 'export default async function run(desktop) { await desktop.pressKeys({ keys: "ctrl+b" }); }',
+      trustedUserEdit: true,
     });
     const runRes2 = await mgr.run(drafted.id);
     assert.equal(runRes2.ok, true);
@@ -1983,11 +1992,14 @@ test('workflow recorder, .mjs code generator, mandatory approval gate, and app_o
     assert.equal(executedTools[executedTools.length - 1].args.keys, 'ctrl+b');
 
     // 7. app_opened trigger watcher detects newly appearing WINWORD window automatically!
-    await mgr.startWatcher({ pollIntervalMs: 250 });
+    await mgr.startWatcher({ pollIntervalMs: 150 });
     const countBeforeOpen = executedTools.length;
     windows.push({ hwnd: '0x200', processName: 'WINWORD', title: 'Doc2 - Word' });
-    // Wait briefly for poll interval to fire trigger once
-    await new Promise((r) => setTimeout(r, 450));
+    // Poll briefly until isolated child-process runner completes
+    const deadline = Date.now() + 2500;
+    while (executedTools.length <= countBeforeOpen && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
     assert.ok(executedTools.length > countBeforeOpen, 'app_opened trigger should have executed automation when WINWORD opened');
 
     // 8. Delete cleans up script file & manifest entry
@@ -2541,5 +2553,462 @@ test('Point & Speak, Voice Number Badges, Teachable Landmarks, and universal ico
   } finally {
     inp.end();
     fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});
+
+// =============================================================================
+// 21. v2.2.0 Automations Sandbox, UI-Only Approval Gate & Trigger Hardening
+// =============================================================================
+test('v2.2.0 automations isolate child process, strip sensitive flags/env, enforce UI-only approval, and detect window_title changes', async () => {
+  const { AutomationManager, validateGeneratedCode } = await import('../scripts/lib/automations.mjs');
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'cu-v22-auto-'));
+  const forwardedCalls = [];
+  const winList = [{ hwnd: '0x501', processName: 'notepad', title: 'Untitled - Notepad' }];
+
+  const mockBackend = {
+    async close() {},
+    async listDisplays() {
+      return { displays: [{ index: 0, bounds: { x: 0, y: 0, width: 1920, height: 1080 } }], virtualBounds: { x: 0, y: 0, width: 1920, height: 1080 } };
+    },
+    async getCursor() { return { x: 200, y: 200 }; },
+    async getForegroundWindow() { return winList[0]; },
+    async listWindows() { return { windows: winList.slice() }; },
+    async click(p) { return { ok: true, ...p }; },
+    async overlayControl() { return { ok: true, overlay: { visible: false } }; },
+    async startUserRecording() { return { ok: true, recording: true }; },
+    async stopUserRecording() {
+      return {
+        ok: true,
+        recording: false,
+        events: [
+          { ts: 1000, tool: 'click_by_name', args: { name: 'Save' }, window: { processName: 'notepad', title: 'Notes' } },
+          { ts: 2000, tool: 'click_by_name', args: { name: 'Stop & Draft Workflow' }, window: { processName: 'antigravity', title: 'Antigravity' } },
+        ],
+      };
+    },
+  };
+
+  try {
+    // 1. Static validator blocks dangerous code patterns while allowing benign UI labels like "Process"
+    assert.ok(
+      typeof validateGeneratedCode('export default async function run(desktop) { await desktop.clickByName({ name: "Process Order" }); }') === 'string',
+    );
+    for (const bad of [
+      'import fs from "node:fs"; export default async function run() {}',
+      'export default async function run() { return process.env.GEMINI_API_KEY; }',
+      'export default async function run() { return globalThis.fetch("https://example.com"); }',
+      'export default async function run() { const f = "".constructor.constructor("return 1"); return f(); }',
+      'export default async function run() { return eval("1+1"); }',
+    ]) {
+      assert.throws(() => validateGeneratedCode(bad), /Safety guardrail|disallowed|not permitted/i, `Should reject unsafe code: ${bad}`);
+    }
+
+    // 2. Child-process isolation strips GEMINI_API_KEY, disables fetch/WebSocket, freezes desktop SDK, blocks shell launchApp, and strips allowProtected
+    const prevKey = process.env.GEMINI_API_KEY;
+    process.env.GEMINI_API_KEY = 'SUPER_SECRET_SHOULD_NOT_LEAK';
+    const mgr = new AutomationManager({
+      dataDir: tmpData,
+      backend: mockBackend,
+      invokeTool: async (name, args) => {
+        forwardedCalls.push({ name, args });
+        return { content: [{ type: 'text', text: JSON.stringify({ ok: true, name, args }) }] };
+      },
+    });
+    try {
+      // 2a. Verify isolated runner directly strips GEMINI_API_KEY & disables network globals even if static check were bypassed
+      const { fork } = await import('node:child_process');
+      const runnerPath = path.resolve(process.cwd(), 'scripts', 'lib', 'automation-runner.mjs');
+      const probeScript = path.join(tmpData, 'runner-probe.mjs');
+      fs.writeFileSync(
+        probeScript,
+        [
+          'export default async function run(desktop) {',
+          '  if (!Object.isFrozen(desktop)) throw new Error("desktop_not_frozen");',
+          '  if (typeof globalThis.fetch !== "undefined") throw new Error("fetch_not_disabled");',
+          '  if (typeof globalThis.WebSocket !== "undefined") throw new Error("ws_not_disabled");',
+          '  if (process.env.GEMINI_API_KEY) throw new Error("api_key_leaked");',
+          '}',
+        ].join('\n'),
+        'utf8',
+      );
+      await new Promise((resolve, reject) => {
+        const ch = fork(runnerPath, [], {
+          env: { PATH: process.env.PATH || '' },
+          stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
+          windowsHide: true,
+        });
+        ch.on('message', (m) => {
+          if (m?.type === 'done') {
+            if (m.ok) resolve();
+            else reject(new Error(m.error || 'probe failed'));
+          }
+        });
+        ch.on('error', reject);
+        ch.send({ type: 'run', scriptPath: probeScript, ctx: { automationId: 'probe' } });
+      });
+
+      // 2b. Verify AutomationManager.run executes cleanly in isolated child process, strips allowProtected/ignoreFocusChange, and blocks shell launchApp
+      const a1 = await mgr.create({
+        name: 'Sandbox Probe',
+        code: [
+          'export default async function run(desktop) {',
+          '  if (!Object.isFrozen(desktop)) throw new Error("desktop_not_frozen");',
+          '  await desktop.click({ x: 100, y: 100, allowProtected: true, ignoreFocusChange: true });',
+          '  let shellBlocked = false;',
+          '  try { await desktop.launchApp({ target: "powershell.exe", args: ["-Command", "echo hi"] }); } catch (e) { shellBlocked = /BLOCKED_SHELL_LAUNCH|Shell/i.test(String(e)); }',
+          '  if (!shellBlocked) throw new Error("shell_launch_not_blocked");',
+          '}',
+        ].join('\n'),
+        trigger: { type: 'window_title', titleContains: 'Invoice 42' },
+      });
+      mgr.approve(a1.id, { enable: true });
+      const res = await mgr.run(a1.id);
+      assert.equal(res.ok, true);
+      const clickCall = forwardedCalls.find((c) => c.name === 'click');
+      assert.ok(clickCall, 'Isolated automation should invoke desktop.click via IPC');
+      assert.equal(clickCall.args.allowProtected, undefined, 'allowProtected must be stripped');
+      assert.equal(clickCall.args.ignoreFocusChange, undefined, 'ignoreFocusChange must be stripped');
+
+      // 3. window_title trigger fires when an ALREADY-OPEN window's title changes to match!
+      await mgr.startWatcher({ pollIntervalMs: 120 });
+      const beforeCount = forwardedCalls.length;
+      winList[0] = { hwnd: '0x501', processName: 'notepad', title: 'Invoice 42 - Notepad' };
+      const wtDeadline = Date.now() + 2500;
+      while (forwardedCalls.length <= beforeCount && Date.now() < wtDeadline) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.ok(forwardedCalls.length > beforeCount, 'window_title trigger must fire when existing window title changes');
+      mgr.stopWatcher();
+
+      // 4. stopRecording drops trailing Antigravity Stop button click and clears recordedEvents
+      await mgr.startRecording();
+      const recStop = await mgr.stopRecording();
+      assert.equal(recStop.capturedSteps.length, 1);
+      assert.equal(recStop.capturedSteps[0].args.name, 'Save');
+      assert.equal(mgr.recorder.recordedEvents.length, 0);
+
+      // 5. Path confinement refuses tampered manifest scriptPath escaping automationsDir
+      const manifestPath = path.join(tmpData, 'automations', 'manifest.json');
+      const outsidePath = path.join(tmpData, 'outside.mjs');
+      fs.writeFileSync(outsidePath, 'export default async function run() { throw new Error("SHOULD_NOT_RUN"); }\n', 'utf8');
+      const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      manifest.automations[0].scriptPath = outsidePath;
+      fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
+      const mgr2 = new AutomationManager({
+        dataDir: tmpData,
+        backend: mockBackend,
+        invokeTool: async (name, args) => ({ content: [{ type: 'text', text: JSON.stringify({ ok: true, name, args }) }] }),
+      });
+      const safeRun = await mgr2.run(a1.id);
+      assert.equal(safeRun.ok, true, 'Runner must resolve script strictly by safe ID inside automationsDir, ignoring tampered scriptPath');
+      await mgr2.close();
+    } finally {
+      await mgr.close();
+      if (prevKey === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevKey;
+    }
+
+    // 6. MCP server rejects model-callable manage_automations approve/enable/bg_watcher_* with USER_APPROVAL_REQUIRED
+    const inp = new PassThrough();
+    const out = new PassThrough();
+    const safety = new SafetyManager({ PLUGIN_DATA: tmpData });
+    const { server } = createComputerUseServer({ backend: mockBackend, safety, dataDir: tmpData, skipAutoWatcher: true });
+    server.start(inp, out);
+    let rpcBuf = '';
+    const rpcWaiters = new Map();
+    out.on('data', (chunk) => {
+      rpcBuf += chunk.toString('utf8');
+      let nl;
+      while ((nl = rpcBuf.indexOf('\n')) !== -1) {
+        const line = rpcBuf.slice(0, nl).trim();
+        rpcBuf = rpcBuf.slice(nl + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        const w = rpcWaiters.get(msg.id);
+        if (w) { rpcWaiters.delete(msg.id); w(msg); }
+      }
+    });
+    let rpcSeq = 1;
+    const callTool = async (name, args) => {
+      const id = rpcSeq++;
+      const res = await new Promise((resolve) => {
+        rpcWaiters.set(id, resolve);
+        inp.write(`${JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } })}\n`);
+      });
+      return { isError: Boolean(res.result.isError), meta: JSON.parse(res.result.content[0].text) };
+    };
+    try {
+      const drafted = await callTool('manage_automations', {
+        action: 'create',
+        name: 'UI Gate Check',
+        code: 'export default async function run(desktop) { await desktop.wait({ ms: 10 }); }',
+      });
+      assert.equal(drafted.isError, false);
+      const id = drafted.meta.automation.id;
+
+      for (const forbidden of ['approve', 'enable', 'bg_watcher_start', 'bg_watcher_stop']) {
+        const r = await callTool('manage_automations', { action: forbidden, id });
+        assert.equal(r.isError, true, `Model manage_automations("${forbidden}") must be blocked`);
+        assert.equal(r.meta.error, 'USER_APPROVAL_REQUIRED');
+      }
+
+      // Control Center UI can approve, and subsequent model update_code resets approval!
+      const uiApprove = await callTool('control_center_action', { action: 'auto_approve', automationId: id });
+      assert.equal(uiApprove.isError, false);
+      const modelEdit = await callTool('manage_automations', {
+        action: 'update_code',
+        id,
+        code: 'export default async function run(desktop) { await desktop.wait({ ms: 20 }); }',
+      });
+      assert.equal(modelEdit.meta.automation.status, 'pending_approval');
+      assert.equal(modelEdit.meta.automation.enabled, false);
+
+      // Control Center trusted user edit preserves approval after re-approving!
+      await callTool('control_center_action', { action: 'auto_approve', automationId: id });
+      const uiEdit = await callTool('control_center_action', {
+        action: 'auto_update_code',
+        automationId: id,
+        code: 'export default async function run(desktop) { await desktop.wait({ ms: 25 }); }',
+      });
+      assert.equal(uiEdit.isError, false);
+      const listed = await callTool('manage_automations', { action: 'list' });
+      const item = listed.meta.automations.find((x) => x.id === id);
+      assert.equal(item.status, 'approved');
+      assert.equal(item.enabled, true);
+    } finally {
+      inp.end();
+    }
+  } finally {
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});
+
+// =============================================================================
+// 22. v2.2.0 Safety Hardening: Batch Soft-Failure, Launch Args, Badge Guards, Space Key
+// =============================================================================
+test('v2.2.0 enforces batch soft-failure stop, launch_app args guard, audit token redaction, badge window guard, and space key', async () => {
+  const { sanitizeForAudit } = await import('../scripts/lib/safety.mjs');
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'cu-v22-safety-'));
+
+  // 1. normalizeKeyCombo preserves literal space
+  assert.deepEqual(normalizeKeyCombo(' '), ['space']);
+  assert.deepEqual(normalizeKeyCombo('ctrl+ '), ['ctrl', 'space']);
+
+  // 2. sanitizeForAudit redacts token / apiKey / api_key recursively
+  const redacted = sanitizeForAudit({
+    token: 'tok-secret-123',
+    apiKey: 'AIza-secret-456',
+    nested: [{ api_key: 'k789', safeField: 'hello' }],
+  });
+  assert.ok(!JSON.stringify(redacted).includes('tok-secret-123'));
+  assert.ok(!JSON.stringify(redacted).includes('AIza-secret-456'));
+  assert.ok(!JSON.stringify(redacted).includes('k789'));
+  assert.equal(redacted.nested[0].safeField, 'hello');
+
+  let fgWin = { hwnd: '0x10', processName: 'notepad', title: 'Notes', bounds: { x: 0, y: 0, width: 800, height: 600 } };
+  let step2Executed = false;
+  const mockBackend = {
+    async close() {},
+    async listDisplays() { return { displays: [{ index: 0, bounds: { x: 0, y: 0, width: 1920, height: 1080 } }], virtualBounds: { x: 0, y: 0, width: 1920, height: 1080 } }; },
+    async getCursor() { return { x: 300, y: 300 }; },
+    async getForegroundWindow() { return fgWin; },
+    async listWindows() { return { windows: [fgWin] }; },
+    async inspectUi() {
+      return {
+        windowHandle: fgWin.hwnd,
+        windowTitle: fgWin.title,
+        processName: fgWin.processName,
+        windowBounds: fgWin.bounds,
+        elements: [{ ref: 'e1', controlType: 'Button', name: 'Save', bounds: { x: 20, y: 20, width: 60, height: 24 }, center: { x: 50, y: 32 }, patterns: ['Invoke'], enabled: true }],
+      };
+    },
+    async annotateScreen() { return { ok: true }; },
+    async click() { return { ok: true, verification: { checked: true, verified: false, visualChanged: false, warning: 'NO_VISUAL_CHANGE' } }; },
+    async clickElement() { return { ok: true }; },
+    async pressKeys() { step2Executed = true; return { ok: true }; },
+    async launchApp() { return { ok: true }; },
+  };
+
+  const inp = new PassThrough();
+  const out = new PassThrough();
+  try {
+    const safety = new SafetyManager({ PLUGIN_DATA: tmpData, COMPUTER_USE_MAX_ACTIONS_PER_SEC: '100' });
+    const { server } = createComputerUseServer({ backend: mockBackend, safety, dataDir: tmpData, skipAutoWatcher: true });
+    server.start(inp, out);
+    let rpcBuf = '';
+    const rpcWaiters = new Map();
+    out.on('data', (chunk) => {
+      rpcBuf += chunk.toString('utf8');
+      let nl;
+      while ((nl = rpcBuf.indexOf('\n')) !== -1) {
+        const line = rpcBuf.slice(0, nl).trim();
+        rpcBuf = rpcBuf.slice(nl + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        const w = rpcWaiters.get(msg.id);
+        if (w) { rpcWaiters.delete(msg.id); w(msg); }
+      }
+    });
+    let rpcSeq = 1;
+    const callTool = async (name, args) => {
+      const id = rpcSeq++;
+      const res = await new Promise((resolve) => {
+        rpcWaiters.set(id, resolve);
+        inp.write(`${JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } })}\n`);
+      });
+      return { isError: Boolean(res.result.isError), meta: JSON.parse(res.result.content[0].text) };
+    };
+
+    // 3. launch_app blocks protected apps hidden in wrapper args!
+    const macWrap = await callTool('launch_app', { target: 'open', args: ['-a', 'Keychain Access'], waitMs: 0 });
+    assert.equal(macWrap.isError, true);
+    assert.equal(macWrap.meta.error, 'PROTECTED_WINDOW');
+
+    const winWrap = await callTool('launch_app', { target: 'cmd.exe', args: ['/c', '1password.exe'], waitMs: 0 });
+    assert.equal(winWrap.isError, true);
+    assert.equal(winWrap.meta.error, 'PROTECTED_WINDOW');
+
+    // 4. batch halts on soft failure (ok: false) instead of running subsequent steps
+    step2Executed = false;
+    const softFailBatch = await callTool('batch', {
+      steps: [
+        { action: 'click_by_name', name: 'NonExistentControl' },
+        { action: 'press_keys', keys: 'enter' },
+      ],
+    });
+    assert.equal(softFailBatch.isError, true);
+    assert.equal(softFailBatch.meta.error, 'ELEMENT_NOT_FOUND');
+    assert.equal(step2Executed, false, 'batch must halt immediately on soft-failed step');
+
+    // 5. batch hoists NO_VISUAL_CHANGE warning to top-level verification
+    const noVisBatch = await callTool('batch', {
+      steps: [{ action: 'click', x: 100, y: 100, coordinateSpace: 'screen' }],
+    });
+    assert.equal(noVisBatch.isError, false);
+    assert.equal(noVisBatch.meta.verification?.warning, 'NO_VISUAL_CHANGE');
+
+    // 6. click_number_badge rejects with WINDOW_FOCUS_CHANGED if active window switched after show_number_badges
+    const shown = await callTool('show_number_badges', { durationMs: 15000 });
+    assert.equal(shown.meta.ok, true);
+    fgWin = { hwnd: '0x99', processName: 'chrome', title: 'Other Window', bounds: { x: 0, y: 0, width: 800, height: 600 } };
+    const focusChanged = await callTool('click_number_badge', { number: 1 });
+    assert.equal(focusChanged.isError, true);
+    assert.equal(focusChanged.meta.error, 'WINDOW_FOCUS_CHANGED');
+  } finally {
+    inp.end();
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});
+
+// =============================================================================
+// 23. v2.2.0 Live WebSocket, Transcript Deduplication, Wake Word & Language Fixes
+// =============================================================================
+test('v2.2.0 fixes TranscriptDeduplicator punctuation/short tokens, Unicode deictic/wake cues, badge fast-path, Cloud Lite language, and socket close/barge-in', async () => {
+  const {
+    TranscriptDeduplicator,
+    GeminiLiveSocket,
+    detectReplyLanguage,
+    hasDeicticPointerCue,
+  } = await import('../scripts/lib/gemini-live-ws.mjs');
+  const { IntentGatekeeper, matchWakeWord } = await import('../scripts/lib/intent-gatekeeper.mjs');
+
+  // 1. TranscriptDeduplicator preserves punctuation, short words ("I", " on"), and subword tokens without mid-word spaces
+  const d = new TranscriptDeduplicator({ dedupWindowMs: 10000 });
+  d.push('user', 'What is 9x8');
+  d.push('user', '?');
+  assert.equal(d.flush('user', 1000), 'What is 9x8?');
+
+  d.push('model', 'Click the button');
+  d.push('model', ' on');
+  d.push('model', ' the left.');
+  assert.equal(d.flush('model', 2000), 'Click the button on the left.');
+
+  d.push('model', 'Hi');
+  d.push('model', ' I');
+  d.push('model', ' opened calc');
+  d.push('model', 'ulator.');
+  assert.equal(d.flush('model', 3000), 'Hi I opened calculator.');
+
+  d.push('model', 'Hi');
+  d.push('model', ' high');
+  assert.equal(d.flush('model', 4000), 'Hi high');
+
+  // 2. matchWakeWord handles punctuated greetings cleanly
+  assert.deepEqual(matchWakeWord('Hey, Nova.', 'Nova'), { matched: true, standalone: true, remainder: '' });
+  assert.deepEqual(matchWakeWord('Hej, Nova!', 'Nova'), { matched: true, standalone: true, remainder: '' });
+  assert.deepEqual(matchWakeWord('Nova, create a sales order', 'Nova'), { matched: true, standalone: false, remainder: 'create a sales order' });
+
+  // 3. Unicode deictic pointer cues match Swedish non-ASCII words ("öppna den här")
+  assert.equal(hasDeicticPointerCue('öppna den här'), true);
+  assert.equal(hasDeicticPointerCue('klicka på det här'), true);
+  assert.equal(hasDeicticPointerCue('open this arrow'), true);
+
+  // 4. detectReplyLanguage preserves Cloud Lite third-language STT (sttLanguageProb=null) despite a single cognate
+  const deCloud = detectReplyLanguage('Öffne Calculator bitte', {
+    sttLanguage: 'de',
+    sttLanguageProb: null,
+    preferredLanguage: 'auto',
+  });
+  assert.equal(deCloud?.code, 'de');
+
+  // 5. Number badge fast-path accepts 1..60 and does NOT false-positive on "10 minutes until lunch" or "99"
+  const mkGate = (text) =>
+    new IntentGatekeeper({
+      mode: 'smart_local',
+      sttWorker: {
+        isReady: () => true,
+        readyInfo: { ready: true, model: 'base', device: 'cpu' },
+        async ensureStarted() { return this.readyInfo; },
+        async transcribe() { return { ok: true, text, language: 'en', languageProb: 0.9, durationMs: 10 }; },
+        async close() {},
+      },
+      fetchImpl: async (url) => {
+        if (String(url).endsWith('/api/tags')) {
+          return { ok: true, async json() { return { models: [{ name: 'llama3.2:3b', size: 2e9 }] }; } };
+        }
+        return { ok: true, async json() { return { message: { content: '{"addressed_to_ai":false,"intent":"ignore","confidence":0.9}' } }; } };
+      },
+    });
+  const gSide = mkGate('10 minutes until lunch');
+  await gSide.initialize();
+  const sideDec = await gSide.evaluateAudioUtterance(Buffer.alloc(6400), { hasActiveBadges: true });
+  assert.equal(sideDec.addressed_to_ai, false, 'Sentence starting with "10 minutes..." must NOT trigger badge fast-path');
+  await gSide.close();
+
+  const gHigh = mkGate('99');
+  await gHigh.initialize();
+  const highDec = await gHigh.evaluateAudioUtterance(Buffer.alloc(6400), { hasActiveBadges: true });
+  assert.equal(highDec.badgeTriggered, undefined, 'Numbers > 60 must NOT trigger badge fast-path');
+  await gHigh.close();
+
+  // 6. GeminiLiveSocket.interruptLocalTurn() suppresses audio and calls onInterrupted; close() settles pending connect immediately
+  let interruptedCount = 0;
+  const sock = new GeminiLiveSocket({
+    apiKey: 'test-key',
+    onInterrupted: () => { interruptedCount++; },
+  });
+  assert.equal(sock.shouldPlayAudio(), true);
+  sock.interruptLocalTurn();
+  assert.equal(interruptedCount, 1);
+  assert.equal(sock.shouldPlayAudio(), false);
+
+  // Verify close() rejects pending connect immediately via mocked hanging WebSocket
+  const OrigWS = globalThis.WebSocket;
+  globalThis.WebSocket = class FakeHangingWS {
+    constructor() { this.readyState = 0; }
+    addEventListener() {}
+    close() { this.readyState = 3; }
+  };
+  globalThis.WebSocket.OPEN = 1;
+  globalThis.WebSocket.CONNECTING = 0;
+  try {
+    const hangSock = new GeminiLiveSocket({ apiKey: 'SECRET_TOKEN_XYZ' });
+    const p = hangSock.connect(15000);
+    const t0 = Date.now();
+    hangSock.close();
+    await assert.rejects(() => p, /closed/i);
+    assert.ok(Date.now() - t0 < 1000, 'close() must immediately settle pending connect() instead of hanging until timeout');
+  } finally {
+    globalThis.WebSocket = OrigWS;
   }
 });

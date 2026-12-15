@@ -20,12 +20,42 @@ import os
 import sys
 import time
 
+# Isolate NDJSON protocol stdout from any third-party library or model download prints.
+_OUT = sys.stdout
+if hasattr(_OUT, "reconfigure"):
+    _OUT.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+sys.stdout = sys.stderr
+
 import numpy as np
+
+ALLOWED_WHISPER_MODELS = {
+    "tiny",
+    "tiny.en",
+    "base",
+    "base.en",
+    "small",
+    "small.en",
+    "medium",
+    "medium.en",
+    "large-v2",
+    "large-v3",
+    "large-v3-turbo",
+    "distil-small.en",
+    "distil-medium.en",
+    "distil-large-v3",
+}
+
+
+def _resolve_model_size() -> str:
+    raw = str(os.environ.get("COMPUTER_USE_WHISPER_MODEL", "base")).strip().lower()
+    return raw if raw in ALLOWED_WHISPER_MODELS else "base"
 
 
 def _emit(obj: dict):
-    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    _OUT.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    _OUT.flush()
 
 
 def _detect_device() -> tuple[str, str]:
@@ -66,7 +96,7 @@ def _load_model(model_size: str):
 
 def probe():
     dev, compute = _detect_device()
-    model_size = str(os.environ.get("COMPUTER_USE_WHISPER_MODEL", "base")).strip() or "base"
+    model_size = _resolve_model_size()
     try:
         import faster_whisper  # noqa: F401
         _emit({
@@ -81,7 +111,7 @@ def probe():
 
 
 def run_worker():
-    model_size = str(os.environ.get("COMPUTER_USE_WHISPER_MODEL", "base")).strip() or "base"
+    model_size = _resolve_model_size()
     t0 = time.monotonic()
     try:
         model, device, compute = _load_model(model_size)
@@ -118,10 +148,11 @@ def run_worker():
                 continue
 
             pcm_bytes = base64.b64decode(pcm_b64)
-            audio = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
-            if audio.size < 1600:  # < 100ms
+            even_len = len(pcm_bytes) & ~1
+            if even_len < 3200:  # < 100ms at 16kHz 16-bit mono
                 _emit({"id": req_id, "ok": True, "text": "", "language": None, "durationMs": 0})
                 continue
+            audio = np.frombuffer(pcm_bytes[:even_len], dtype=np.int16).astype(np.float32) / 32768.0
 
             ts = time.monotonic()
             segments, info = model.transcribe(

@@ -183,7 +183,7 @@ export function detectReplyLanguage(
   // If STT is very confident about a third language (e.g. German/French/Spanish/Danish/Norwegian),
   // require a strong multi-word lexical match before overriding it with English/Swedish.
   const confidentThirdLang =
-    sttMeta && sttMeta.code !== 'en' && sttMeta.code !== 'sv' && sttProb !== null && sttProb >= 0.8;
+    sttMeta && sttMeta.code !== 'en' && sttMeta.code !== 'sv' && (sttProb === null || sttProb >= 0.8);
   const minLexScore = confidentThirdLang ? 3 : 1;
 
   if (svScore >= minLexScore && svScore > enScore) {
@@ -243,7 +243,7 @@ export function classifyUtteranceIntent(text) {
 }
 
 const DEICTIC_POINTER_RE =
-  /\b(?:click\s+(?:this|here|there)|open\s+this|press\s+this|select\s+this|hit\s+this|remember\s+this|call\s+this|save\s+this|name\s+this|what\s+is\s+this|what\s+does\s+this|this\s+(?:arrow|icon|button|box|field|menu|dropdown|one|thing|link|tab)|that\s+(?:little\s+)?(?:arrow|icon|button|box|dropdown)|under\s+(?:my\s+)?(?:mouse|cursor|pointer)|where\s+i(?:'m|\s+am)\s+pointing|pointing\s+at|right\s+here|klicka\s+(?:här|där|på\s+den\s+här|på\s+det\s+här)|öppna\s+den\s+här|kom\s+ihåg\s+(?:den|det)\s+här|spara\s+(?:den|det)\s+här|vad\s+är\s+det\s+här|under\s+musen|där\s+jag\s+pekar)\b/i;
+  /(?<![\p{L}\p{N}])(?:click\s+(?:this|here|there)|open\s+this|press\s+this|select\s+this|hit\s+this|remember\s+this|call\s+this|save\s+this|name\s+this|what\s+is\s+this|what\s+does\s+this|this\s+(?:arrow|icon|button|box|field|menu|dropdown|one|thing|link|tab)|that\s+(?:little\s+)?(?:arrow|icon|button|box|dropdown)|under\s+(?:my\s+)?(?:mouse|cursor|pointer)|where\s+i(?:'m|\s+am)\s+pointing|pointing\s+at|right\s+here|klicka\s+(?:här|där|på\s+den\s+här|på\s+det\s+här)|öppna\s+den\s+här|kom\s+ihåg\s+(?:den|det)\s+här|spara\s+(?:den|det)\s+här|vad\s+är\s+det\s+här|under\s+musen|där\s+jag\s+pekar)(?![\p{L}\p{N}])/iu;
 
 /**
  * Detect whether a user utterance refers deictically to whatever is under their mouse cursor
@@ -277,24 +277,37 @@ export class TranscriptDeduplicator {
   push(role, chunk) {
     const key = role === 'user' ? 'user' : 'model';
     const raw = String(chunk || '');
-    if (!raw.trim()) return;
+    if (!raw) return;
     const prev = this.buffers[key];
     if (!prev) {
-      this.buffers[key] = raw.trimStart();
+      const trimmed = raw.trimStart();
+      if (trimmed) this.buffers[key] = trimmed;
       return;
     }
-    // Some streams resend cumulative text or repeat the same tail phrase — avoid duplicating it.
-    const prevNorm = normalizeUtterance(prev);
+    // Preserve pure punctuation chunks (e.g. "?", ".", "!") so question marks aren't lost.
     const rawNorm = normalizeUtterance(raw);
-    if (!rawNorm) return;
-    if (rawNorm === prevNorm || prevNorm.endsWith(rawNorm)) {
+    if (!rawNorm) {
+      const punct = raw.trim();
+      if (punct && /^[.,!?;:'")\]-]+$/.test(punct) && !prev.endsWith(punct)) {
+        this.buffers[key] = prev + punct;
+      }
       return;
     }
-    if (rawNorm.startsWith(prevNorm)) {
+    // Some streams resend cumulative text or repeat the same tail phrase — avoid duplicating it,
+    // without dropping valid short words ("I", " on") or subword tokens ("calc"+"ulator").
+    const prevNorm = normalizeUtterance(prev);
+    if (rawNorm === prevNorm) {
+      return;
+    }
+    if (rawNorm.length >= 12 && prevNorm.endsWith(` ${rawNorm}`)) {
+      return;
+    }
+    if (prevNorm && rawNorm.length > prevNorm.length && rawNorm.startsWith(`${prevNorm} `)) {
       this.buffers[key] = raw.trimStart();
       return;
     }
-    const needsSpace = !/\s$/.test(prev) && !/^[\s.,!?;:'")\]-]/.test(raw);
+    const needsSpace =
+      /[.!?]$/.test(prev) && !/^\s/.test(raw) && !/^[.,!?;:'")\]-]/.test(raw);
     this.buffers[key] = prev + (needsSpace ? ' ' : '') + raw;
   }
 
@@ -602,21 +615,30 @@ export function buildLiveToolDeclarations({ behavior = 'BLOCKING' } = {}) {
           items: {
             type: 'OBJECT',
             properties: {
-              action: { type: 'STRING', description: 'Tool name: click_by_name, click, drag, type_text, press_keys, focus_window, launch_app, click_element, set_element_value, wait.' },
+              action: { type: 'STRING', description: 'Tool name: click_by_name, click, drag, scroll, type_text, press_keys, focus_window, launch_app, click_element, set_element_value, click_number_badge, wait.' },
               name: { type: 'STRING', description: 'For click_by_name: button or field label (e.g. "9", "×", "Font Size", "Red", "Oval").' },
+              ref: { type: 'STRING', description: 'For click_element / set_element_value: UI element ref ID (e.g. "e5", "cursor_0").' },
+              hwnd: { type: 'STRING', description: 'Optional exact window handle for focus_window.' },
               value: { type: 'STRING', description: 'For click_by_name/set_element_value: text to type after focus check.' },
+              clearFirst: { type: 'BOOLEAN', description: 'Select all and clear before typing.' },
               pressEnter: { type: 'BOOLEAN', description: 'Press Enter after typing.' },
               controlType: { type: 'STRING', description: 'Optional UIA controlType hint.' },
+              clicks: { type: 'INTEGER', description: '1=single, 2=double, 3=triple.' },
+              button: { type: 'STRING', description: 'left, right, or middle.' },
+              method: { type: 'STRING', description: 'auto, click, or invoke.' },
               keys: { type: 'STRING', description: 'For press_keys (e.g. "ctrl+a", "ctrl+z").' },
               text: { type: 'STRING', description: 'For type_text.' },
-              x: { type: 'NUMBER', description: 'Normalized X (0..1000) for click.' },
-              y: { type: 'NUMBER', description: 'Normalized Y (0..1000) for click.' },
+              x: { type: 'NUMBER', description: 'Normalized X (0..1000) for click/scroll.' },
+              y: { type: 'NUMBER', description: 'Normalized Y (0..1000) for click/scroll.' },
+              deltaX: { type: 'NUMBER', description: 'Horizontal scroll delta.' },
+              deltaY: { type: 'NUMBER', description: 'Vertical scroll delta.' },
               startX: { type: 'NUMBER' },
               startY: { type: 'NUMBER' },
               endX: { type: 'NUMBER' },
               endY: { type: 'NUMBER' },
               processName: { type: 'STRING' },
               titleContains: { type: 'STRING' },
+              windowTitleContains: { type: 'STRING', description: 'For wait: wait until a matching window title appears.' },
               target: { type: 'STRING' },
               ms: { type: 'INTEGER' },
             },
@@ -762,6 +784,9 @@ export class GeminiLiveSocket {
     this.setupDone = false;
     this.resumptionHandle = null;
     this.reconnecting = false;
+    this.connectTimer = null;
+    this.connectReject = null;
+    this.reconnectTimer = null;
     this.transcripts = new TranscriptDeduplicator({ dedupWindowMs: 15000 });
     this.userTurnSeq = 0;
     this.lastModelSpokenUserSeq = -1;
@@ -770,6 +795,13 @@ export class GeminiLiveSocket {
     this.explicitTurnIntent = false;
     this.currentTurnUsedTools = false;
     this.currentTurnHasFailure = false;
+  }
+
+  interruptLocalTurn() {
+    this.suppressCurrentTurnAudio = true;
+    if (typeof this.onInterrupted === 'function') {
+      try { this.onInterrupted(); } catch {}
+    }
   }
 
   setTalkbackMode(mode) {
@@ -870,20 +902,34 @@ export class GeminiLiveSocket {
 
     return new Promise((resolve, reject) => {
       let settled = false;
+      const redact = (s) => String(s || '').replace(/([?&]key=)[^&\s]+/gi, '$1<redacted>');
+      const cleanupConnect = () => {
+        if (this.connectTimer === timer) this.connectTimer = null;
+        if (this.connectReject === failConnect) this.connectReject = null;
+        clearTimeout(timer);
+      };
+      const failConnect = (err) => {
+        if (settled) return;
+        settled = true;
+        cleanupConnect();
+        const msg = redact(err?.message || err || 'WebSocket connection failed');
+        reject(err instanceof Error ? Object.assign(new Error(msg), { code: err.code }) : new Error(msg));
+      };
       const timer = setTimeout(() => {
         if (!settled) {
-          settled = true;
-          try { this.ws?.close(); } catch {}
-          reject(new Error(`Timed out connecting to ${this.model} after ${timeoutMs}ms.`));
+          try { ws.close(); } catch {}
+          failConnect(new Error(`Timed out connecting to ${this.model} after ${timeoutMs}ms.`));
         }
       }, timeoutMs);
+      this.connectTimer = timer;
+      this.connectReject = failConnect;
 
       const ws = new WebSocket(url);
       ws.binaryType = 'arraybuffer';
       this.ws = ws;
 
       ws.addEventListener('open', () => {
-        if (this.ws !== ws) return;
+        if (this.ws !== ws || this.closed) return;
         const setupMsg = buildLiveSetupMessage({
           model: this.model,
           width: this.width,
@@ -899,7 +945,7 @@ export class GeminiLiveSocket {
       });
 
       ws.addEventListener('message', (event) => {
-        if (this.ws !== ws) return;
+        if (this.ws !== ws || this.closed) return;
         let raw;
         try {
           if (typeof event.data === 'string') {
@@ -925,7 +971,7 @@ export class GeminiLiveSocket {
           this.setupDone = true;
           if (!settled) {
             settled = true;
-            clearTimeout(timer);
+            cleanupConnect();
             const resumed = Boolean(this.resumptionHandle);
             this.#emit({ event: 'connected', model: this.model, resumed });
             resolve({ connected: true, resumed });
@@ -938,11 +984,9 @@ export class GeminiLiveSocket {
 
       ws.addEventListener('error', (errEv) => {
         if (this.ws !== ws) return;
-        const errMsg = String(errEv?.message || 'WebSocket connection error').replace(/([?&]key=)[^&\s]+/gi, '$1<redacted>');
+        const errMsg = redact(errEv?.message || 'WebSocket connection error');
         if (!settled) {
-          settled = true;
-          clearTimeout(timer);
-          reject(new Error(errMsg));
+          failConnect(new Error(errMsg));
         } else if (!this.closed && !this.reconnecting) {
           this.#emit({ event: 'error', code: 'LIVE_WS_ERROR', message: errMsg });
         }
@@ -951,12 +995,10 @@ export class GeminiLiveSocket {
       ws.addEventListener('close', (closeEv) => {
         if (this.ws !== ws) return;
         const code = closeEv?.code ?? 1000;
-        const reason = closeEv?.reason || '';
+        const reason = redact(closeEv?.reason || '');
         this.setupDone = false;
         if (!settled) {
-          settled = true;
-          clearTimeout(timer);
-          reject(new Error(`Gemini 4 Live WebSocket closed during setup (code=${code}${reason ? `, reason=${reason}` : ''}).`));
+          failConnect(new Error(`Gemini 4 Live WebSocket closed during setup (code=${code}${reason ? `, reason=${reason}` : ''}).`));
           return;
         }
         if (this.closed || this.reconnecting) {
@@ -1090,7 +1132,12 @@ export class GeminiLiveSocket {
     if (this.closed || this.reconnecting) return;
     this.reconnecting = true;
     try { this.ws?.close(1000, 'reconnecting'); } catch {}
-    setTimeout(async () => {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.reconnectTimer = setTimeout(async () => {
+      this.reconnectTimer = null;
       if (this.closed) {
         this.reconnecting = false;
         return;
@@ -1098,12 +1145,26 @@ export class GeminiLiveSocket {
       try {
         await this.connect(15000);
       } catch (err) {
-        this.#emit({ event: 'error', code: 'LIVE_RECONNECT_FAILED', message: err?.message || String(err) });
+        if (this.closed) return;
+        // If session resumption handle expired or was rejected, clear it and retry fresh once!
+        if (this.resumptionHandle) {
+          this.resumptionHandle = null;
+          try {
+            await this.connect(15000);
+            return;
+          } catch (retryErr) {
+            err = retryErr;
+          }
+        }
+        if (this.closed) return;
+        const safeMsg = String(err?.message || err).replace(/([?&]key=)[^&\s]+/gi, '$1<redacted>');
+        this.#emit({ event: 'error', code: 'LIVE_RECONNECT_FAILED', message: safeMsg });
         this.#emit({ event: 'ended', message: 'Live session ended after reconnect failure.' });
       } finally {
         this.reconnecting = false;
       }
-    }, 600).unref?.();
+    }, 600);
+    this.reconnectTimer.unref?.();
   }
 
   sendAudioPcm(pcmBuffer) {
@@ -1169,7 +1230,8 @@ export class GeminiLiveSocket {
     if (!this.isOpen() || !Array.isArray(items) || items.length === 0) return false;
     // BLOCKING mode (minimal default) and extended thinking (low/medium/high) both omit
     // FunctionResponse.scheduling so each tool response resumes one single clean turn.
-    const replyLang = this.currentTurnLanguage?.name || this.preferredLanguage?.name || null;
+    const replyLang =
+      this.currentTurnLanguage?.name || this.lastUserLanguage?.name || this.preferredLanguage?.name || null;
     const functionResponses = items.map((item) => {
       const base = item.response && typeof item.response === 'object' ? item.response : { result: item.response };
       const response =
@@ -1192,13 +1254,27 @@ export class GeminiLiveSocket {
   close() {
     this.closed = true;
     this.setupDone = false;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.connectTimer) {
+      clearTimeout(this.connectTimer);
+      this.connectTimer = null;
+    }
+    const rejectPending = this.connectReject;
+    this.connectReject = null;
     if (this.ws) {
+      const ws = this.ws;
+      this.ws = null;
       try {
-        if (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING) {
-          this.ws.close(1000, 'client_closed');
+        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+          ws.close(1000, 'client_closed');
         }
       } catch {}
-      this.ws = null;
+    }
+    if (typeof rejectPending === 'function') {
+      rejectPending(new Error('Gemini 4 Live WebSocket closed by client.'));
     }
   }
 }

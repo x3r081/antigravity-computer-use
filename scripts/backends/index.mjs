@@ -69,7 +69,7 @@ export function normalizeKeyCombo(keys) {
   };
 
   const normalized = parts
-    .map((p) => p.trim().toLowerCase())
+    .map((p) => (p === ' ' ? 'space' : p.trim().toLowerCase()))
     .filter((p) => p.length > 0)
     .map((p) => aliases[p] ?? p);
 

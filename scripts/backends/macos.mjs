@@ -20,6 +20,8 @@ const execFileAsync = promisify(execFile);
 export class MacOSBackend {
   constructor() {
     this.platform = 'darwin';
+    this.userStopped = false;
+    this.stopReason = null;
   }
 
   async init() {
@@ -30,9 +32,18 @@ export class MacOSBackend {
     // Stateless CLI invocations.
   }
 
+  #assertNotStopped() {
+    if (this.userStopped) {
+      const err = new Error(`USER_STOPPED: ${this.stopReason || 'Automation stopped by user.'}`);
+      err.code = 'USER_STOPPED';
+      throw err;
+    }
+  }
+
   async #runJxa(script, args = []) {
     try {
-      const { stdout } = await execFileAsync('osascript', ['-l', 'JavaScript', '-e', script, ...args], {
+      // Always insert '--' before argv so negative coordinates/scrolls or '-e' text cannot be parsed as osascript options!
+      const { stdout } = await execFileAsync('osascript', ['-l', 'JavaScript', '-e', script, '--', ...args.map((a) => String(a))], {
         maxBuffer: 16 * 1024 * 1024,
         timeout: 30000,
       });
@@ -62,6 +73,7 @@ export class MacOSBackend {
       virtualBounds: displays.virtualBounds,
       cursor,
       foregroundWindow: foreground,
+      overlay: { enabled: false, visible: false, userStopped: this.userStopped, stopReason: this.stopReason },
       notes: 'Requires Screen Recording & Accessibility permissions in macOS System Settings.',
     };
   }
@@ -135,7 +147,7 @@ export class MacOSBackend {
         const sz = w.size();
         bounds = { x: pos[0], y: pos[1], width: sz[0], height: sz[1] };
       } catch (e) {}
-      JSON.stringify({ hwnd: String(pid), pid, processName: procName, title, bounds, isForeground: true, isElevated: false });
+      JSON.stringify({ hwnd: pid + ':0', pid, processName: procName, title, bounds, isForeground: true, isElevated: false });
     `);
     return JSON.parse(raw);
   }
@@ -183,44 +195,86 @@ export class MacOSBackend {
   }
 
   async focusWindow({ hwnd, titleContains, processName } = {}) {
+    this.#assertNotStopped();
     const { windows } = await this.listWindows();
+    const pq = processName ? processName.toLowerCase() : '';
+    const tq = titleContains ? titleContains.toLowerCase() : '';
     const target = windows.find((w) => {
-      if (hwnd && String(w.hwnd) === String(hwnd)) return true;
-      if (processName && w.processName.toLowerCase().includes(processName.toLowerCase())) return true;
-      if (titleContains && w.title.toLowerCase().includes(titleContains.toLowerCase())) return true;
-      return false;
+      if (hwnd) return String(w.hwnd) === String(hwnd);
+      if (!pq && !tq) return false;
+      const pOk = !pq || w.processName.toLowerCase().includes(pq);
+      const tOk = !tq || w.title.toLowerCase().includes(tq);
+      return pOk && tOk;
     });
     if (!target) {
       throw new Error('No matching window found to focus.');
     }
-    await this.#runJxa(`
+    await this.#runJxa(
+      `
       function run(argv) {
         Application(argv[0]).activate();
       }
-    `, [target.processName]);
+    `,
+      [target.processName],
+    );
     return { ok: true, window: target };
   }
 
   async manageWindow({ hwnd, action, x, y, width, height }) {
+    this.#assertNotStopped();
     const { windows } = await this.listWindows();
     const target = windows.find((w) => String(w.hwnd) === String(hwnd)) || windows.find((w) => w.isForeground);
     if (!target) throw new Error('Target window not found.');
     const winIdx = Number(String(target.hwnd).split(':')[1] || 0);
 
     if (action === 'move_resize') {
-      await this.#runJxa(`
+      await this.#runJxa(
+        `
         function run(argv) {
           const se = Application('System Events');
           const p = se.applicationProcesses.byName(argv[0]);
           const w = p.windows[Number(argv[1])];
-          if (argv[2] !== '') w.position = [Number(argv[2]), Number(argv[3])];
-          if (argv[4] !== '') w.size = [Number(argv[4]), Number(argv[5])];
+          const curPos = w.position();
+          const curSz = w.size();
+          if (argv[2] !== '' || argv[3] !== '') {
+            const nx = argv[2] !== '' ? Number(argv[2]) : curPos[0];
+            const ny = argv[3] !== '' ? Number(argv[3]) : curPos[1];
+            w.position = [nx, ny];
+          }
+          if (argv[4] !== '' || argv[5] !== '') {
+            const nw = argv[4] !== '' ? Number(argv[4]) : curSz[0];
+            const nh = argv[5] !== '' ? Number(argv[5]) : curSz[1];
+            w.size = [nw, nh];
+          }
         }
-      `, [target.processName, String(winIdx), x ?? '', y ?? '', width ?? '', height ?? '']);
+      `,
+        [
+          target.processName,
+          String(winIdx),
+          x !== undefined && x !== null ? String(x) : '',
+          y !== undefined && y !== null ? String(y) : '',
+          width !== undefined && width !== null ? String(width) : '',
+          height !== undefined && height !== null ? String(height) : '',
+        ],
+      );
     } else if (action === 'close') {
-      await this.#runJxa(`
-        function run(argv) { Application(argv[0]).quit(); }
-      `, [target.processName]);
+      // Close ONLY the target window (via AXCloseButton) instead of quitting the entire application!
+      await this.#runJxa(
+        `
+        function run(argv) {
+          const se = Application('System Events');
+          const p = se.applicationProcesses.byName(argv[0]);
+          const w = p.windows[Number(argv[1])];
+          try {
+            const closeBtn = w.buttons.whose({ subrole: 'AXCloseButton' })[0];
+            closeBtn.click();
+          } catch (e) {
+            Application(argv[0]).windows[Number(argv[1])].close();
+          }
+        }
+      `,
+        [target.processName, String(winIdx)],
+      );
     } else {
       throw new Error(`Window action "${action}" is limited on macOS; use "move_resize" or "close".`);
     }
@@ -233,21 +287,25 @@ export class MacOSBackend {
     hwnd = null,
     region = null,
     maxWidth = 1600,
+    maxHeight = 1080,
     format = 'png',
   } = {}) {
-    const tmpFile = path.join(os.tmpdir(), `agy_cu_${Date.now()}_${Math.random().toString(36).slice(2)}.${format === 'jpeg' ? 'jpg' : 'png'}`);
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cu-'));
+    const ext = format === 'jpeg' ? 'jpg' : 'png';
+    const tmpFile = path.join(tmpDir, `shot.${ext}`);
     try {
       const disp = await this.listDisplays();
       let capRect = disp.virtualBounds;
+      let winMeta = null;
 
       if (scope === 'display') {
         const d = disp.displays[displayIndex] || disp.displays[0];
         capRect = d.bounds;
       } else if (scope === 'active_window' || scope === 'window') {
-        const win = hwnd
+        winMeta = hwnd
           ? (await this.listWindows()).windows.find((w) => String(w.hwnd) === String(hwnd))
-          : await this.getForegroundWindow();
-        if (win?.bounds) capRect = win.bounds;
+          : await this.getForegroundWindow().catch(() => null);
+        if (winMeta?.bounds) capRect = winMeta.bounds;
       } else if (scope === 'region' && region) {
         capRect = {
           x: Math.round(region.x),
@@ -257,23 +315,31 @@ export class MacOSBackend {
         };
       }
 
-      const fmtFlag = format === 'jpeg' ? 'jpg' : 'png';
-      const args = ['-x', '-t', fmtFlag, '-R', `${capRect.x},${capRect.y},${capRect.width},${capRect.height}`, tmpFile];
+      const args = ['-x', '-t', ext, '-R', `${capRect.x},${capRect.y},${capRect.width},${capRect.height}`, tmpFile];
       await execFileAsync('screencapture', args, { timeout: 15000 });
 
-      if (maxWidth > 0) {
-        await execFileAsync('sips', ['--resampleWidth', String(maxWidth), tmpFile], { timeout: 15000 }).catch(() => {});
+      const { stdout: preDim } = await execFileAsync('sips', ['-g', 'pixelWidth', '-g', 'pixelHeight', tmpFile]);
+      let imgW = Number(preDim.match(/pixelWidth:\s*(\d+)/)?.[1] || capRect.width);
+      let imgH = Number(preDim.match(/pixelHeight:\s*(\d+)/)?.[1] || capRect.height);
+
+      // Downscale ONLY (never upscale), preserving aspect ratio against both maxWidth & maxHeight
+      const scaleW = maxWidth > 0 && imgW > maxWidth ? maxWidth / imgW : 1;
+      const scaleH = maxHeight > 0 && imgH > maxHeight ? maxHeight / imgH : 1;
+      const scale = Math.min(1, scaleW, scaleH);
+      if (scale < 1) {
+        const targetW = Math.max(1, Math.round(imgW * scale));
+        const targetH = Math.max(1, Math.round(imgH * scale));
+        await execFileAsync('sips', ['-z', String(targetH), String(targetW), tmpFile], { timeout: 15000 }).catch(() => {});
+        const { stdout: postDim } = await execFileAsync('sips', ['-g', 'pixelWidth', '-g', 'pixelHeight', tmpFile]);
+        imgW = Number(postDim.match(/pixelWidth:\s*(\d+)/)?.[1] || targetW);
+        imgH = Number(postDim.match(/pixelHeight:\s*(\d+)/)?.[1] || targetH);
       }
 
-      const { stdout: dimOut } = await execFileAsync('sips', ['-g', 'pixelWidth', '-g', 'pixelHeight', tmpFile]);
-      const imgW = Number(dimOut.match(/pixelWidth:\s*(\d+)/)?.[1] || capRect.width);
-      const imgH = Number(dimOut.match(/pixelHeight:\s*(\d+)/)?.[1] || capRect.height);
       const buffer = fs.readFileSync(tmpFile);
-
       return {
         buffer,
         mimeType: format === 'jpeg' ? 'image/jpeg' : 'image/png',
-        ext: format === 'jpeg' ? 'jpg' : 'png',
+        ext,
         scope,
         originX: capRect.x,
         originY: capRect.y,
@@ -281,33 +347,51 @@ export class MacOSBackend {
         captureHeight: capRect.height,
         imageWidth: imgW,
         imageHeight: imgH,
+        windowHandle: winMeta?.hwnd ?? null,
+        windowTitle: winMeta?.title ?? null,
+        processName: winMeta?.processName ?? null,
         elements: [],
       };
     } finally {
-      try { fs.unlinkSync(tmpFile); } catch {}
+      try {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      } catch {}
     }
   }
 
-  async inspectUi({ maxElements = 80, query = '' } = {}) {
-    const raw = await this.#runJxa(`
+  async inspectUi({ hwnd = null, maxElements = 80, query = '' } = {}) {
+    const raw = await this.#runJxa(
+      `
       function run(argv) {
         const maxEl = Number(argv[0]);
         const q = (argv[1] || '').toLowerCase();
+        const reqHwnd = argv[2] || '';
         const se = Application('System Events');
-        const front = se.applicationProcesses.whose({ frontmost: true })[0];
-        const win = front.windows[0];
+        let proc = se.applicationProcesses.whose({ frontmost: true })[0];
+        let winIdx = 0;
+        if (reqHwnd && reqHwnd.includes(':')) {
+          const parts = reqHwnd.split(':');
+          const reqPid = Number(parts[0]);
+          winIdx = Number(parts[1] || 0);
+          const matches = se.applicationProcesses.whose({ unixId: reqPid })();
+          if (matches && matches.length > 0) proc = matches[0];
+        }
+        const pid = proc.unixId();
+        const win = proc.windows[winIdx];
         const elems = win.entireContents();
         const out = [];
         for (let i = 0; i < elems.length && out.length < maxEl; i++) {
           try {
             const el = elems[i];
-            const role = el.role();
+            const role = String(el.role() || '');
+            const subrole = String((() => { try { return el.subrole() || ''; } catch (e) { return ''; } })());
+            const isSecure = role === 'AXSecureTextField' || subrole === 'AXSecureTextField';
             const title = String(el.title() || el.description() || el.name() || '');
             if (q && !title.toLowerCase().includes(q) && !role.toLowerCase().includes(q)) continue;
             const pos = el.position();
             const sz = el.size();
             if (!sz || sz[0] <= 0 || sz[1] <= 0) continue;
-            out.push({
+            const item = {
               ref: 'e' + (out.length + 1),
               controlType: role,
               name: title,
@@ -316,52 +400,78 @@ export class MacOSBackend {
               bounds: { x: pos[0], y: pos[1], width: sz[0], height: sz[1] },
               center: { x: Math.round(pos[0] + sz[0] / 2), y: Math.round(pos[1] + sz[1] / 2) },
               patterns: []
-            });
+            };
+            if (isSecure) item.value = '<password>';
+            out.push(item);
           } catch (e) {}
         }
-        return JSON.stringify({ windowTitle: win.name(), processName: front.name(), elements: out });
+        return JSON.stringify({ windowHandle: pid + ':' + winIdx, windowTitle: win.name(), processName: proc.name(), elements: out });
       }
-    `, [String(maxElements), query]);
+    `,
+      [String(maxElements), query, hwnd || ''],
+    );
     return JSON.parse(raw);
   }
 
   async moveMouse({ x, y }) {
-    await this.#runJxa(`
+    this.#assertNotStopped();
+    await this.#runJxa(
+      `
       ObjC.import('CoreGraphics');
       function run(argv) {
         const pt = { x: Number(argv[0]), y: Number(argv[1]) };
         const ev = $.CGEventCreateMouseEvent(null, $.kCGEventMouseMoved, pt, $.kCGMouseButtonLeft);
         $.CGEventPost($.kCGHIDEventTap, ev);
       }
-    `, [String(x), String(y)]);
+    `,
+      [String(x), String(y)],
+    );
     return { ok: true, x, y };
   }
 
-  async click({ x, y, button = 'left', clicks = 1 }) {
-    await this.#runJxa(`
+  async click({ x, y, button = 'left', clicks = 1, modifiers = [] }) {
+    this.#assertNotStopped();
+    await this.#runJxa(
+      `
       ObjC.import('CoreGraphics');
       function run(argv) {
         const pt = { x: Number(argv[0]), y: Number(argv[1]) };
         const btn = argv[2];
         const count = Number(argv[3]);
+        const mods = (argv[4] || '').split(',').filter(Boolean);
+        let flags = 0;
+        for (const m of mods) {
+          if (m === 'meta') flags |= $.kCGEventFlagMaskCommand;
+          else if (m === 'ctrl') flags |= $.kCGEventFlagMaskControl;
+          else if (m === 'alt') flags |= $.kCGEventFlagMaskAlternate;
+          else if (m === 'shift') flags |= $.kCGEventFlagMaskShift;
+        }
         const downType = btn === 'right' ? $.kCGEventRightMouseDown : btn === 'middle' ? $.kCGEventOtherMouseDown : $.kCGEventLeftMouseDown;
         const upType = btn === 'right' ? $.kCGEventRightMouseUp : btn === 'middle' ? $.kCGEventOtherMouseUp : $.kCGEventLeftMouseUp;
         const cgBtn = btn === 'right' ? $.kCGMouseButtonRight : btn === 'middle' ? $.kCGMouseButtonCenter : $.kCGMouseButtonLeft;
         for (let i = 1; i <= count; i++) {
           const down = $.CGEventCreateMouseEvent(null, downType, pt, cgBtn);
           const up = $.CGEventCreateMouseEvent(null, upType, pt, cgBtn);
+          if (flags) {
+            $.CGEventSetFlags(down, flags);
+            $.CGEventSetFlags(up, flags);
+          }
           $.CGEventSetIntegerValueField(down, $.kCGMouseEventClickState, i);
           $.CGEventSetIntegerValueField(up, $.kCGMouseEventClickState, i);
           $.CGEventPost($.kCGHIDEventTap, down);
           $.CGEventPost($.kCGHIDEventTap, up);
         }
       }
-    `, [String(x), String(y), button, String(clicks)]);
+    `,
+      [String(x), String(y), button, String(clicks), (modifiers || []).join(',')],
+    );
     return { ok: true, x, y, button, clicks };
   }
 
   async mouseButton({ x, y, button = 'left', action = 'down' }) {
-    await this.#runJxa(`
+    this.#assertNotStopped();
+    await this.#runJxa(
+      `
       ObjC.import('CoreGraphics');
       function run(argv) {
         const pt = { x: Number(argv[0]), y: Number(argv[1]) };
@@ -376,29 +486,54 @@ export class MacOSBackend {
         const ev = $.CGEventCreateMouseEvent(null, evType, pt, cgBtn);
         $.CGEventPost($.kCGHIDEventTap, ev);
       }
-    `, [String(x), String(y), button, action]);
+    `,
+      [String(x), String(y), button, action],
+    );
     return { ok: true, x, y, button, action };
   }
 
   async drag({ startX, startY, endX, endY, button = 'left', steps = 12, durationMs = 250 }) {
-    await this.mouseButton({ x: startX, y: startY, button, action: 'down' });
-    const stepDelay = Math.max(5, Math.round(durationMs / Math.max(1, steps)));
-    for (let i = 1; i <= steps; i++) {
-      const t = i / steps;
-      const cx = Math.round(startX + (endX - startX) * t);
-      const cy = Math.round(startY + (endY - startY) * t);
-      await this.moveMouse({ x: cx, y: cy });
-      await new Promise((r) => setTimeout(r, stepDelay));
-    }
-    await this.mouseButton({ x: endX, y: endY, button, action: 'up' });
+    this.#assertNotStopped();
+    // Single JXA invocation emitting genuine kCGEvent*MouseDragged events with guaranteed mouseUp in finally!
+    await this.#runJxa(
+      `
+      ObjC.import('CoreGraphics');
+      function run(argv) {
+        const sx = Number(argv[0]), sy = Number(argv[1]);
+        const ex = Number(argv[2]), ey = Number(argv[3]);
+        const btn = argv[4];
+        const steps = Math.max(2, Number(argv[5]) || 12);
+        const stepSec = Math.max(0.005, (Number(argv[6]) || 250) / 1000.0 / steps);
+        const downType = btn === 'right' ? $.kCGEventRightMouseDown : btn === 'middle' ? $.kCGEventOtherMouseDown : $.kCGEventLeftMouseDown;
+        const dragType = btn === 'right' ? $.kCGEventRightMouseDragged : btn === 'middle' ? $.kCGEventOtherMouseDragged : $.kCGEventLeftMouseDragged;
+        const upType = btn === 'right' ? $.kCGEventRightMouseUp : btn === 'middle' ? $.kCGEventOtherMouseUp : $.kCGEventLeftMouseUp;
+        const cgBtn = btn === 'right' ? $.kCGMouseButtonRight : btn === 'middle' ? $.kCGMouseButtonCenter : $.kCGMouseButtonLeft;
+        $.CGEventPost($.kCGHIDEventTap, $.CGEventCreateMouseEvent(null, $.kCGEventMouseMoved, { x: sx, y: sy }, cgBtn));
+        $.CGEventPost($.kCGHIDEventTap, $.CGEventCreateMouseEvent(null, downType, { x: sx, y: sy }, cgBtn));
+        try {
+          for (let i = 1; i <= steps; i++) {
+            const t = i / steps;
+            const pt = { x: Math.round(sx + (ex - sx) * t), y: Math.round(sy + (ey - sy) * t) };
+            $.CGEventPost($.kCGHIDEventTap, $.CGEventCreateMouseEvent(null, dragType, pt, cgBtn));
+            delay(stepSec);
+          }
+        } finally {
+          $.CGEventPost($.kCGHIDEventTap, $.CGEventCreateMouseEvent(null, upType, { x: ex, y: ey }, cgBtn));
+        }
+      }
+    `,
+      [String(startX), String(startY), String(endX), String(endY), button, String(steps), String(durationMs)],
+    );
     return { ok: true, startX, startY, endX, endY, button };
   }
 
   async scroll({ x, y, deltaY = 0, deltaX = 0 }) {
+    this.#assertNotStopped();
     if (x !== undefined && y !== undefined) {
       await this.moveMouse({ x, y });
     }
-    await this.#runJxa(`
+    await this.#runJxa(
+      `
       ObjC.import('CoreGraphics');
       function run(argv) {
         const dy = Number(argv[0]);
@@ -406,21 +541,27 @@ export class MacOSBackend {
         const ev = $.CGEventCreateScrollWheelEvent(null, $.kCGScrollEventUnitLine, 2, dy, dx);
         $.CGEventPost($.kCGHIDEventTap, ev);
       }
-    `, [String(Math.round(deltaY)), String(Math.round(deltaX))]);
+    `,
+      [String(Math.round(deltaY)), String(Math.round(deltaX))],
+    );
     return { ok: true, deltaY, deltaX };
   }
 
   async typeText({ text, clearFirst = false, pressEnter = false }) {
+    this.#assertNotStopped();
     if (clearFirst) {
       await this.pressKeys({ keys: ['meta', 'a'] });
       await this.pressKeys({ keys: ['backspace'] });
     }
-    await this.#runJxa(`
+    await this.#runJxa(
+      `
       function run(argv) {
         const se = Application('System Events');
         se.keystroke(argv[0]);
       }
-    `, [text]);
+    `,
+      [text],
+    );
     if (pressEnter) {
       await this.pressKeys({ keys: ['enter'] });
     }
@@ -428,6 +569,7 @@ export class MacOSBackend {
   }
 
   async pressKeys({ keys, repeat = 1 }) {
+    this.#assertNotStopped();
     const combo = normalizeKeyCombo(keys);
     const modifiers = [];
     const mainKeys = [];
@@ -473,23 +615,49 @@ export class MacOSBackend {
   }
 
   async clipboardSet({ text }) {
+    this.#assertNotStopped();
     await new Promise((resolve, reject) => {
       const child = execFile('pbcopy', (err) => (err ? reject(err) : resolve()));
+      child.stdin.on('error', () => {});
       child.stdin.end(text, 'utf8');
     });
     return { ok: true, length: text.length };
   }
 
   async launchApp({ target, args = [] }) {
-    await execFileAsync('open', ['-a', target, ...args], { timeout: 15000 });
-    return { ok: true, target };
+    this.#assertNotStopped();
+    const cleanTarget = String(target || '').trim();
+    if (!cleanTarget || cleanTarget.startsWith('-')) {
+      throw new Error(`Invalid launch target "${cleanTarget}".`);
+    }
+    const argList = Array.isArray(args) ? args.map((a) => String(a)) : [];
+    const isUriOrPath = /^[a-z][a-z0-9+.-]*:/i.test(cleanTarget) || cleanTarget.startsWith('/') || cleanTarget.startsWith('~');
+    const openArgs = isUriOrPath
+      ? ['--', cleanTarget]
+      : ['-a', cleanTarget, ...(argList.length > 0 ? ['--args', ...argList] : [])];
+    await execFileAsync('open', openArgs, { timeout: 15000 });
+    return { ok: true, target: cleanTarget };
   }
 
-  async overlayControl({ action = 'status' } = {}) {
+  async overlayControl({ action = 'status', message = '' } = {}) {
+    const act = String(action || 'status').toLowerCase();
+    if (act === 'stop' || act === 'end') {
+      this.userStopped = true;
+      this.stopReason = message || 'Stopped via overlay control';
+    } else if (act === 'resume') {
+      this.userStopped = false;
+      this.stopReason = null;
+    }
     return {
       ok: true,
-      overlay: { enabled: false, visible: false, userStopped: false, note: 'Visual desktop overlay is currently Windows-only.' },
-      action,
+      overlay: {
+        enabled: false,
+        visible: false,
+        userStopped: this.userStopped,
+        stopReason: this.stopReason,
+        note: 'Visual desktop overlay is currently Windows-only; stop/resume state is enforced.',
+      },
+      action: act,
     };
   }
 }

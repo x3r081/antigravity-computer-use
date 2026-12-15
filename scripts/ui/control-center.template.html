@@ -616,6 +616,26 @@
                 <option value="minimal" selected>Minimal (Fastest)</option>
                 <option value="low">Low</option>
                 <option value="medium">Medium</option>
+                <option value="high">High</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="languageSelect">Reply Language</label>
+              <select id="languageSelect" title="Auto mirrors whichever language you speak each turn">
+                <option value="auto" selected>Auto (Match Spoken)</option>
+                <option value="en">English</option>
+                <option value="sv">Swedish</option>
+                <option value="de">German</option>
+                <option value="fr">French</option>
+                <option value="es">Spanish</option>
+                <option value="no">Norwegian</option>
+                <option value="da">Danish</option>
+                <option value="fi">Finnish</option>
+                <option value="nl">Dutch</option>
+                <option value="it">Italian</option>
+                <option value="pt">Portuguese</option>
+                <option value="ja">Japanese</option>
+                <option value="zh">Chinese</option>
               </select>
             </div>
             <div class="field">
@@ -672,6 +692,17 @@
         </div>
         <div id="autoList" class="auto-list">
           <div class="feed-empty">No automations yet. Record a workflow, describe one above, or tell Gemini Live “automate what we just did”.</div>
+        </div>
+      </section>
+
+      <!-- Saved UI Landmarks (Teachable Nicknames) -->
+      <section class="card">
+        <div class="card-head">
+          <h2 class="card-title">Saved UI Landmarks</h2>
+          <span id="landmarkCountBadge" class="pill">0 saved</span>
+        </div>
+        <div id="landmarkList" class="auto-list">
+          <div class="feed-empty">No saved UI landmarks yet. Point at any tricky icon or dropdown and say “remember this as Main Menu”.</div>
         </div>
       </section>
 

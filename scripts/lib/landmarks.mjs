@@ -163,10 +163,15 @@ export class LandmarkStore {
     return { ...record, updated: existingIdx >= 0 };
   }
 
-  remove(idOrNickname) {
+  remove(idOrNickname, { processName = '' } = {}) {
     const q = String(idOrNickname || '').trim();
     const normQ = normalizeNick(q);
-    const idx = this.items.findIndex((lm) => lm.id === q || normalizeNick(lm.nickname) === normQ);
+    const proc = normalizeProc(processName);
+    const idx = this.items.findIndex(
+      (lm) =>
+        (lm.id === q || normalizeNick(lm.nickname) === normQ) &&
+        (!proc || normalizeProc(lm.appScope?.processName) === proc),
+    );
     if (idx < 0) {
       return { ok: false, removed: false, message: `Landmark "${q}" not found.` };
     }

@@ -10,3 +10,4 @@ When using `computer-use_desktop` MCP tools to inspect or control the user's des
 6. **Protect on-screen privacy:** Never echo passwords, API tokens, recovery codes, or personal financial details observed in screenshots or clipboard reads unless the user explicitly requested that specific field.
 7. **Clean up when done:** Call `overlay(action="hide")` when finishing a desktop automation task so the active screen border disappears cleanly.
 8. **Use the right tool for the job:** Prefer built-in file, shell, or browser tools for code, CLI, and web workflows; use desktop automation for native desktop apps and true visual GUI interactions.
+9. **Respect the automation approval gate:** Never try to bypass the human-in-the-loop approval gate for `.mjs` workflow automations, and never silently modify an approved automation's code without explicit user review in the Control Center UI.

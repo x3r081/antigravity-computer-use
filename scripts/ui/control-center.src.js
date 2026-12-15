@@ -4,7 +4,7 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 
-const app = new App({ name: 'Computer Use Control Center', version: '2.0.0' }, {});
+const app = new App({ name: 'Computer Use Control Center', version: '2.2.0' }, {});
 
 const $ = (id) => document.getElementById(id);
 
@@ -25,6 +25,7 @@ const els = {
   voiceSelect: $('voiceSelect'),
   viewSelect: $('viewSelect'),
   thinkingSelect: $('thinkingSelect'),
+  languageSelect: $('languageSelect'),
   talkbackSelect: $('talkbackSelect'),
   listenModeSelect: $('listenModeSelect'),
   wakeWordInput: $('wakeWordInput'),
@@ -50,6 +51,8 @@ const els = {
   autoDraftInput: $('autoDraftInput'),
   autoDraftBtn: $('autoDraftBtn'),
   autoList: $('autoList'),
+  landmarkCountBadge: $('landmarkCountBadge'),
+  landmarkList: $('landmarkList'),
 };
 
 let currentState = null;
@@ -58,7 +61,7 @@ let pollInFlight = false;
 let pollTimer = null;
 let listenModeInitialized = false;
 let editingAutoId = null;
-let editingCodeDraft = '';
+let editingCodeDraft = null;
 
 function setBanner(kind, message) {
   if (!message) {
@@ -72,6 +75,7 @@ function setBanner(kind, message) {
 
 function setBusy(isBusy) {
   busy = isBusy;
+  const isLive = Boolean(currentState?.live?.running);
   const controls = [
     els.pauseResumeBtn,
     els.stopCompletelyBtn,
@@ -85,9 +89,24 @@ function setBusy(isBusy) {
     els.watcherToggleBtn,
     els.bgWatcherToggleBtn,
     els.autoDraftBtn,
+    els.talkbackSelect,
   ];
   for (const btn of controls) {
     if (btn) btn.disabled = isBusy;
+  }
+  const setupControls = [
+    els.voiceSelect,
+    els.viewSelect,
+    els.thinkingSelect,
+    els.languageSelect,
+    els.listenModeSelect,
+    els.wakeWordInput,
+    els.audioCheck,
+    els.gridCheck,
+    els.proactiveCheck,
+  ];
+  for (const ctrl of setupControls) {
+    if (ctrl) ctrl.disabled = isBusy || isLive;
   }
 }
 
@@ -194,7 +213,7 @@ function formatTriggerLabel(tr) {
   return 'Manual Run';
 }
 
-function renderAutomations(autoState) {
+function renderAutomations(autoState, { forceEditorRender = false } = {}) {
   if (!els.autoList) return;
   const st = autoState || {};
   const rec = st.recorder || {};
@@ -229,9 +248,14 @@ function renderAutomations(autoState) {
     els.bgWatcherToggleBtn.textContent = bg.running ? '⏹ Stop Background Watcher' : '🖥 Enable Background Watcher';
   }
 
-  // Avoid clobbering unsaved text while user is editing code inline
-  if (editingAutoId && document.activeElement?.classList?.contains('code-editor')) {
-    return;
+  // Avoid clobbering unsaved edits while a code editor is open during background polling
+  if (editingAutoId !== null && !forceEditorRender) {
+    const activeStillExists = Array.isArray(st.automations) && st.automations.some((it) => it.id === editingAutoId);
+    if (activeStillExists) {
+      return;
+    }
+    editingAutoId = null;
+    editingCodeDraft = null;
   }
 
   const list = Array.isArray(st.automations) ? st.automations : [];
@@ -308,12 +332,12 @@ function renderAutomations(autoState) {
     codeBtn.addEventListener('click', () => {
       if (editingAutoId === item.id) {
         editingAutoId = null;
-        editingCodeDraft = '';
+        editingCodeDraft = null;
       } else {
         editingAutoId = item.id;
         editingCodeDraft = item.code || '';
       }
-      renderAutomations(currentState?.automations);
+      renderAutomations(currentState?.automations, { forceEditorRender: true });
     });
     acts.appendChild(codeBtn);
 
@@ -321,7 +345,10 @@ function renderAutomations(autoState) {
     delBtn.className = 'ghost';
     delBtn.textContent = '✕ Delete';
     delBtn.addEventListener('click', () => {
-      if (editingAutoId === item.id) editingAutoId = null;
+      if (editingAutoId === item.id) {
+        editingAutoId = null;
+        editingCodeDraft = null;
+      }
       runAction('auto_delete', { automationId: item.id });
     });
     acts.appendChild(delBtn);
@@ -330,7 +357,7 @@ function renderAutomations(autoState) {
     if (isEditing) {
       const ta = document.createElement('textarea');
       ta.className = 'code-editor';
-      ta.value = editingCodeDraft || item.code || '';
+      ta.value = editingCodeDraft !== null ? editingCodeDraft : (item.code || '');
       ta.addEventListener('input', () => {
         editingCodeDraft = ta.value;
       });
@@ -341,17 +368,81 @@ function renderAutomations(autoState) {
       const saveBtn = document.createElement('button');
       saveBtn.className = 'primary';
       saveBtn.textContent = 'Save .mjs Code';
-      saveBtn.addEventListener('click', () => {
+      saveBtn.addEventListener('click', async () => {
         const nextCode = ta.value;
-        editingAutoId = null;
-        editingCodeDraft = '';
-        runAction('auto_update_code', { automationId: item.id, code: nextCode });
+        editingCodeDraft = nextCode;
+        const ok = await runAction('auto_update_code', { automationId: item.id, code: nextCode });
+        if (ok) {
+          editingAutoId = null;
+          editingCodeDraft = null;
+          renderAutomations(currentState?.automations, { forceEditorRender: true });
+        }
       });
       saveRow.appendChild(saveBtn);
       card.appendChild(saveRow);
     }
 
     els.autoList.appendChild(card);
+  }
+}
+
+function renderLandmarks(landmarksState) {
+  if (!els.landmarkList) return;
+  const list = Array.isArray(landmarksState)
+    ? landmarksState
+    : Array.isArray(landmarksState?.items)
+      ? landmarksState.items
+      : [];
+  if (els.landmarkCountBadge) {
+    els.landmarkCountBadge.className = 'pill';
+    if (list.length > 0) els.landmarkCountBadge.classList.add('active');
+    els.landmarkCountBadge.textContent = `${list.length} saved`;
+  }
+  els.landmarkList.textContent = '';
+  if (list.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'feed-empty';
+    empty.textContent = 'No saved UI landmarks yet. Point at any tricky icon or dropdown and say “remember this as Main Menu”.';
+    els.landmarkList.appendChild(empty);
+    return;
+  }
+
+  for (const lm of list) {
+    const row = document.createElement('div');
+    row.className = 'auto-item';
+
+    const head = document.createElement('div');
+    head.className = 'auto-head';
+
+    const left = document.createElement('div');
+    const title = document.createElement('div');
+    title.className = 'auto-name';
+    title.textContent = lm.nickname || '(unnamed)';
+    const meta = document.createElement('div');
+    meta.className = 'auto-meta';
+    const parts = [];
+    if (lm.processName) parts.push(lm.processName);
+    if (lm.controlType) parts.push(lm.controlType);
+    if (Array.isArray(lm.aliases) && lm.aliases.length > 0) {
+      parts.push(`aliases: ${lm.aliases.join(', ')}`);
+    }
+    meta.textContent = parts.join(' • ') || 'Global landmark';
+    left.appendChild(title);
+    left.appendChild(meta);
+
+    const delBtn = document.createElement('button');
+    delBtn.className = 'ghost';
+    delBtn.textContent = '✕ Forget';
+    delBtn.addEventListener('click', () => {
+      runAction('landmark_delete', {
+        landmarkId: lm.id || lm.nickname,
+      });
+    });
+
+    head.appendChild(left);
+    head.appendChild(delBtn);
+    row.appendChild(head);
+    els.landmarkList.appendChild(row);
   }
 }
 
@@ -451,14 +542,36 @@ function render(state) {
   }
 
   // Keep setup-only options disabled while live, but keep talkbackSelect ALWAYS live-switchable!
-  for (const ctrl of [els.voiceSelect, els.viewSelect, els.thinkingSelect, els.listenModeSelect, els.wakeWordInput, els.audioCheck, els.gridCheck, els.proactiveCheck]) {
+  for (const ctrl of [
+    els.voiceSelect,
+    els.viewSelect,
+    els.thinkingSelect,
+    els.languageSelect,
+    els.listenModeSelect,
+    els.wakeWordInput,
+    els.audioCheck,
+    els.gridCheck,
+    els.proactiveCheck,
+  ]) {
     if (ctrl) ctrl.disabled = isLive || busy;
   }
-  if (els.listenModeSelect && isLive && live.listenMode) {
-    els.listenModeSelect.value = live.listenMode;
-  }
-  if (els.wakeWordInput && isLive && typeof live.wakeWord === 'string') {
-    els.wakeWordInput.value = live.wakeWord;
+  const liveCfg = live.config || {};
+  if (isLive) {
+    if (els.voiceSelect && liveCfg.voice !== undefined) {
+      const vVal = liveCfg.voice === 'default' ? '' : liveCfg.voice;
+      if ([...els.voiceSelect.options].some((o) => o.value === vVal)) els.voiceSelect.value = vVal;
+    }
+    if (els.viewSelect && liveCfg.viewScope) els.viewSelect.value = liveCfg.viewScope;
+    if (els.thinkingSelect && liveCfg.thinkingLevel) els.thinkingSelect.value = liveCfg.thinkingLevel;
+    if (els.languageSelect && (live.language || liveCfg.language)) {
+      const lVal = live.language || liveCfg.language;
+      if ([...els.languageSelect.options].some((o) => o.value === lVal)) els.languageSelect.value = lVal;
+    }
+    if (els.listenModeSelect && live.listenMode) els.listenModeSelect.value = live.listenMode;
+    if (els.wakeWordInput && typeof live.wakeWord === 'string') els.wakeWordInput.value = live.wakeWord;
+    if (els.audioCheck && typeof liveCfg.enableAudio === 'boolean') els.audioCheck.checked = liveCfg.enableAudio;
+    if (els.gridCheck && typeof liveCfg.showGrid === 'boolean') els.gridCheck.checked = liveCfg.showGrid;
+    if (els.proactiveCheck && typeof liveCfg.proactiveVideo === 'boolean') els.proactiveCheck.checked = liveCfg.proactiveVideo;
   }
   if (els.talkbackSelect) {
     els.talkbackSelect.disabled = busy;
@@ -493,6 +606,7 @@ function render(state) {
     : 'Idle';
   renderFeed(live.recentEvents);
   renderAutomations(state.automations);
+  renderLandmarks(state.landmarks);
 
   if (state.notice) {
     setBanner(state.noticeKind || 'info', state.notice);
@@ -500,6 +614,8 @@ function render(state) {
     setBanner('error', live.lastError);
   } else if (!live.hasApiKey && !isLive) {
     setBanner('warn', 'Set GEMINI_API_KEY in mcp_config.json or your shell environment to start Gemini 4 Live voice + video mode.');
+  } else {
+    setBanner('', '');
   }
 
   schedulePoll(isLive ? 2500 : 8000);
@@ -514,16 +630,20 @@ async function runAction(action, extraArgs = {}) {
       arguments: { action, ...extraArgs },
     });
     const snap = extractSnapshot(res);
+    setBusy(false);
     if (res?.isError) {
-      setBanner('error', snap?.message || res?.content?.[0]?.text || `Action "${action}" failed.`);
       if (snap?.live || snap?.overlay) render(snap);
-      return;
+      setBanner('error', snap?.message || res?.content?.[0]?.text || `Action "${action}" failed.`);
+      return false;
     }
     if (snap) render(snap);
+    return true;
   } catch (err) {
-    setBanner('error', err?.message || String(err));
-  } finally {
     setBusy(false);
+    setBanner('error', err?.message || String(err));
+    return false;
+  } finally {
+    if (busy) setBusy(false);
   }
 }
 
@@ -579,6 +699,7 @@ els.liveStartStopBtn.addEventListener('click', () => {
       voice: els.voiceSelect.value,
       viewScope: els.viewSelect.value,
       thinkingLevel: els.thinkingSelect.value,
+      language: els.languageSelect?.value || 'auto',
       talkbackMode: els.talkbackSelect?.value || 'full',
       listenMode: els.listenModeSelect?.value || 'always_on',
       wakeWord: els.wakeWordInput ? els.wakeWordInput.value.trim() : 'Nova',
@@ -604,6 +725,9 @@ els.dryRunBtn.addEventListener('click', () => {
   runAction('dry_run', {
     voice: els.voiceSelect.value,
     thinkingLevel: els.thinkingSelect.value,
+    language: els.languageSelect?.value || 'auto',
+    listenMode: els.listenModeSelect?.value || 'always_on',
+    wakeWord: els.wakeWordInput ? els.wakeWordInput.value.trim() : 'Nova',
     enableAudio: els.audioCheck.checked,
   });
 });

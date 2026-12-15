@@ -9,11 +9,13 @@ jobs:
   validate:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
       - name: Validate plugin manifest and components
         run: node tests/validate-plugin.mjs
+      - name: Syntax-check Python worker scripts
+        run: python3 -m py_compile scripts/backends/windows_worker.py scripts/backends/windows_overlay.py scripts/live/pcm_audio_io.py scripts/live/local_stt.py
       - name: Run unit and MCP protocol tests
         run: node --test tests/unit.test.mjs
