@@ -3,10 +3,16 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  DEFAULT_LIVE_MODEL,
+  GeminiLiveSocket,
+  buildLiveSetupMessage,
+} from './gemini-live-ws.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const LIVE_CLIENT_SCRIPT = path.resolve(__dirname, '..', 'live', 'live_client.py');
+const PCM_AUDIO_SCRIPT = path.resolve(__dirname, '..', 'live', 'pcm_audio_io.py');
 const DEFAULT_MCP_CONFIG_PATH = path.resolve(__dirname, '..', '..', 'mcp_config.json');
+const MIC_CHUNK_BYTES = 3200; // 100ms of 16kHz 16-bit mono PCM
 
 function resolveApiKey(env, configPath = DEFAULT_MCP_CONFIG_PATH) {
   if (env?.GEMINI_API_KEY) return { name: 'GEMINI_API_KEY', value: env.GEMINI_API_KEY };
@@ -24,27 +30,62 @@ function resolveApiKey(env, configPath = DEFAULT_MCP_CONFIG_PATH) {
   return null;
 }
 
-export function resolveLiveClientLauncher() {
+function makeAudioPacket(tagChar, payloadBuf = null) {
+  const len = payloadBuf ? payloadBuf.length : 0;
+  const hdr = Buffer.allocUnsafe(5);
+  hdr.writeUInt8(tagChar.charCodeAt(0), 0);
+  hdr.writeUInt32LE(len, 1);
+  return len > 0 ? Buffer.concat([hdr, payloadBuf]) : hdr;
+}
+
+export function resolveAudioBridgeLauncher() {
   const uvCheck = spawnSync('uv', ['--version'], { encoding: 'utf8', timeout: 4000, windowsHide: true });
   if (uvCheck.status === 0) {
     return {
       cmd: 'uv',
-      args: ['run', '--quiet', '--no-project', '--script', LIVE_CLIENT_SCRIPT],
+      args: ['run', '--quiet', '--no-project', '--script', PCM_AUDIO_SCRIPT],
     };
   }
   for (const c of [{ cmd: 'python', args: [] }, { cmd: 'py', args: ['-3'] }, { cmd: 'python3', args: [] }]) {
-    const res = spawnSync(c.cmd, [...c.args, '-c', 'import google.genai, sounddevice; print("OK")'], {
+    const res = spawnSync(c.cmd, [...c.args, '-c', 'import sounddevice; print("OK")'], {
       encoding: 'utf8',
       timeout: 6000,
       windowsHide: true,
     });
     if (res.status === 0 && (res.stdout || '').includes('OK')) {
-      return { cmd: c.cmd, args: [...c.args, '-u', LIVE_CLIENT_SCRIPT] };
+      return { cmd: c.cmd, args: [...c.args, '-u', PCM_AUDIO_SCRIPT] };
     }
   }
   throw new Error(
-    'Live Mode requires `uv` (https://docs.astral.sh/uv/, recommended for automatic dependency caching) or Python 3.10+ with google-genai>=3.2.0 and sounddevice installed.',
+    'Live voice audio requires `uv` (https://docs.astral.sh/uv/, recommended) or Python 3.10+ with `sounddevice` installed. You can still run text+video Live Mode with `--no-audio`.',
   );
+}
+
+// Backwards-compatible alias
+export const resolveLiveClientLauncher = resolveAudioBridgeLauncher;
+
+function probeAudioDevices(launcher, env) {
+  const res = spawnSync(launcher.cmd, [...launcher.args, '--probe'], {
+    encoding: 'utf8',
+    timeout: 30000,
+    windowsHide: true,
+    env: { ...env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
+  });
+  if (res.status !== 0) {
+    const detail = (res.stderr || res.stdout || '').trim();
+    return { ok: false, inputCount: 0, outputCount: 0, warning: detail || `exit code ${res.status}` };
+  }
+  try {
+    const line = (res.stdout || '').trim().split(/\r?\n/).pop() || '{}';
+    const parsed = JSON.parse(line);
+    return {
+      ok: Boolean(parsed.ok),
+      inputCount: Number(parsed.inputCount ?? 0),
+      outputCount: Number(parsed.outputCount ?? 0),
+    };
+  } catch (err) {
+    return { ok: false, inputCount: 0, outputCount: 0, warning: err?.message || String(err) };
+  }
 }
 
 /**
@@ -88,9 +129,10 @@ export class AdaptiveFrameGate {
  * Orchestrates a real-time Gemini 4 Live voice + live-video desktop session.
  *
  * Clean separation of concerns:
- *  - `scripts/live/live_client.py` handles ONLY Gemini 4 Live WebSocket + 16kHz/24kHz PCM audio.
+ *  - `scripts/lib/gemini-live-ws.mjs` handles Gemini 4 Live `v1beta` WebSocket directly in Node.js 22+.
+ *  - `scripts/live/pcm_audio_io.py` handles ONLY local PortAudio 16kHz/24kHz PCM I/O (zero network/desktop APIs).
  *  - `LiveSessionManager` feeds adaptive JPEG desktop frames from `backend.screenshot` and routes
- *    every NON_BLOCKING tool call directly through our guarded MCP tool handlers (`SafetyManager`).
+ *    every NON_BLOCKING tool call strictly sequentially through our guarded MCP tool handlers (`SafetyManager`).
  */
 export class LiveSessionManager {
   constructor({ env = process.env, backend = null, captures = null, invokeTool = null, onEvent = null, configPath = DEFAULT_MCP_CONFIG_PATH } = {}) {
@@ -100,16 +142,19 @@ export class LiveSessionManager {
     this.captures = captures;
     this.invokeTool = invokeTool;
     this.onEvent = onEvent;
-    this.onExit = null;
 
-    this.proc = null;
+    this.active = false;
+    this.socket = null;
+    this.audioProc = null;
+    this.audioStopping = false;
+    this.micPending = Buffer.alloc(0);
+
     this.config = null;
     this.startedAt = null;
     this.state = 'idle';
     this.muted = false;
     this.lastError = null;
     this.recentEvents = [];
-    this.stdoutBuf = '';
     this.frameTimer = null;
     this.frameBusy = false;
     this.frameGate = new AdaptiveFrameGate();
@@ -135,7 +180,7 @@ export class LiveSessionManager {
   }
 
   isRunning() {
-    return Boolean(this.proc && !this.proc.killed && this.proc.exitCode === null);
+    return Boolean(this.active);
   }
 
   getStatus() {
@@ -144,7 +189,7 @@ export class LiveSessionManager {
       ok: true,
       running: this.isRunning(),
       state: this.isRunning() ? this.state : 'idle',
-      pid: this.isRunning() ? this.proc.pid : null,
+      pid: this.isRunning() ? (this.audioProc?.pid || process.pid) : null,
       muted: this.muted,
       hasApiKey,
       startedAt: this.startedAt,
@@ -202,7 +247,7 @@ export class LiveSessionManager {
   }
 
   async #captureAndStreamFrame(force = false) {
-    if (!this.isRunning() || this.frameBusy || !this.backend || typeof this.backend.screenshot !== 'function') {
+    if (!this.isRunning() || !this.socket?.isOpen() || this.frameBusy || !this.backend || typeof this.backend.screenshot !== 'function') {
       return;
     }
     this.frameBusy = true;
@@ -224,7 +269,7 @@ export class LiveSessionManager {
         drawCursor: false,
         lastClick: activeLastClick,
       });
-      if (!shot?.buffer || !this.isRunning()) return;
+      if (!shot?.buffer || !this.isRunning() || !this.socket?.isOpen()) return;
 
       const prevViewKey = `${this.latestStreamView.scope}:${this.latestStreamView.windowTitle || ''}`;
       const nextViewKey = `${shot.scope}:${shot.windowTitle || ''}`;
@@ -256,9 +301,10 @@ export class LiveSessionManager {
       };
 
       const decision = this.frameGate.shouldSend(shot.buffer, { force: force || viewChanged });
-      if (decision.send && this.isRunning()) {
-        this.#sendCommand({ cmd: 'video_frame', jpegBase64: shot.buffer.toString('base64') });
-        this.framesSent++;
+      if (decision.send && this.isRunning() && this.socket?.isOpen()) {
+        if (this.socket.sendVideoJpeg(shot.buffer)) {
+          this.framesSent++;
+        }
       }
     } catch {
       // Best-effort frame tick; never crash session on transient capture glitch.
@@ -270,7 +316,6 @@ export class LiveSessionManager {
   #startFrameLoop(fps) {
     this.#stopFrameLoop();
     const intervalMs = Math.max(1000, Math.round(1000 / Math.max(0.2, Math.min(1.0, fps))));
-    // Send initial frame right away, then poll adaptively at configured FPS (<= 1.0 FPS).
     this.#captureAndStreamFrame(true).catch(() => {});
     this.frameTimer = setInterval(() => {
       if (!this.isRunning()) {
@@ -286,6 +331,143 @@ export class LiveSessionManager {
     if (this.frameTimer) {
       clearInterval(this.frameTimer);
       this.frameTimer = null;
+    }
+  }
+
+  #writeAudioPacket(tagChar, payloadBuf = null) {
+    const proc = this.audioProc;
+    if (!proc || proc.killed || proc.exitCode !== null || !proc.stdin || proc.stdin.destroyed) {
+      return;
+    }
+    try {
+      proc.stdin.write(makeAudioPacket(tagChar, payloadBuf));
+    } catch {}
+  }
+
+  #playAudioOut(pcmBuf) {
+    if (!pcmBuf || pcmBuf.length === 0) return;
+    this.#writeAudioPacket('A', pcmBuf);
+  }
+
+  #clearAudioOut() {
+    this.#writeAudioPacket('C');
+  }
+
+  async #startAudioBridge() {
+    if (!fs.existsSync(PCM_AUDIO_SCRIPT)) {
+      const err = new Error(
+        `Missing local PCM audio helper at "${PCM_AUDIO_SCRIPT}". Re-sync or reinstall the plugin (or run with --no-audio).`,
+      );
+      err.code = 'MISSING_AUDIO_BRIDGE';
+      throw err;
+    }
+
+    const launcher = resolveAudioBridgeLauncher();
+    const childEnv = { ...this.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' };
+    this.audioStopping = false;
+    this.micPending = Buffer.alloc(0);
+
+    const proc = spawn(launcher.cmd, launcher.args, {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+      env: childEnv,
+    });
+    this.audioProc = proc;
+
+    let stderrLog = '';
+    proc.stdout.on('data', (chunk) => {
+      if (!this.active || this.muted || !this.socket?.isOpen()) return;
+      this.micPending = this.micPending.length > 0 ? Buffer.concat([this.micPending, chunk]) : chunk;
+      while (this.micPending.length >= MIC_CHUNK_BYTES) {
+        const frame = this.micPending.subarray(0, MIC_CHUNK_BYTES);
+        this.micPending = this.micPending.subarray(MIC_CHUNK_BYTES);
+        this.socket?.sendAudioPcm(frame);
+      }
+    });
+
+    proc.stdin.on('error', () => {});
+
+    await new Promise((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          reject(new Error(`Local audio bridge timed out starting. ${stderrLog.trim()}`));
+          this.#stopAudioBridge().catch(() => {});
+        }
+      }, 30000);
+
+      proc.stderr.on('data', (chunk) => {
+        const txt = chunk.toString('utf8');
+        stderrLog += txt;
+        if (stderrLog.length > 4096) stderrLog = stderrLog.slice(-4096);
+        if (!settled && stderrLog.includes('AUDIO_READY')) {
+          settled = true;
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+
+      proc.on('error', (err) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(err);
+        }
+      });
+
+      proc.on('exit', (code) => {
+        if (this.audioProc === proc) {
+          this.audioProc = null;
+        }
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          const cleanErr = stderrLog.replace(/AUDIO_READY\s*/g, '').trim();
+          reject(new Error(`Local audio bridge exited early (code=${code}). ${cleanErr}`));
+        } else if (this.active && !this.audioStopping) {
+          const cleanErr = stderrLog.replace(/AUDIO_READY\s*/g, '').trim();
+          const msg = cleanErr
+            ? `Local audio bridge exited unexpectedly (code=${code}): ${cleanErr}`
+            : `Local audio bridge exited unexpectedly (code=${code}).`;
+          this.lastError = msg;
+          this.#emit({ event: 'error', code: 'AUDIO_BRIDGE_EXITED', message: msg });
+          this.stop().then(() => {
+            this.#emit({ event: 'ended', code, message: msg });
+          }).catch(() => {});
+        }
+      });
+    });
+  }
+
+  async #stopAudioBridge() {
+    const proc = this.audioProc;
+    this.audioStopping = true;
+    this.micPending = Buffer.alloc(0);
+    if (!proc || proc.exitCode !== null) {
+      this.audioProc = null;
+      return;
+    }
+    try {
+      if (proc.stdin && !proc.stdin.destroyed) {
+        proc.stdin.write(makeAudioPacket('C'));
+        proc.stdin.write(makeAudioPacket('Q'));
+        proc.stdin.end();
+      }
+    } catch {}
+
+    await new Promise((resolve) => {
+      const t = setTimeout(() => {
+        try { if (proc.exitCode === null) proc.kill(); } catch {}
+        resolve();
+      }, 1500);
+      proc.once('exit', () => {
+        clearTimeout(t);
+        resolve();
+      });
+    });
+    if (this.audioProc === proc) {
+      this.audioProc = null;
     }
   }
 
@@ -350,8 +532,7 @@ export class LiveSessionManager {
     if (name === 'set_view') {
       const requested = String(rawArgs.scope || 'auto').toLowerCase();
       if (!['auto', 'active_window', 'display'].includes(requested)) {
-        this.#sendCommand({
-          cmd: 'tool_response',
+        this.socket?.sendToolResponse({
           id: callId,
           name,
           response: { ok: false, error: 'INVALID_VIEW', message: 'Use scope "auto", "active_window", or "display".' },
@@ -363,14 +544,13 @@ export class LiveSessionManager {
       const resp = { ok: true, viewMode: this.viewMode, activeView: this.latestStreamView };
       this.#emit({ event: 'tool_result', id: callId, name, ok: true, error: null, durationMs: Date.now() - started });
       if (this.isRunning()) {
-        this.#sendCommand({ cmd: 'tool_response', id: callId, name, response: resp });
+        this.socket?.sendToolResponse({ id: callId, name, response: resp });
       }
       return;
     }
 
     if (typeof this.invokeTool !== 'function') {
-      this.#sendCommand({
-        cmd: 'tool_response',
+      this.socket?.sendToolResponse({
         id: callId,
         name,
         response: { ok: false, error: 'NO_TOOL_EXECUTOR', message: 'Desktop tool executor is not attached.' },
@@ -421,7 +601,7 @@ export class LiveSessionManager {
         response && typeof response === 'object'
           ? { ...response, activeView: this.latestStreamView }
           : response;
-      this.#sendCommand({ cmd: 'tool_response', id: callId, name, response: enriched });
+      this.socket?.sendToolResponse({ id: callId, name, response: enriched });
       if (name !== 'list_windows' && name !== 'inspect_ui') {
         // Trigger an immediate fresh desktop frame (with lastClick crosshair) so Gemini sees the result right away.
         setTimeout(() => this.#captureAndStreamFrame(true).catch(() => {}), 60).unref?.();
@@ -430,6 +610,52 @@ export class LiveSessionManager {
         }
       }
     }
+  }
+
+  #handleSocketEvent(ev) {
+    if (ev.event === 'connected') {
+      this.state = 'connected';
+      this.#startFrameLoop(this.config?.fps ?? 1.0);
+      this.backend?.overlayControl?.({ action: 'show', message: 'Live • Listening...' }).catch(() => {});
+      this.#emit(ev);
+      return;
+    }
+    if (ev.event === 'tool_call') {
+      this.#emit(ev);
+      this.#enqueueLiveToolCall(ev);
+      return;
+    }
+    if (ev.event === 'tool_call_cancellation') {
+      for (const cid of ev.ids || []) {
+        this.cancelledCallIds.add(cid);
+      }
+      this.#emit(ev);
+      return;
+    }
+    if (ev.event === 'transcript') {
+      const prefix = ev.role === 'user' ? 'You: ' : 'AI: ';
+      const text = String(ev.text || '').slice(0, 44);
+      if (text) {
+        this.backend?.overlayControl?.({ action: 'show', message: `${prefix}${text}` }).catch(() => {});
+      }
+      this.#emit(ev);
+      return;
+    }
+    if (ev.event === 'error') {
+      this.lastError = ev.message || ev.code || 'LIVE_ERROR';
+      this.#emit(ev);
+      return;
+    }
+    if (ev.event === 'ended') {
+      this.active = false;
+      this.state = 'idle';
+      this.#stopFrameLoop();
+      this.#stopAudioBridge().catch(() => {});
+      this.backend?.overlayControl?.({ action: 'hide' }).catch(() => {});
+      this.#emit(ev);
+      return;
+    }
+    this.#emit(ev);
   }
 
   async start(opts = {}) {
@@ -453,37 +679,14 @@ export class LiveSessionManager {
 
     const displayIndex = Math.max(0, Number.parseInt(opts.displayIndex ?? 0, 10) || 0);
     const displaySize = await this.#resolveDisplaySize(displayIndex);
-    const launcher = resolveLiveClientLauncher();
-    if (!fs.existsSync(LIVE_CLIENT_SCRIPT)) {
-      const err = new Error(
-        `Missing Live client script at "${LIVE_CLIENT_SCRIPT}". Re-sync or reinstall the plugin (or check Windows Security quarantine).`,
-      );
-      err.code = 'MISSING_LIVE_CLIENT';
-      throw err;
-    }
-
-    const model = opts.model || this.env.COMPUTER_USE_LIVE_MODEL || 'gemini-4-live';
+    const model = opts.model || this.env.COMPUTER_USE_LIVE_MODEL || DEFAULT_LIVE_MODEL;
     const thinkingLevel = opts.thinkingLevel || 'minimal';
     const voice = opts.voice || this.env.COMPUTER_USE_LIVE_VOICE || '';
     const fps = Math.max(0.2, Math.min(1.0, Number(opts.fps ?? 1.0)));
     const enableAudio = opts.enableAudio !== false;
 
-    const cliArgs = [
-      ...launcher.args,
-      '--model', model,
-      '--thinking', thinkingLevel,
-      '--width', String(displaySize.width),
-      '--height', String(displaySize.height),
-    ];
-    if (voice) cliArgs.push('--voice', voice);
-    if (opts.proactiveVideo) cliArgs.push('--proactive-video');
-    if (!enableAudio) cliArgs.push('--no-audio');
-    if (opts.initialPrompt) cliArgs.push('--initial-prompt', String(opts.initialPrompt));
-    if (dryRun) cliArgs.push('--dry-run');
-
     this.recentEvents = [];
     this.lastError = null;
-    this.stdoutBuf = '';
     this.muted = false;
     this.framesSent = 0;
     this.viewMode = opts.viewScope || 'auto';
@@ -507,207 +710,180 @@ export class LiveSessionManager {
       dryRun,
     };
 
-    const childEnv = { ...this.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' };
-    if (resolvedKey && !childEnv[resolvedKey.name]) {
-      childEnv[resolvedKey.name] = resolvedKey.value;
+    const setupPreview = buildLiveSetupMessage({
+      model,
+      width: displaySize.width,
+      height: displaySize.height,
+      voice,
+      thinkingLevel,
+      proactiveVideo: Boolean(opts.proactiveVideo),
+    });
+    const toolCount = setupPreview.setup.tools[0].functionDeclarations.length;
+
+    if (dryRun) {
+      let audioDevices = { ok: true, inputCount: 0, outputCount: 0, disabled: true };
+      if (enableAudio) {
+        if (!fs.existsSync(PCM_AUDIO_SCRIPT)) {
+          const err = new Error(
+            `Missing local PCM audio helper at "${PCM_AUDIO_SCRIPT}". Re-sync or reinstall the plugin.`,
+          );
+          err.code = 'MISSING_AUDIO_BRIDGE';
+          throw err;
+        }
+        const launcher = resolveAudioBridgeLauncher();
+        audioDevices = probeAudioDevices(launcher, this.env);
+      }
+
+      const readyPayload = {
+        event: 'ready',
+        dryRun: true,
+        transport: 'node-websocket',
+        model,
+        thinkingLevel,
+        voice: voice || 'default',
+        toolCount,
+        proactiveVideo: Boolean(opts.proactiveVideo),
+        audioEnabled: enableAudio,
+        audioDevices,
+      };
+      this.state = 'idle';
+      this.#emit(readyPayload);
+
+      let dryRunFrameCheck = null;
+      if (this.backend && typeof this.backend.screenshot === 'function') {
+        try {
+          const shot = await this.backend.screenshot({
+            scope: 'display',
+            displayIndex,
+            maxWidth: 1280,
+            maxHeight: 720,
+            format: 'jpeg',
+            quality: 68,
+            annotate: 'none',
+            drawCursor: false,
+          });
+          if (shot?.buffer) {
+            const g = new AdaptiveFrameGate();
+            const d1 = g.shouldSend(shot.buffer, { now: 1000 });
+            const d2 = g.shouldSend(shot.buffer, { now: 2000 });
+            dryRunFrameCheck = {
+              frameBytes: shot.buffer.length,
+              firstSent: d1.send,
+              duplicateSkipped: !d2.send,
+            };
+          }
+        } catch (err) {
+          dryRunFrameCheck = { warning: err?.message || String(err) };
+        }
+      }
+
+      return {
+        ...this.getStatus(),
+        ready: readyPayload,
+        ...(dryRunFrameCheck ? { frameCheck: dryRunFrameCheck } : {}),
+        message: 'Gemini 4 Live dry-run check succeeded.',
+      };
     }
 
-    const child = spawn(launcher.cmd, cliArgs, {
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-      env: childEnv,
-    });
-    this.proc = child;
+    // Live session: start optional local PCM audio bridge, then connect pure Node WebSocket
+    if (enableAudio) {
+      await this.#startAudioBridge();
+    }
 
-    let stderrLog = '';
-    child.stderr.on('data', (chunk) => {
-      stderrLog += chunk.toString('utf8');
-      if (stderrLog.length > 4096) stderrLog = stderrLog.slice(-4096);
-    });
+    const readyPayload = {
+      event: 'ready',
+      transport: 'node-websocket',
+      model,
+      thinkingLevel,
+      voice: voice || 'default',
+      toolCount,
+      proactiveVideo: Boolean(opts.proactiveVideo),
+      audioEnabled: enableAudio,
+    };
+    this.state = 'ready';
+    this.#emit(readyPayload);
 
-    const readyPayload = await new Promise((resolve, reject) => {
-      let settled = false;
-      const timer = setTimeout(() => {
-        if (!settled) {
-          settled = true;
-          reject(new Error(`Gemini 4 Live client timed out starting. ${stderrLog.trim()}`));
-          this.stop().catch(() => {});
-        }
-      }, 45000);
-
-      child.stdout.on('data', (chunk) => {
-        this.stdoutBuf += chunk.toString('utf8');
-        let nl;
-        while ((nl = this.stdoutBuf.indexOf('\n')) !== -1) {
-          const line = this.stdoutBuf.slice(0, nl).trim();
-          this.stdoutBuf = this.stdoutBuf.slice(nl + 1);
-          if (!line) continue;
-          let ev;
-          try {
-            ev = JSON.parse(line);
-          } catch {
-            continue;
-          }
-          this.#emit(ev);
-
-          if (ev.event === 'ready') {
-            this.state = dryRun ? 'dry_run_ok' : 'ready';
-            if (!settled) {
-              settled = true;
-              clearTimeout(timer);
-              resolve(ev);
-            }
-          } else if (ev.event === 'connected') {
-            this.state = 'connected';
-            this.#startFrameLoop(fps);
-            this.backend?.overlayControl?.({ action: 'show', message: 'Live • Listening...' }).catch(() => {});
-          } else if (ev.event === 'tool_call') {
-            this.#enqueueLiveToolCall(ev);
-          } else if (ev.event === 'tool_call_cancellation') {
-            for (const cid of ev.ids || []) {
-              this.cancelledCallIds.add(cid);
-            }
-          } else if (ev.event === 'transcript') {
-            const prefix = ev.role === 'user' ? 'You: ' : 'AI: ';
-            const text = String(ev.text || '').slice(0, 44);
-            if (text) {
-              this.backend?.overlayControl?.({ action: 'show', message: `${prefix}${text}` }).catch(() => {});
-            }
-          } else if (ev.event === 'error') {
-            this.lastError = ev.message || ev.code || 'LIVE_ERROR';
-            if (!settled) {
-              settled = true;
-              clearTimeout(timer);
-              const err = new Error(ev.message || 'Live session failed to start.');
-              err.code = ev.code || 'LIVE_ERROR';
-              reject(err);
-            }
-          } else if (ev.event === 'ended') {
-            this.state = 'idle';
-            this.#stopFrameLoop();
-          }
-        }
-      });
-
-      child.on('error', (err) => {
-        if (!settled) {
-          settled = true;
-          clearTimeout(timer);
-          reject(err);
-        }
-      });
-
-      child.on('exit', (code) => {
-        this.#stopFrameLoop();
-        this.proc = null;
-        this.state = 'idle';
-        if (!settled) {
-          settled = true;
-          clearTimeout(timer);
-          if (dryRun && code === 0) {
-            resolve({ event: 'ready', dryRun: true });
-          } else {
-            reject(new Error(`Gemini 4 Live client exited early (code=${code}). ${stderrLog.trim()}`));
-          }
-        } else if (!dryRun) {
-          this.#emit({
-            event: 'ended',
-            code,
-            message: stderrLog.trim()
-              ? `Live client exited (code=${code}): ${stderrLog.trim()}`
-              : `Live client exited (code=${code}).`,
-          });
-        }
-      });
+    this.socket = new GeminiLiveSocket({
+      apiKey: resolvedKey.value,
+      model,
+      width: displaySize.width,
+      height: displaySize.height,
+      voice,
+      thinkingLevel,
+      proactiveVideo: Boolean(opts.proactiveVideo),
+      onAudioOut: (pcm) => this.#playAudioOut(pcm),
+      onInterrupted: () => this.#clearAudioOut(),
+      onEvent: (ev) => this.#handleSocketEvent(ev),
     });
 
-    // In dry-run mode, also verify one adaptive frame capture & diff gate without hitting the network.
-    let dryRunFrameCheck = null;
-    if (dryRun && this.backend && typeof this.backend.screenshot === 'function') {
-      try {
-        const shot = await this.backend.screenshot({
-          scope: 'display',
-          displayIndex,
-          maxWidth: 1280,
-          maxHeight: 720,
-          format: 'jpeg',
-          quality: 68,
-          annotate: 'none',
-          drawCursor: false,
-        });
-        if (shot?.buffer) {
-          const g = new AdaptiveFrameGate();
-          const d1 = g.shouldSend(shot.buffer, { now: 1000 });
-          const d2 = g.shouldSend(shot.buffer, { now: 2000 });
-          dryRunFrameCheck = {
-            frameBytes: shot.buffer.length,
-            firstSent: d1.send,
-            duplicateSkipped: !d2.send,
-          };
-        }
-      } catch (err) {
-        dryRunFrameCheck = { warning: err?.message || String(err) };
-      }
+    this.active = true;
+    try {
+      await this.socket.connect(15000);
+    } catch (err) {
+      this.active = false;
+      this.state = 'idle';
+      this.lastError = err?.message || String(err);
+      this.socket?.close();
+      this.socket = null;
+      await this.#stopAudioBridge().catch(() => {});
+      throw err;
+    }
+
+    if (opts.initialPrompt) {
+      this.socket.sendText(String(opts.initialPrompt));
     }
 
     return {
       ...this.getStatus(),
       ready: readyPayload,
-      ...(dryRunFrameCheck ? { frameCheck: dryRunFrameCheck } : {}),
-      message: dryRun
-        ? 'Gemini 4 Live dry-run check succeeded.'
-        : 'Gemini 4 Live voice + video session started. Speak naturally, click Stop or press Ctrl+Alt+Esc to halt, or call live_session(action="stop") to end.',
+      message:
+        'Gemini 4 Live voice + video session started. Speak naturally, click Stop or press Ctrl+Alt+Esc to halt, or call live_session(action="stop") to end.',
     };
   }
 
-  #sendCommand(obj) {
-    if (!this.isRunning() || !this.proc.stdin) {
+  sendText(text) {
+    if (!this.isRunning() || !this.socket?.isOpen()) {
       const err = new Error('No Gemini 4 Live session is currently running.');
       err.code = 'LIVE_NOT_RUNNING';
       throw err;
     }
-    this.proc.stdin.write(`${JSON.stringify(obj)}\n`, 'utf8');
-  }
-
-  sendText(text) {
-    this.#sendCommand({ cmd: 'send_text', text: String(text || '') });
-    return { ok: true, sent: true, length: String(text || '').length };
+    const str = String(text || '');
+    this.socket.sendText(str);
+    return { ok: true, sent: true, length: str.length };
   }
 
   setMuted(muted) {
+    if (!this.isRunning()) {
+      const err = new Error('No Gemini 4 Live session is currently running.');
+      err.code = 'LIVE_NOT_RUNNING';
+      throw err;
+    }
     this.muted = Boolean(muted);
-    this.#sendCommand({ cmd: 'mute', muted: this.muted });
+    this.#writeAudioPacket('M', Buffer.from([this.muted ? 1 : 0]));
+    if (this.muted) {
+      this.socket?.sendAudioStreamEnd();
+    }
+    this.#emit({ event: 'status', message: this.muted ? 'Microphone muted.' : 'Microphone unmuted.' });
     return { ok: true, muted: this.muted };
   }
 
   async stop() {
     this.#stopFrameLoop();
-    const child = this.proc;
-    if (!child || child.exitCode !== null) {
-      this.proc = null;
-      this.state = 'idle';
-      return { ok: true, stopped: true, wasRunning: false };
-    }
-    try {
-      child.stdin.write(`${JSON.stringify({ cmd: 'quit' })}\n`, 'utf8');
-      child.stdin.end();
-    } catch {}
-
-    await new Promise((resolve) => {
-      const t = setTimeout(() => {
-        try { if (child.exitCode === null) child.kill(); } catch {}
-        resolve();
-      }, 2000);
-      child.once('exit', () => {
-        clearTimeout(t);
-        resolve();
-      });
-    });
-
-    this.proc = null;
+    const wasRunning = this.active || Boolean(this.socket) || Boolean(this.audioProc);
+    this.active = false;
     this.state = 'idle';
-    await this.backend?.overlayControl?.({ action: 'hide' }).catch(() => {});
-    return { ok: true, stopped: true, wasRunning: true };
+
+    if (this.socket) {
+      try { this.socket.close(); } catch {}
+      this.socket = null;
+    }
+
+    await this.#stopAudioBridge().catch(() => {});
+
+    if (wasRunning) {
+      await this.backend?.overlayControl?.({ action: 'hide' }).catch(() => {});
+    }
+    return { ok: true, stopped: true, wasRunning };
   }
 
   async close() {

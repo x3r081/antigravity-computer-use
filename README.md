@@ -9,7 +9,7 @@ Give Antigravity DPI-aware desktop vision, OS UI Automation element targeting, m
 - **Three Coordinate Spaces**: Every pointer action supports `"screen"` (physical virtual-desktop pixels), `"screenshot"` (pixel coordinates inside the latest or referenced `captureId`), and `"normalized"` (`0..1000` relative coordinates) — eliminating DPI and multi-monitor offset errors.
 - **Reliable Input & Window Control**: Hardware-level mouse clicking, double/triple clicks, smooth drags, vertical/horizontal scrolling, Unicode keyboard typing (works across international keyboard layouts), key chords (`ctrl+shift+p`, `win+r`, `alt+tab`), window focus/resize/minimize/maximize/close, clipboard read/write, and app launching.
 - **Real-Time Voice + Live Video Mode (`live_session` / `scripts/live-cli.mjs`)**:
-  - Powered by **Gemini 4 Live (`gemini-4-live`, Live API `v1beta`)** over bidirectional WebSockets — speak naturally while the agent continuously watches an adaptive frame-diffed live video stream (auto-zooming onto the active window on ultrawide monitors with a subtle `0..1000` cyan grid + magenta last-click crosshair, zero disk retention) and executes `NON_BLOCKING` tools through a strict serial FIFO queue.
+  - Powered by **Gemini 4 Live (`gemini-4-live`, Live API `v1beta`)** over a zero-dependency Node.js 22+ native WebSocket client (`scripts/lib/gemini-live-ws.mjs`) paired with a tiny local-only PortAudio PCM pipe (`scripts/live/pcm_audio_io.py`, zero network or desktop APIs) — connects in ~200ms with no `google-genai` Python install required. Speak naturally while the agent continuously watches an adaptive frame-diffed live video stream (auto-zooming onto the active window on ultrawide monitors with a subtle `0..1000` cyan grid + magenta last-click crosshair, zero disk retention) and executes `NON_BLOCKING` tools through a strict serial FIFO queue.
   - Prioritizes zero-pixel-error **`click_by_name`** (semantic UIA matching across English/localized labels, Calculator buttons, and Word/Explorer filenames) before falling back to calibrated grid coordinates.
   - Supports instant spoken barge-in interruption (flushes queued audio immediately), sliding-window context compression for unlimited sessions, transparent `GoAway` session resumption, and a floating Live HUD bar with **Mic On/Off**, **Stop**, **End**, and **`Ctrl+Alt+Esc`** emergency kill switch.
   - Routes every tool call directly through our cross-platform MCP tools and `SafetyManager` (fail-safe corner, multi-target protected-app guard, read-only mode, rate limiting, and redacted audit logging — works on Windows, macOS, and Linux!). Requires `GEMINI_API_KEY` in your environment (headphones recommended to avoid speaker echo).
@@ -106,7 +106,7 @@ Configure guardrails via environment variables in `mcp_config.json` or your shel
 ## Real-Time Voice + Live Video Mode (Quick Start)
 
 ```bash
-# 1. Verify local audio devices, capture, SDK, and safety config (no API key needed)
+# 1. Verify local audio devices, capture, WebSocket setup, and safety config (no API key needed)
 node scripts/live-cli.mjs --dry-run
 
 # 2. Launch real-time voice + live desktop video control (headphones recommended)

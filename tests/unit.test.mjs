@@ -1049,6 +1049,37 @@ test('live_session MCP tool manages lifecycle cleanly and enforces MISSING_API_K
     assert.equal(gate.shouldSend(frameA, { force: true, now: 2500 }).send, true);
     assert.equal(gate.shouldSend(frameA, { now: 13000 }).send, true);
     assert.equal(gate.shouldSend(frameB, { now: 13500 }).send, true);
+
+    // Pure Node.js Gemini 4 Live WebSocket setup payload & 16 NON_BLOCKING tool declarations
+    const { buildLiveSetupMessage, buildLiveToolDeclarations } = await import('../scripts/lib/gemini-live-ws.mjs');
+    const decls = buildLiveToolDeclarations();
+    assert.equal(decls.length, 16);
+    assert.equal(decls[0].name, 'click_by_name');
+    assert.ok(decls.every((d) => d.behavior === 'NON_BLOCKING'));
+
+    const minSetup = buildLiveSetupMessage({ model: 'gemini-4-live', width: 3840, height: 1080, voice: 'Aoede', thinkingLevel: 'minimal' });
+    assert.equal(minSetup.setup.model, 'models/gemini-4-live');
+    assert.deepEqual(minSetup.setup.generationConfig.responseModalities, ['AUDIO']);
+    assert.equal(minSetup.setup.generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName, 'Aoede');
+    assert.equal(minSetup.setup.generationConfig.thinkingConfig, undefined);
+    assert.equal(minSetup.setup.tools[0].functionDeclarations.length, 16);
+    assert.equal(minSetup.setup.proactivity, undefined);
+
+    const lowSetup = buildLiveSetupMessage({
+      model: 'gemini-4-live',
+      thinkingLevel: 'low',
+      proactiveVideo: true,
+      resumptionHandle: 'tok_123',
+    });
+    assert.deepEqual(lowSetup.setup.generationConfig.thinkingConfig, { thinkingLevel: 'LOW' });
+    assert.deepEqual(lowSetup.setup.proactivity, { proactiveVideo: true });
+    assert.deepEqual(lowSetup.setup.sessionResumption, { handle: 'tok_123' });
+
+    // LiveSessionManager picks up GEMINI_API_KEY fallback from sibling mcp_config.json
+    const tmpCfg = path.join(tmpData, 'mcp_config.json');
+    fs.writeFileSync(tmpCfg, JSON.stringify({ mcpServers: { desktop: { env: { GEMINI_API_KEY: 'dummy-test-key' } } } }), 'utf8');
+    const cfgKeyMgr = new LiveSessionManager({ env: {}, configPath: tmpCfg });
+    assert.equal(cfgKeyMgr.getStatus().hasApiKey, true);
   } finally {
     inp.end();
     fs.rmSync(tmpData, { recursive: true, force: true });
