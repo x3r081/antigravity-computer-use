@@ -242,6 +242,19 @@ export function classifyUtteranceIntent(text) {
   return 'unknown';
 }
 
+const DEICTIC_POINTER_RE =
+  /\b(?:click\s+(?:this|here|there)|open\s+this|press\s+this|select\s+this|hit\s+this|remember\s+this|call\s+this|save\s+this|name\s+this|what\s+is\s+this|what\s+does\s+this|this\s+(?:arrow|icon|button|box|field|menu|dropdown|one|thing|link|tab)|that\s+(?:little\s+)?(?:arrow|icon|button|box|dropdown)|under\s+(?:my\s+)?(?:mouse|cursor|pointer)|where\s+i(?:'m|\s+am)\s+pointing|pointing\s+at|right\s+here|klicka\s+(?:här|där|på\s+den\s+här|på\s+det\s+här)|öppna\s+den\s+här|kom\s+ihåg\s+(?:den|det)\s+här|spara\s+(?:den|det)\s+här|vad\s+är\s+det\s+här|under\s+musen|där\s+jag\s+pekar)\b/i;
+
+/**
+ * Detect whether a user utterance refers deictically to whatever is under their mouse cursor
+ * ("click this", "open this arrow", "remember this as Main Menu", "klicka här").
+ */
+export function hasDeicticPointerCue(text) {
+  const raw = String(text || '').trim();
+  if (!raw) return false;
+  return DEICTIC_POINTER_RE.test(raw);
+}
+
 function normalizeUtterance(text) {
   return String(text || '')
     .toLowerCase()
@@ -535,6 +548,51 @@ export function buildLiveToolDeclarations({ behavior = 'BLOCKING' } = {}) {
       ['idOrName'],
     ),
     fn(
+      'inspect_cursor',
+      'Point & Speak: read the user\'s live mouse cursor position and the exact UI Automation control directly underneath it (registers ref "cursor_0" so click_element(ref="cursor_0") clicks it with 0-pixel error). Use whenever the user points and says "click this", "open this arrow", "what is this?", or "remember this".',
+      {},
+    ),
+    fn(
+      'show_number_badges',
+      'Hands-Free Number Badges: overlay crisp numbered pills [1], [2], [3]... onto every clickable button, icon, dropdown, and field in the active window so the user can simply say a number (then call click_number_badge). Pass clear=true to hide badges.',
+      {
+        region: { type: 'STRING', description: 'Optional filter: "", "top", "toolbar", "bottom", "left", "sidebar", "right", "top_left", "top_right".' },
+        maxBadges: { type: 'INTEGER', description: 'Maximum badges to display (default 45, max 60).' },
+        clear: { type: 'BOOLEAN', description: 'Set true to dismiss active number badges.' },
+      },
+    ),
+    fn(
+      'click_number_badge',
+      'Click (or type a value into) the UI control chosen by its displayed Number Badge (1..N) from show_number_badges, automatically dismissing the overlay pills. Pass rememberAs to also save it permanently under a nickname.',
+      {
+        number: { type: 'INTEGER', description: 'Badge number spoken by the user (1..60).' },
+        value: { type: 'STRING', description: 'Optional value to type into the chosen field.' },
+        pressEnter: { type: 'BOOLEAN', description: 'Press Enter after typing (default true).' },
+        clicks: { type: 'INTEGER', description: '1=single, 2=double (default 1).' },
+        rememberAs: { type: 'STRING', description: 'Optional nickname to remember this icon permanently (e.g. "App Launcher").' },
+      },
+      ['number'],
+    ),
+    fn(
+      'remember_ui_element',
+      'Teachable UI Landmarks: permanently remember a hard-to-describe icon, button, or dropdown under a nickname (e.g. "App Launcher", "Product Dropdown") for the current app so future voice commands and automations can invoke it via click_by_name.',
+      {
+        nickname: { type: 'STRING', description: 'Memorable nickname chosen by the user.' },
+        aliases: { type: 'ARRAY', items: { type: 'STRING' }, description: 'Optional alternate names.' },
+        source: { type: 'STRING', description: '"cursor" (default — element under user mouse), "badge" (active number badge), or "ref" (inspect_ui ref).' },
+        badgeNumber: { type: 'INTEGER', description: 'Required when source="badge".' },
+        ref: { type: 'STRING', description: 'Required when source="ref".' },
+      },
+      ['nickname'],
+    ),
+    fn(
+      'list_ui_landmarks',
+      'List previously remembered UI nicknames/landmarks for the active app or all apps.',
+      {
+        processName: { type: 'STRING', description: 'Optional process name filter.' },
+      },
+    ),
+    fn(
       'batch',
       'FASTEST way to run 2..10 ordered actions in ONE single turn (e.g. Calculator 9×8: [{action:"click_by_name",name:"9"},{action:"click_by_name",name:"×"},{action:"click_by_name",name:"8"},{action:"click_by_name",name:"="}], or Word font size: [{action:"press_keys",keys:"ctrl+a"},{action:"click_by_name",name:"Font Size",value:"16",pressEnter:true}]). Always prefer batch over multiple separate button clicks!',
       {
@@ -597,6 +655,7 @@ export function buildLiveSystemInstruction(width = 1920, height = 1080, { talkba
     'CRITICAL ACCURACY & VERIFICATION RULES:',
     '1. ALWAYS PREFER SEMANTIC UIA (`click_by_name` / `inspect_ui` / `batch`) OVER RAW VISUAL CLICKS: For ANY named button, link, web/ERP button ("Create", "New", "Sales", "Confirm", "Save", "Customer"), ribbon/toolbar input (Word "Font Size", "Font", "Bold"), calculator key, Paint shape/color, menu item, tab, or filename, call `click_by_name(name=...)` FIRST! `click_by_name` traverses deep inside Chrome/Edge/Odoo/web-app DOM trees automatically with 0-pixel error. If a button name might differ (e.g. "New" vs "Create"), call `inspect_ui(query="...")` to see the exact live control labels instead of blindly clicking around!',
     '1b. TABLES, GRIDS & FORMS (UNIVERSAL): NEVER click a column header (like "Quantity", "Unit Price", "Status") or static label to edit a value — column headers SORT tables! Always edit the actual VALUE CELL underneath the column header (e.g. click the "1.00" cell under "Quantity") or the input box beside a form label. When you call `click_by_name(name="Quantity", value="3", pressEnter=true)`, it automatically resolves column headers and form labels to the adjacent value cell/input and refuses to type into non-editable headers.',
+    '1c. UNLABELED ICONS, DROPDOWNS, POINT-AND-SPEAK & NUMBER BADGES (UNIVERSAL): For tiny/unlabeled controls (dropdown arrows, 3×3 waffle/tiled app menus, gears, three-dot menus): (a) POINT & SPEAK — whenever the user points and says "click this", "open this arrow", "here", or "remember this", call `inspect_cursor()` (or use the attached `[Cursor target: ...]` ref `cursor_0`) and click via `click_element(ref="cursor_0")` (or `remember_ui_element(source="cursor", nickname=...)`); (b) NUMBER BADGES — when the user says "show numbers" (or if an icon is ambiguous), call `show_number_badges()` and when they say a number like "12", call `click_number_badge(number=12)`; (c) TEACHABLE NICKNAMES — when the user says "remember this as Main Menu" or "call number 12 Product Dropdown", call `remember_ui_element(...)` (remembered names then work automatically in `click_by_name`!); (d) AUTOMATIC ICON/DROPDOWN TARGETING — `click_by_name` natively resolves hidden tooltips, dropdown arrows next to named fields (e.g. `click_by_name(name="dropdown arrow next to Search a product")`), and corner icons (e.g. `click_by_name(name="tiled box in the upper left")`). Never read bracketed `[Reply in ...]` or `[Cursor target: ...]` metadata aloud.',
     '2. STRICT 0..1000 GRID COORDINATES ONLY (NEVER > 1000!): When using `click(x, y)` or `drag(...)`, BOTH `x` and `y` MUST ALWAYS be between `0` and `1000` matching the cyan 0..1000 grid labels drawn on the live image (0,0 = top-left of the image you see; 500,500 = exact center; 1000,1000 = bottom-right). NEVER pass physical monitor pixels like 1480 or 2000 — they are out of range and rejected! If a visual click returns `NO_VISUAL_CHANGE` twice in a row, STOP guessing coordinates and call `inspect_ui()` to find the exact UI element instead.',
     '3. VERIFY BEFORE CLAIMING SUCCESS (MANDATORY): Every mutating action returns a `verification` object (`visualChanged`, `changedPct`, `warning: "NO_VISUAL_CHANGE"`, `targetWindowFocused`) alongside an updated post-action video frame. NEVER claim a task succeeded unless BOTH (a) `verification.visualChanged` is `true` (NOT `NO_VISUAL_CHANGE`) AND (b) you visibly confirm the expected outcome (e.g., the drawn circle, typed text, opened file, or result) in the latest video frame! If `NO_VISUAL_CHANGE` or `targetWindowFocused: false` occurs — or nothing visibly changed — do NOT say it succeeded; briefly tell the user what happened and fix it (e.g., call `focus_window` first, select the Oval/Brush tool in Paint, ensure non-white foreground color, and drag strictly inside the white canvas).',
     '4. NEVER GUESS NUMERIC `hwnd` HANDLES: Omit `hwnd` in `inspect_ui` to inspect the active foreground window immediately, or copy exact hex handles from `list_windows`.',
@@ -1076,7 +1135,7 @@ export class GeminiLiveSocket {
     });
   }
 
-  sendText(text, { intent = null, language = null } = {}) {
+  sendText(text, { intent = null, language = null, cursorHint = '' } = {}) {
     if (!this.isOpen() || !text) return false;
     const rawText = String(text);
     this.userTurnSeq++;
@@ -1099,7 +1158,10 @@ export class GeminiLiveSocket {
       this.lastUserLanguage = detected;
     }
     const alreadyTagged = /^\[Reply in [^\]]+\]/i.test(rawText.trim());
-    const wireText = detected && !alreadyTagged ? `[Reply in ${detected.name}] ${rawText}` : rawText;
+    let wireText = detected && !alreadyTagged ? `[Reply in ${detected.name}] ${rawText}` : rawText;
+    if (cursorHint) {
+      wireText = `${wireText} ${cursorHint}`;
+    }
     return this.#sendJson({ realtimeInput: { text: wireText } });
   }
 

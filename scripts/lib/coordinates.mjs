@@ -96,6 +96,18 @@ export class ElementRegistry {
     return this.elements.get(ref) ?? null;
   }
 
+  upsert(el, windowHandle = null, windowMeta = null) {
+    if (!el || !el.ref) return;
+    const winTitle = windowMeta?.windowTitle ?? null;
+    const procName = windowMeta?.processName ?? null;
+    this.elements.set(el.ref, {
+      ...el,
+      ...(windowHandle && !el.windowHandle ? { windowHandle } : {}),
+      ...(winTitle && !el.windowTitle ? { windowTitle: winTitle } : {}),
+      ...(procName && !el.processName ? { processName: procName } : {}),
+    });
+  }
+
   list() {
     return Array.from(this.elements.values());
   }
@@ -313,6 +325,21 @@ const UI_ALIAS_GROUPS = [
   ['orders', 'order', 'ordrar'],
   ['customer', 'kund'],
   ['product', 'produkt'],
+  // Universal icon-only UI controls (English <-> Swedish)
+  [
+    'app launcher', 'apps menu', 'home menu', 'main menu', 'waffle', 'waffle menu',
+    'tiled box', 'app grid', 'apps', 'grid menu', 'menu grid', 'nine dots', '9 dots',
+    'hemmeny', 'appmeny', 'huvudmeny',
+  ],
+  ['hamburger', 'navigation', 'nav menu', 'sidebar', 'toggle navigation', 'menu', 'meny'],
+  ['settings', 'gear', 'cog', 'preferences', 'options', 'configuration', 'inställningar', 'kugghjul'],
+  ['more', 'more options', 'more actions', 'three dots', 'ellipsis', 'actions', 'mer', 'fler alternativ', 'tre prickar'],
+  ['notifications', 'bell', 'alerts', 'aviseringar', 'klocka'],
+  ['profile', 'account', 'user menu', 'avatar', 'profil', 'konto'],
+  ['refresh', 'reload', 'uppdatera', 'ladda om'],
+  ['filter', 'filters', 'filtrera'],
+  ['close', 'dismiss', 'stäng'],
+  ['dropdown', 'drop down', 'down arrow', 'downwards arrow', 'caret', 'expand', 'rullgardinsmeny', 'pil'],
 ];
 
 const UI_ALIAS_LOOKUP = new Map();
@@ -528,23 +555,36 @@ export function findBestUiElement(elements, queryName, controlType = '', { expec
   for (const el of elements) {
     if (!el) continue;
     const name = String(el.name || '').trim().toLowerCase();
+    const helpText = String(el.helpText || '').trim().toLowerCase();
     const autoId = String(el.automationId || '').trim().toLowerCase();
+    const className = String(el.className || '').trim().toLowerCase();
     const ct = String(el.controlType || '').trim().toLowerCase();
     // Strip trailing sort indicators ("Quantity ^" -> "quantity") when matching header labels
     const cleanName = name.replace(/\s*[▲▼↑↓^]+$/, '').trim();
+    const cleanHelp = helpText.replace(/\s*[▲▼↑↓^]+$/, '').trim();
+    const combinedText = `${name} ${helpText} ${autoId} ${className}`;
 
     let score = 0;
     if (name === q || cleanName === q || autoId === q) {
       score = 100;
-    } else if (aliasSet && (aliasSet.has(name) || aliasSet.has(cleanName) || aliasSet.has(autoId))) {
+    } else if (helpText && (helpText === q || cleanHelp === q)) {
+      score = 96;
+    } else if (aliasSet && (aliasSet.has(name) || aliasSet.has(cleanName) || aliasSet.has(helpText) || aliasSet.has(cleanHelp) || aliasSet.has(autoId))) {
       score = 95;
-    } else if (q.length >= 2 && (name.startsWith(q) || autoId.startsWith(q))) {
+    } else if (q.length >= 2 && (name.startsWith(q) || autoId.startsWith(q) || (helpText && helpText.startsWith(q)))) {
       score = 85;
-    } else if (q.length >= 2 && (name.includes(q) || autoId.includes(q))) {
+    } else if (q.length >= 2 && (name.includes(q) || autoId.includes(q) || (helpText && helpText.includes(q)))) {
       score = 75;
-    } else if (words.length >= 2 && words.every((w) => name.includes(w) || autoId.includes(w))) {
+    } else if (words.length >= 2 && words.every((w) => combinedText.includes(w))) {
       score = 65;
-    } else if (aliasSet && [...aliasSet].some((a) => a.length >= 3 && (name === a || cleanName === a || name.startsWith(`${a} `) || autoId === a))) {
+    } else if (
+      aliasSet &&
+      [...aliasSet].some(
+        (a) =>
+          a.length >= 3 &&
+          (name === a || cleanName === a || helpText === a || name.startsWith(`${a} `) || helpText.startsWith(`${a} `) || autoId === a || className.includes(a.replace(/\s+/g, '_'))),
+      )
+    ) {
       score = 80;
     }
 
@@ -570,4 +610,265 @@ export function findBestUiElement(elements, queryName, controlType = '', { expec
   }
 
   return bestScore >= 50 ? best : null;
+}
+
+const CORNER_PATTERNS = [
+  { key: 'top_left', re: /\b(?:top[\s-]*left|upper[\s-]*left|uppe\s+till\s+vänster|övre\s+vänstra)\b/i },
+  { key: 'top_right', re: /\b(?:top[\s-]*right|upper[\s-]*right|uppe\s+till\s+höger|övre\s+högra)\b/i },
+  { key: 'bottom_left', re: /\b(?:bottom[\s-]*left|lower[\s-]*left|nere\s+till\s+vänster|nedre\s+vänstra)\b/i },
+  { key: 'bottom_right', re: /\b(?:bottom[\s-]*right|lower[\s-]*right|nere\s+till\s+höger|nedre\s+högra)\b/i },
+];
+
+const DROPDOWN_CUE_RE =
+  /\b(?:down(?:wards?)?\s*arrow|dropdown(?:\s*arrow|\s*button|\s*icon)?|drop[\s-]*down(?:\s*arrow|\s*button)?|caret|chevron|arrow|pil(?:en)?|rullgardinsmeny)\b/i;
+
+const ICON_ROLE_TOKENS = {
+  launcher: ['waffle', 'tiled', 'grid', 'tiles', 'squares', '9 dots', 'nine dots', 'app launcher', 'apps', 'home menu', 'main menu', 'hemmeny', 'appmeny'],
+  hamburger: ['hamburger', 'three lines', 'nav', 'sidebar', 'drawer'],
+  gear: ['gear', 'cog', 'settings', 'preferences', 'options', 'inställningar', 'kugghjul'],
+  dots: ['three dots', 'dots', 'ellipsis', 'more', 'kebab', 'meatball', 'tre prickar'],
+  bell: ['bell', 'notification', 'notifications', 'alert', 'klocka'],
+  profile: ['profile', 'avatar', 'account', 'user', 'profil', 'konto'],
+};
+
+const ICON_MATCH_HINTS = {
+  launcher: ['home', 'app', 'apps', 'menu', 'grid', 'launcher', 'waffle', 'navbar', 'start'],
+  hamburger: ['menu', 'nav', 'sidebar', 'drawer', 'toggle'],
+  gear: ['setting', 'gear', 'cog', 'option', 'config', 'pref'],
+  dots: ['more', 'action', 'option', 'menu', 'ellipsis', 'overflow'],
+  bell: ['notif', 'bell', 'alert', 'activity'],
+  profile: ['profile', 'account', 'user', 'avatar'],
+};
+
+function inferWindowBoundsFromElements(elements, windowBounds) {
+  if (windowBounds && windowBounds.width >= 80 && windowBounds.height >= 60) {
+    return windowBounds;
+  }
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const el of elements || []) {
+    const b = getBounds(el);
+    if (!b) continue;
+    if (b.left < minX) minX = b.left;
+    if (b.top < minY) minY = b.top;
+    if (b.right > maxX) maxX = b.right;
+    if (b.bottom > maxY) maxY = b.bottom;
+  }
+  if (!Number.isFinite(minX) || maxX <= minX || maxY <= minY) return null;
+  return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+}
+
+/**
+ * Universal spatial & icon-only fallback resolver when a user describes a hard-to-name control:
+ *  1) Dropdown/caret anchored to a field ("dropdown arrow next to Search a product", "Product dropdown")
+ *     -> finds the small button/ExpandCollapse icon on the field's right edge, OR targets the field's
+ *        right-edge dropdown trigger + ArrowDown key fallback.
+ *  2) Corner/region icon buttons ("tiled box in the upper left corner", "top-right gear icon")
+ *     -> locates interactive icon-sized buttons in that window corner scored by tooltip/class/position.
+ */
+export function resolveSpatialOrIconTarget(elements, queryName, windowBounds = null) {
+  if (!Array.isArray(elements) || elements.length === 0 || !queryName) return null;
+  const raw = String(queryName).trim();
+  const low = raw.toLowerCase();
+
+  // Strategy 1: Dropdown arrow / caret anchored to a named field
+  if (DROPDOWN_CUE_RE.test(low)) {
+    const stripped = low
+      .replace(DROPDOWN_CUE_RE, ' ')
+      .replace(/\b(?:little|small|tiny|purple|blue|black|gray|grey|the|a|an|for|of|on|in|to|at|by|next\s+to|beside|inside|near|under|button|icon|field|box|input|den|det|lilla|vid|bredvid|på|för|i)\b/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    let anchor = stripped.length >= 2 ? findBestUiElement(elements, stripped) : null;
+    if (!anchor && stripped.length >= 2) {
+      // Also check if stripped matches a column header (e.g. "Product dropdown" -> cell/input under "Product")
+      const headerHit = findBestUiElement(elements, stripped, '', { expectEditable: false });
+      if (headerHit && isNonEditableLabelOrHeader(headerHit)) {
+        const resolved = resolveEditableTargetForLabel(elements, headerHit);
+        if (resolved?.element) anchor = resolved.element;
+      }
+    }
+    if (!anchor) {
+      // Fallback: if there's a currently focused ComboBox/Edit, use it as the anchor!
+      anchor = elements.find((e) => e && e.focused && isDirectlyEditableElement(e)) || null;
+    }
+
+    if (anchor) {
+      const ab = getBounds(anchor);
+      if (ab) {
+        // Look for an explicit small button/ExpandCollapse icon right inside or immediately right of the anchor
+        let bestBtn = null;
+        let bestScore = -Infinity;
+        for (const el of elements) {
+          if (!el || el === anchor || el.ref === anchor.ref) continue;
+          const eb = getBounds(el);
+          if (!eb) continue;
+          const ct = String(el.controlType || '').toLowerCase();
+          const hasExpand = Array.isArray(el.patterns) && el.patterns.includes('ExpandCollapse');
+          const isSmallClickable =
+            (ct === 'button' || ct === 'splitbutton' || ct === 'menuitem' || ct === 'custom' || ct === 'combobox') &&
+            eb.width <= 52 &&
+            eb.height <= Math.max(48, ab.height + 16);
+          if (!isSmallClickable && !hasExpand) continue;
+          const dy = Math.abs(eb.cy - ab.cy);
+          if (dy > Math.max(24, ab.height * 0.9)) continue;
+          const dxFromRight = eb.cx - ab.right;
+          if (dxFromRight < -Math.max(44, ab.width * 0.35) || dxFromRight > 72) continue;
+          const score = (hasExpand ? 40 : 15) - Math.abs(dxFromRight) * 0.5 - dy;
+          if (score > bestScore) {
+            bestScore = score;
+            bestBtn = el;
+          }
+        }
+        if (bestBtn) {
+          return { element: bestBtn, strategy: 'dropdown_adjacent_button', anchor };
+        }
+        // Otherwise target the right edge of the ComboBox/autocomplete input (where the caret sits) + ArrowDown!
+        const clickX = Math.round(ab.right - Math.min(14, Math.max(6, ab.width * 0.06)));
+        const clickY = Math.round(ab.cy);
+        return {
+          element: anchor,
+          strategy: 'dropdown_right_edge',
+          anchor,
+          clickPoint: { x: clickX, y: clickY },
+          openViaKey: 'ArrowDown',
+        };
+      }
+    }
+  }
+
+  // Strategy 2: Corner / region icon button ("tiled box in the upper left corner", "top-right gear")
+  const cornerHit = CORNER_PATTERNS.find((c) => c.re.test(low));
+  const wb = inferWindowBoundsFromElements(elements, windowBounds);
+  if (cornerHit && wb && wb.width >= 80 && wb.height >= 60) {
+    let wantedRole = null;
+    for (const [role, kws] of Object.entries(ICON_ROLE_TOKENS)) {
+      if (kws.some((kw) => low.includes(kw))) {
+        wantedRole = role;
+        break;
+      }
+    }
+    const roleHints = wantedRole ? ICON_MATCH_HINTS[wantedRole] : [];
+
+    let bestEl = null;
+    let bestScore = -Infinity;
+    for (const el of elements) {
+      if (!el || el.enabled === false) continue;
+      const eb = getBounds(el);
+      if (!eb) continue;
+      const ct = String(el.controlType || '').toLowerCase();
+      if (!['button', 'menuitem', 'hyperlink', 'splitbutton', 'custom', 'image', 'combobox'].includes(ct)) {
+        continue;
+      }
+      // Icon-sized or compact toolbar button (exclude giant panels and wide text fields)
+      if (eb.width > 120 || eb.height > 96) continue;
+
+      const rx = (eb.cx - wb.x) / wb.width;
+      const ry = (eb.cy - wb.y) / wb.height;
+      const inCorner =
+        (cornerHit.key === 'top_left' && rx >= -0.02 && rx <= 0.24 && ry >= -0.02 && ry <= 0.22) ||
+        (cornerHit.key === 'top_right' && rx >= 0.76 && rx <= 1.02 && ry >= -0.02 && ry <= 0.22) ||
+        (cornerHit.key === 'bottom_left' && rx >= -0.02 && rx <= 0.24 && ry >= 0.78 && ry <= 1.02) ||
+        (cornerHit.key === 'bottom_right' && rx >= 0.76 && rx <= 1.02 && ry >= 0.78 && ry <= 1.02);
+      if (!inCorner) continue;
+
+      const meta = `${el.name || ''} ${el.helpText || ''} ${el.automationId || ''} ${el.className || ''}`.toLowerCase();
+      // Deprioritize OS window chrome close/min/max and browser Back/Forward/Reload when looking for an app icon
+      const isBrowserNavChrome = /\b(back|forward|reload|refresh|minimize|maximize|close|tillbaka|framåt|uppdatera|minimera|maximera|stäng)\b/i.test(meta);
+
+      let score = 40;
+      if (eb.width <= 64 && eb.height <= 64) score += 12; // square-ish icon button
+      if (roleHints.length > 0 && roleHints.some((h) => meta.includes(h))) score += 45;
+      if (isBrowserNavChrome && wantedRole && wantedRole !== 'dots') score -= 35;
+
+      // Closeness to exact target corner
+      const targetRx = cornerHit.key.endsWith('left') ? 0 : 1;
+      const targetRy = cornerHit.key.startsWith('top') ? 0 : 1;
+      const dist = Math.hypot(rx - targetRx, ry - targetRy);
+      score -= dist * 40;
+
+      if (score > bestScore) {
+        bestScore = score;
+        bestEl = el;
+      }
+    }
+
+    if (bestEl && bestScore >= 20) {
+      return { element: bestEl, strategy: `corner_icon_${cornerHit.key}` };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Curate, deduplicate, and sort interactive UI elements into reading-order numbered badges (1..N)
+ * for hands-free Voice Number Badges mode ("Nova, show numbers" -> "12").
+ */
+export function buildNumberBadgeTargets(elements, { windowBounds = null, region = '', maxBadges = 45 } = {}) {
+  if (!Array.isArray(elements) || elements.length === 0) return [];
+  const cap = Math.max(5, Math.min(60, Number(maxBadges) || 45));
+  const wb = inferWindowBoundsFromElements(elements, windowBounds);
+  const reg = String(region || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
+
+  const candidates = [];
+  for (const el of elements) {
+    if (!el || el.enabled === false) continue;
+    const eb = getBounds(el);
+    if (!eb) continue;
+    // Skip tiny invisible slivers and giant full-page containers
+    if (eb.width < 8 || eb.height < 8) continue;
+    if (eb.width > 920 && eb.height > 320) continue;
+
+    if (reg && wb && wb.width > 0 && wb.height > 0) {
+      const rx = (eb.cx - wb.x) / wb.width;
+      const ry = (eb.cy - wb.y) / wb.height;
+      if (reg === 'top' || reg === 'toolbar' || reg === 'header') {
+        if (ry > 0.28) continue;
+      } else if (reg === 'bottom' || reg === 'footer') {
+        if (ry < 0.72) continue;
+      } else if (reg === 'left' || reg === 'sidebar') {
+        if (rx > 0.32) continue;
+      } else if (reg === 'right') {
+        if (rx < 0.68) continue;
+      } else if (reg === 'top_left' || reg === 'upper_left') {
+        if (rx > 0.35 || ry > 0.35) continue;
+      } else if (reg === 'top_right' || reg === 'upper_right') {
+        if (rx < 0.65 || ry > 0.35) continue;
+      }
+    }
+
+    candidates.push({ el, b: eb, area: eb.width * eb.height });
+  }
+
+  // Deduplicate overlapping controls with centers within 12px — prefer smaller, more specific icons/buttons!
+  candidates.sort((a, b) => a.area - b.area);
+  const deduped = [];
+  for (const item of candidates) {
+    const dup = deduped.some(
+      (kept) => Math.abs(kept.b.cx - item.b.cx) <= 12 && Math.abs(kept.b.cy - item.b.cy) <= 12,
+    );
+    if (!dup) deduped.push(item);
+  }
+
+  // Natural reading order: top-to-bottom rows (22px vertical bands), left-to-right within each row
+  deduped.sort((a, b) => {
+    const rowA = Math.floor(a.b.top / 22);
+    const rowB = Math.floor(b.b.top / 22);
+    if (rowA !== rowB) return rowA - rowB;
+    return a.b.left - b.b.left;
+  });
+
+  return deduped.slice(0, cap).map((item, idx) => ({
+    number: idx + 1,
+    ref: item.el.ref,
+    name: item.el.name || item.el.helpText || item.el.nearbyLabel || '',
+    helpText: item.el.helpText || '',
+    controlType: item.el.controlType || 'Unknown',
+    bounds: item.el.bounds,
+    center: item.el.center,
+    element: item.el,
+  }));
 }

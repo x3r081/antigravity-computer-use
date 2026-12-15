@@ -735,12 +735,27 @@ def inspect_ui(
                         ct_short = _short_type(ct_full)
                         name = (ctrl.Name or "").strip()
                         auto_id = (ctrl.AutomationId or "").strip()
+                        try:
+                            help_text = (ctrl.HelpText or "").strip()
+                        except Exception:
+                            help_text = ""
+                        try:
+                            cls_name = (ctrl.ClassName or "").strip()
+                        except Exception:
+                            cls_name = ""
                         is_interactive = ct_full in INTERACTIVE_TYPES
+                        is_small_icon = br.width() <= 96 and br.height() <= 96
 
-                        if is_interactive or not interactive_only or ct_full == "CustomControl":
+                        if is_interactive or not interactive_only or ct_full in ("CustomControl", "ImageControl", "GroupControl"):
                             # Fast early filter when query is specified so non-matching nodes skip COM pattern calls
                             # while still allowing BFS below to traverse their children!
-                            query_match = (not q) or (q in name.lower()) or (q in ct_short.lower()) or (q in auto_id.lower())
+                            query_match = (
+                                (not q)
+                                or (q in name.lower())
+                                or (q in ct_short.lower())
+                                or (q in auto_id.lower())
+                                or (q in help_text.lower())
+                            )
                             if query_match:
                                 patterns = []
                                 val = None
@@ -771,6 +786,10 @@ def inspect_ui(
                                 want_select = check_all or ct_full in (
                                     "RadioButtonControl", "TabItemControl", "ListItemControl",
                                     "TreeItemControl",
+                                )
+                                want_expand = check_all or ct_full in (
+                                    "ButtonControl", "SplitButtonControl", "ComboBoxControl",
+                                    "MenuItemControl", "TreeItemControl", "CustomControl",
                                 )
 
                                 if want_invoke:
@@ -809,10 +828,18 @@ def inspect_ui(
                                     if sp:
                                         patterns.append("SelectionItem")
 
-                                if not is_interactive and any(p in patterns for p in ("Invoke", "Value", "Toggle")):
+                                if want_expand:
+                                    ecp = ctrl.GetPattern(auto.PatternId.ExpandCollapsePattern)
+                                    if ecp:
+                                        patterns.append("ExpandCollapse")
+
+                                if not is_interactive and (
+                                    any(p in patterns for p in ("Invoke", "Value", "Toggle", "ExpandCollapse"))
+                                    or (ct_full in ("CustomControl", "ImageControl") and is_small_icon and bool(help_text))
+                                ):
                                     is_interactive = True
 
-                                include = is_interactive if interactive_only else (is_interactive or len(name) > 0)
+                                include = is_interactive if interactive_only else (is_interactive or len(name) > 0 or len(help_text) > 0)
 
                                 if include:
                                     ref_id = f"e{len(results) + 1}"
@@ -828,8 +855,12 @@ def inspect_ui(
                                         "center": {"x": b["x"] + b["width"] // 2, "y": b["y"] + b["height"] // 2},
                                         "patterns": patterns,
                                     }
+                                    if help_text:
+                                        item["helpText"] = help_text[:120] + ("..." if len(help_text) > 120 else "")
                                     if auto_id:
                                         item["automationId"] = auto_id
+                                    if cls_name:
+                                        item["className"] = cls_name[:80]
                                     if val is not None:
                                         item["value"] = val
                                     results.append(item)
@@ -848,8 +879,157 @@ def inspect_ui(
         "windowHandle": win_info["hwnd"],
         "windowTitle": win_info["title"],
         "processName": win_info["processName"],
+        "windowBounds": win_info["bounds"],
         "isElevated": win_info["isElevated"],
         "elements": results,
+    }
+
+
+def inspect_point(x=None, y=None) -> dict:
+    """Inspect the exact UIA control under the user's live mouse cursor (or explicit screen x, y).
+    Walks up 1-2 ancestor levels from static SVG/Image/Text leaves to find the clickable parent button/input,
+    captures its full fingerprint + sibling nearbyLabel, and registers live ref `cursor_0` for 0-pixel invocation."""
+    if x is None or y is None:
+        cur = get_cursor()
+        px, py = int(cur["x"]), int(cur["y"])
+    else:
+        px, py = int(x), int(y)
+
+    win = window_at_point(px, py)
+    fg = int(auto.GetForegroundWindow() or 0)
+    if not win and fg:
+        win = _describe_hwnd(fg, fg)
+    win_bounds = (win or {}).get("bounds") or {"x": 0, "y": 0, "width": 0, "height": 0}
+
+    ctrl = None
+    try:
+        ctrl = auto.ControlFromPoint(px, py)
+    except Exception:
+        ctrl = None
+
+    # If the user hovered over an <svg>/Image/Text leaf inside a clickable Button/Link/ComboBox/MenuItem,
+    # promote to the nearest interactive ancestor (within 2 levels and reasonably small bounds).
+    if ctrl is not None:
+        try:
+            ct_now = ctrl.ControlTypeName or ""
+            if ct_now not in INTERACTIVE_TYPES:
+                cand = ctrl
+                for _ in range(3):
+                    par = cand.GetParentControl()
+                    if par is None:
+                        break
+                    pct = par.ControlTypeName or ""
+                    pbr = par.BoundingRectangle
+                    if pct in INTERACTIVE_TYPES and pbr and pbr.width() <= 600 and pbr.height() <= 160:
+                        ctrl = par
+                        break
+                    cand = par
+        except Exception:
+            pass
+
+    element = None
+    nearby_label = ""
+    if ctrl is not None:
+        try:
+            ct_full = ctrl.ControlTypeName or "Unknown"
+            ct_short = _short_type(ct_full)
+            name = (ctrl.Name or "").strip()
+            auto_id = (ctrl.AutomationId or "").strip()
+            try:
+                help_text = (ctrl.HelpText or "").strip()
+            except Exception:
+                help_text = ""
+            try:
+                cls_name = (ctrl.ClassName or "").strip()
+            except Exception:
+                cls_name = ""
+            br = ctrl.BoundingRectangle
+            b = _rect_to_dict(br) if (br and br.width() > 0 and br.height() > 0) else {"x": px - 8, "y": py - 8, "width": 16, "height": 16}
+
+            patterns = []
+            for pname, pid in (
+                ("Invoke", auto.PatternId.InvokePattern),
+                ("Value", auto.PatternId.ValuePattern),
+                ("Toggle", auto.PatternId.TogglePattern),
+                ("SelectionItem", auto.PatternId.SelectionItemPattern),
+                ("ExpandCollapse", auto.PatternId.ExpandCollapsePattern),
+            ):
+                try:
+                    if ctrl.GetPattern(pid):
+                        patterns.append(pname)
+                except Exception:
+                    pass
+
+            # If the hovered icon has no visible name/tooltip (e.g. a tiny dropdown arrow next to "Search a product"),
+            # grab the closest named sibling or parent label for context!
+            if not name and not help_text:
+                try:
+                    par = ctrl.GetParentControl()
+                    if par is not None:
+                        p_name = (par.Name or "").strip()
+                        if p_name and len(p_name) <= 80:
+                            nearby_label = p_name
+                        else:
+                            best_sib = ""
+                            best_dist = 1e9
+                            for sib in (par.GetChildren() or [])[:12]:
+                                try:
+                                    sn = (sib.Name or "").strip()
+                                    if not sn or len(sn) > 80:
+                                        continue
+                                    sbr = sib.BoundingRectangle
+                                    if not sbr or sbr.width() <= 0:
+                                        continue
+                                    scx = sbr.left + sbr.width() / 2.0
+                                    scy = sbr.top + sbr.height() / 2.0
+                                    dist = abs(scx - px) + abs(scy - py) * 2.0
+                                    if dist < best_dist:
+                                        best_dist = dist
+                                        best_sib = sn
+                                except Exception:
+                                    pass
+                            nearby_label = best_sib
+                except Exception:
+                    pass
+
+            ref_id = "cursor_0"
+            ELEMENT_CACHE[ref_id] = ctrl
+            element = {
+                "ref": ref_id,
+                "controlType": ct_short,
+                "name": name[:120],
+                "enabled": bool(ctrl.IsEnabled),
+                "focused": bool(ctrl.HasKeyboardFocus),
+                "bounds": b,
+                "center": {"x": b["x"] + b["width"] // 2, "y": b["y"] + b["height"] // 2},
+                "patterns": patterns,
+            }
+            if help_text:
+                element["helpText"] = help_text[:120]
+            if auto_id:
+                element["automationId"] = auto_id
+            if cls_name:
+                element["className"] = cls_name[:80]
+            if nearby_label:
+                element["nearbyLabel"] = nearby_label[:80]
+        except Exception:
+            element = None
+
+    rel_pos = None
+    if win_bounds.get("width", 0) > 0 and win_bounds.get("height", 0) > 0:
+        cx_ref = element["center"]["x"] if element else px
+        cy_ref = element["center"]["y"] if element else py
+        rel_pos = {
+            "rx": round(max(0.0, min(1.0, (cx_ref - win_bounds["x"]) / float(win_bounds["width"]))), 4),
+            "ry": round(max(0.0, min(1.0, (cy_ref - win_bounds["y"]) / float(win_bounds["height"]))), 4),
+        }
+
+    return {
+        "ok": True,
+        "cursor": {"x": px, "y": py},
+        "window": win,
+        "relativePos": rel_pos,
+        "element": element,
     }
 
 
@@ -1044,6 +1224,17 @@ def _try_uia_invoke(ctrl, ref_id: str):
     if inv:
         inv.Invoke(waitTime=0)
         return {"ok": True, "ref": ref_id, "method": "uia_invoke"}
+    ecp = ctrl.GetPattern(auto.PatternId.ExpandCollapsePattern)
+    if ecp:
+        try:
+            st = int(ecp.ExpandCollapseState)
+        except Exception:
+            st = 0
+        if st == 0:
+            ecp.Expand(waitTime=0)
+            return {"ok": True, "ref": ref_id, "method": "uia_expand"}
+        ecp.Collapse(waitTime=0)
+        return {"ok": True, "ref": ref_id, "method": "uia_collapse"}
     return None
 
 
@@ -2234,6 +2425,8 @@ def handle_command(cmd: str, p: dict):
             max_elements=int(p.get("maxElements", 100)),
             query=str(p.get("query", "")),
         )
+    if cmd == "inspect_point":
+        return inspect_point(x=p.get("x"), y=p.get("y"))
     if cmd == "move_mouse":
         return move_mouse(int(p.get("x", 0)), int(p.get("y", 0)), int(p.get("durationMs", 0)))
     if cmd == "click":

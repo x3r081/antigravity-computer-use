@@ -33,12 +33,15 @@ const CONTROL_CENTER_META = {
 import {
   CaptureRegistry,
   ElementRegistry,
+  buildNumberBadgeTargets,
   findBestUiElement,
   isDirectlyEditableElement,
   isNonEditableLabelOrHeader,
   resolveEditableTargetForLabel,
   resolvePoint,
+  resolveSpatialOrIconTarget,
 } from './lib/coordinates.mjs';
+import { LandmarkStore } from './lib/landmarks.mjs';
 import { SafetyManager } from './lib/safety.mjs';
 import { LiveSessionManager } from './lib/live-manager.mjs';
 import { detectOllamaStatus } from './lib/intent-gatekeeper.mjs';
@@ -103,6 +106,20 @@ export function createComputerUseServer(options = {}) {
   const backend = options.backend || createBackend(options);
   const captures = new CaptureRegistry(16);
   const elements = new ElementRegistry();
+  const landmarks =
+    options.landmarks ||
+    new LandmarkStore({
+      dataDir: options.dataDir || safety.dataDir || process.env.PLUGIN_DATA || null,
+    });
+  let activeNumberBadges = {
+    items: [],
+    byNumber: new Map(),
+    windowHandle: null,
+    windowTitle: '',
+    processName: '',
+    windowBounds: null,
+    expiresAt: 0,
+  };
   let toolByName = new Map();
   const liveManager =
     options.liveManager ||
@@ -110,6 +127,7 @@ export function createComputerUseServer(options = {}) {
       env: process.env,
       backend,
       captures,
+      hasActiveBadges: () => activeNumberBadges.items.length > 0 && Date.now() < activeNumberBadges.expiresAt,
       invokeTool: async (name, args) => {
         const t = toolByName.get(name);
         if (!t) {
@@ -1046,12 +1064,55 @@ export function createComputerUseServer(options = {}) {
               throw new Error('Unable to inspect UI Automation tree for the active window.');
             }
             const wantsValue = args.value !== undefined && args.value !== null;
-            let matched = findBestUiElement(ui.elements || [], args.name, args.controlType || '', {
-              expectEditable: wantsValue,
+            let matchedLandmark = null;
+            let spatialIconHit = null;
+
+            // 1. Check user-taught UI Landmarks ("App Launcher", "Product Dropdown", etc.) first!
+            const savedLm = landmarks.findMatching(args.name, {
+              processName: ui.processName || '',
+              windowTitle: ui.windowTitle || '',
             });
+            let matched = null;
+            if (savedLm) {
+              const resolvedLm = landmarks.resolveInUi(savedLm, ui.elements || [], ui.windowBounds || null);
+              if (resolvedLm?.element) {
+                matchedLandmark = { id: savedLm.id, nickname: savedLm.nickname, strategy: resolvedLm.strategy };
+                matched = resolvedLm.element;
+              } else if (resolvedLm?.clickPoint && !wantsValue) {
+                matchedLandmark = { id: savedLm.id, nickname: savedLm.nickname, strategy: resolvedLm.strategy };
+                if (ui.windowHandle) {
+                  await backend.focusWindow({ hwnd: ui.windowHandle }).catch(() => {});
+                  await sleep(20);
+                }
+                const ptRes = await backend.click({
+                  x: resolvedLm.clickPoint.x,
+                  y: resolvedLm.clickPoint.y,
+                  button: 'left',
+                  clicks: args.clicks ?? 1,
+                });
+                return {
+                  ...ptRes,
+                  landmark: matchedLandmark,
+                  resolved: resolvedLm.clickPoint,
+                };
+              }
+            }
+
+            if (!matched) {
+              matched = findBestUiElement(ui.elements || [], args.name, args.controlType || '', {
+                expectEditable: wantsValue,
+              });
+            }
             if (!matched && wantsValue) {
               // Allow matching a partial column header / static form label so spatial resolution can find its cell/input
               matched = findBestUiElement(ui.elements || [], args.name, '', { expectEditable: false });
+            }
+            if (!matched && !wantsValue) {
+              // Universal spatial/icon fallback ("dropdown arrow next to Search a product", "tiled box in the upper left")
+              spatialIconHit = resolveSpatialOrIconTarget(ui.elements || [], args.name, ui.windowBounds || null);
+              if (spatialIconHit?.element) {
+                matched = spatialIconHit.element;
+              }
             }
             let el = matched ? (elements.get(matched.ref) || matched) : null;
 
@@ -1089,10 +1150,19 @@ export function createComputerUseServer(options = {}) {
             }
 
             if (!el) {
+              // Final spatial/icon retry on the latest UI tree (e.g. if a deep query refreshed elements)
+              if (!wantsValue) {
+                spatialIconHit = resolveSpatialOrIconTarget(ui.elements || [], args.name, ui.windowBounds || null);
+                if (spatialIconHit?.element) {
+                  el = elements.get(spatialIconHit.element.ref) || spatialIconHit.element;
+                }
+              }
+            }
+            if (!el) {
               const available = (ui.elements || [])
-                .filter((e) => e.name)
+                .filter((e) => e.name || e.helpText)
                 .slice(0, 30)
-                .map((e) => `${e.controlType}: "${e.name}" (${e.ref})`);
+                .map((e) => `${e.controlType}: "${e.name || e.helpText}" (${e.ref})`);
               return {
                 ok: false,
                 error: 'ELEMENT_NOT_FOUND',
@@ -1177,6 +1247,35 @@ export function createComputerUseServer(options = {}) {
                 },
               };
             }
+            // If spatial icon resolver targeted a field's right-edge dropdown caret (e.g. "dropdown arrow next to Search a product"),
+            // click the right edge of the input/ComboBox and press ArrowDown if needed to open the dropdown list cleanly!
+            if (spatialIconHit?.strategy === 'dropdown_right_edge' && spatialIconHit.clickPoint) {
+              if (el.windowHandle) {
+                await backend.focusWindow({ hwnd: el.windowHandle }).catch(() => {});
+                await sleep(20);
+              }
+              const clickRes = await backend.click({
+                x: spatialIconHit.clickPoint.x,
+                y: spatialIconHit.clickPoint.y,
+                button: 'left',
+                clicks: 1,
+              });
+              if (spatialIconHit.openViaKey && clickRes?.verification?.warning === 'NO_VISUAL_CHANGE' && typeof backend.pressKeys === 'function') {
+                await backend.pressKeys({ keys: [spatialIconHit.openViaKey], repeat: 1 }).catch(() => {});
+              }
+              return {
+                ...clickRes,
+                spatialStrategy: spatialIconHit.strategy,
+                resolved: spatialIconHit.clickPoint,
+                matched: {
+                  ref: el.ref,
+                  name: el.name,
+                  controlType: el.controlType,
+                  center: el.center,
+                },
+              };
+            }
+
             const method = args.method ?? 'auto';
             const clicks = args.clicks ?? 1;
             const canBgInvoke =
@@ -1184,7 +1283,7 @@ export function createComputerUseServer(options = {}) {
               method !== 'click' &&
               clicks === 1 &&
               Array.isArray(el.patterns) &&
-              el.patterns.some((p) => p === 'Invoke' || p === 'Toggle' || p === 'SelectionItem');
+              el.patterns.some((p) => p === 'Invoke' || p === 'Toggle' || p === 'SelectionItem' || p === 'ExpandCollapse');
 
             if (!canBgInvoke && method !== 'invoke' && el.windowHandle) {
               await backend.focusWindow({ hwnd: el.windowHandle }).catch(() => {});
@@ -1223,6 +1322,8 @@ export function createComputerUseServer(options = {}) {
             return {
               ...res,
               cacheHit: Boolean(guardContext?.fromCache),
+              ...(matchedLandmark ? { landmark: matchedLandmark } : {}),
+              ...(spatialIconHit ? { spatialStrategy: spatialIconHit.strategy } : {}),
               matched: {
                 ref: el.ref,
                 name: el.name,
@@ -1248,13 +1349,20 @@ export function createComputerUseServer(options = {}) {
             if (cacheFresh) {
               const cachedList = elements.list();
               const wantsVal = args.value !== undefined && args.value !== null;
-              const hit = findBestUiElement(cachedList, args.name, args.controlType || '', { expectEditable: wantsVal });
+              const hasLm = Boolean(
+                landmarks.findMatching(args.name, {
+                  processName: elements.processName ?? foregroundWindow?.processName ?? '',
+                  windowTitle: elements.windowTitle ?? foregroundWindow?.title ?? '',
+                }),
+              );
+              const hit = !hasLm ? findBestUiElement(cachedList, args.name, args.controlType || '', { expectEditable: wantsVal }) : null;
               if (hit && (!wantsVal || isDirectlyEditableElement(hit))) {
                 fromCache = true;
                 ui = {
                   windowHandle: elements.windowHandle,
                   windowTitle: elements.windowTitle ?? foregroundWindow?.title ?? '',
                   processName: elements.processName ?? foregroundWindow?.processName ?? '',
+                  windowBounds: foregroundWindow?.bounds ?? null,
                   elements: cachedList,
                 };
               }
@@ -2396,6 +2504,347 @@ export function createComputerUseServer(options = {}) {
         }),
     },
     {
+      name: 'inspect_cursor',
+      description:
+        'Point & Speak: inspect the user\'s live mouse cursor position and the exact UI Automation control directly underneath it (registering ref "cursor_0" so you can immediately invoke it via click_element(ref="cursor_0") or save it as a teachable landmark).',
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      inputSchema: {
+        type: 'object',
+        properties: {
+          x: { type: 'integer', description: 'Optional physical screen X (omit to read live user cursor).' },
+          y: { type: 'integer', description: 'Optional physical screen Y (omit to read live user cursor).' },
+        },
+      },
+      handler: (args) =>
+        runReadOnly('inspect_cursor', args, async () => {
+          if (typeof backend.inspectPoint !== 'function') {
+            const cur = await backend.getCursor();
+            return textResult({ ok: true, cursor: cur, element: null });
+          }
+          const info = await backend.inspectPoint({
+            x: args?.x ?? null,
+            y: args?.y ?? null,
+          });
+          if (info?.element?.ref) {
+            const ownerHwnd = info.window?.hwnd ?? null;
+            elements.upsert(info.element, ownerHwnd, {
+              windowTitle: info.window?.title ?? null,
+              processName: info.window?.processName ?? null,
+            });
+          }
+          return textResult(info);
+        }),
+    },
+    {
+      name: 'show_number_badges',
+      description:
+        'Hands-Free Number Badges: overlay crisp numbered pills [1], [2], [3]... directly onto every clickable button, icon, dropdown, and input in the active window so the user can simply say a number (then call click_number_badge). Pass clear=true to hide them.',
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+      inputSchema: {
+        type: 'object',
+        properties: {
+          hwnd: { type: 'string', description: 'Optional target window handle; defaults to foreground window.' },
+          region: {
+            type: 'string',
+            enum: ['', 'top', 'toolbar', 'bottom', 'left', 'sidebar', 'right', 'top_left', 'top_right'],
+            default: '',
+            description: 'Optional region filter (e.g. "toolbar", "top_left") to number only one area of a dense screen.',
+          },
+          query: { type: 'string', description: 'Optional text filter.' },
+          maxBadges: { type: 'integer', minimum: 5, maximum: 60, default: 45 },
+          durationMs: { type: 'integer', minimum: 2000, maximum: 60000, default: 20000 },
+          clear: { type: 'boolean', default: false, description: 'Set true to dismiss active number badges.' },
+        },
+      },
+      handler: (args) =>
+        runReadOnly('show_number_badges', args, async () => {
+          if (args?.clear) {
+            activeNumberBadges = {
+              items: [],
+              byNumber: new Map(),
+              windowHandle: null,
+              windowTitle: '',
+              processName: '',
+              windowBounds: null,
+              expiresAt: 0,
+            };
+            if (typeof backend.annotateScreen === 'function') {
+              await backend.annotateScreen({ annotations: [], durationMs: 0, clear: true }).catch(() => {});
+            }
+            return textResult({ ok: true, cleared: true, count: 0 });
+          }
+
+          const ui = await backend.inspectUi({
+            hwnd: args?.hwnd ?? null,
+            interactiveOnly: true,
+            maxDepth: 28,
+            maxElements: 180,
+            query: args?.query ?? '',
+          });
+          elements.replace(ui.elements || [], ui.windowHandle ?? args?.hwnd ?? null, {
+            windowTitle: ui.windowTitle ?? null,
+            processName: ui.processName ?? null,
+          });
+
+          const fg = !ui.windowBounds && typeof backend.getForegroundWindow === 'function'
+            ? await backend.getForegroundWindow().catch(() => null)
+            : null;
+          const winBounds = ui.windowBounds || fg?.bounds || null;
+
+          const targets = buildNumberBadgeTargets(ui.elements || [], {
+            windowBounds: winBounds,
+            region: args?.region || '',
+            maxBadges: args?.maxBadges ?? 45,
+          });
+
+          const durationMs = Math.max(2000, Math.min(60000, Number(args?.durationMs ?? 20000)));
+          const byNum = new Map();
+          const annotations = [];
+          for (const t of targets) {
+            byNum.set(t.number, t);
+            annotations.push({
+              type: 'badge',
+              x: t.bounds.x,
+              y: t.bounds.y,
+              width: t.bounds.width,
+              height: t.bounds.height,
+              label: String(t.number),
+              color: 'amber',
+            });
+          }
+
+          activeNumberBadges = {
+            items: targets,
+            byNumber: byNum,
+            windowHandle: ui.windowHandle ?? null,
+            windowTitle: ui.windowTitle ?? '',
+            processName: ui.processName ?? '',
+            windowBounds: winBounds,
+            expiresAt: Date.now() + durationMs,
+          };
+
+          if (typeof backend.annotateScreen === 'function' && annotations.length > 0) {
+            await backend.annotateScreen({ annotations, durationMs, clear: false });
+          }
+
+          return textResult({
+            ok: true,
+            count: targets.length,
+            windowTitle: ui.windowTitle ?? '',
+            processName: ui.processName ?? '',
+            durationMs,
+            badges: targets.map((t) => ({
+              number: t.number,
+              ref: t.ref,
+              controlType: t.controlType,
+              name: t.name,
+              ...(t.helpText && t.helpText !== t.name ? { helpText: t.helpText } : {}),
+            })),
+          });
+        }),
+    },
+    {
+      name: 'click_number_badge',
+      description:
+        'Click (or type a value into) a control chosen by its displayed Number Badge (1..N) from show_number_badges, automatically dismissing the overlay pills. Optionally saves it permanently as a UI Landmark via rememberAs.',
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      inputSchema: {
+        type: 'object',
+        properties: {
+          number: { type: 'integer', minimum: 1, maximum: 60, description: 'Badge number spoken/chosen by the user.' },
+          value: { type: 'string', description: 'Optional text to type into the chosen field.' },
+          pressEnter: { type: 'boolean', default: true },
+          clicks: { type: 'integer', minimum: 1, maximum: 3, default: 1 },
+          method: { type: 'string', enum: ['auto', 'click', 'invoke'], default: 'auto' },
+          rememberAs: { type: 'string', description: 'Optional nickname to save this control permanently as a UI Landmark.' },
+          allowProtected: { type: 'boolean', default: false },
+          ...OBSERVE_AFTER_PROPS,
+        },
+        required: ['number'],
+      },
+      handler: (args) =>
+        runGuardedInput(
+          'click_number_badge',
+          args,
+          async ({ guardContext }) => {
+            const target = guardContext?.target;
+            if (!target) {
+              throw new Error(
+                `Badge #${args.number} is not active. Call show_number_badges first to display numbered badges.`,
+              );
+            }
+            const el = elements.get(target.ref) || {
+              ...target.element,
+              windowHandle: activeNumberBadges.windowHandle,
+              windowTitle: activeNumberBadges.windowTitle,
+              processName: activeNumberBadges.processName,
+            };
+
+            let savedLandmark = null;
+            if (args.rememberAs && String(args.rememberAs).trim()) {
+              savedLandmark = landmarks.save({
+                nickname: String(args.rememberAs).trim(),
+                processName: activeNumberBadges.processName,
+                windowTitle: activeNumberBadges.windowTitle,
+                windowBounds: activeNumberBadges.windowBounds,
+                element: target.element,
+              });
+            }
+
+            // Dismiss overlay pills cleanly right before acting
+            if (typeof backend.annotateScreen === 'function') {
+              await backend.annotateScreen({ annotations: [], durationMs: 0, clear: true }).catch(() => {});
+            }
+            activeNumberBadges.expiresAt = 0;
+
+            let res;
+            if (args.value !== undefined && args.value !== null) {
+              if (el.windowHandle) {
+                await backend.focusWindow({ hwnd: el.windowHandle }).catch(() => {});
+                await sleep(20);
+              }
+              res = await backend.setElementValue({
+                element: el,
+                value: String(args.value),
+                clearFirst: true,
+                pressEnter: args.pressEnter !== false,
+              });
+            } else {
+              res = await backend.clickElement({
+                element: el,
+                method: args.method ?? 'auto',
+                button: 'left',
+                clicks: args.clicks ?? 1,
+              });
+            }
+
+            return {
+              ...res,
+              badgeNumber: target.number,
+              matched: {
+                ref: el.ref,
+                name: el.name || target.name,
+                controlType: el.controlType,
+                center: el.center,
+              },
+              ...(savedLandmark ? { savedLandmark: { id: savedLandmark.id, nickname: savedLandmark.nickname } } : {}),
+            };
+          },
+          () => {
+            const num = Number(args?.number);
+            const target = activeNumberBadges.byNumber.get(num) || null;
+            const targetWindows = [];
+            if (target && needsProtectedTargetCheck(args)) {
+              targetWindows.push({
+                role: `badge #${num} window`,
+                hwnd: activeNumberBadges.windowHandle,
+                title: activeNumberBadges.windowTitle,
+                processName: activeNumberBadges.processName,
+              });
+            }
+            return { targetWindows, context: { target } };
+          },
+          () => (activeNumberBadges.windowHandle ? { hwnd: activeNumberBadges.windowHandle } : {}),
+        ),
+    },
+    {
+      name: 'manage_landmarks',
+      description:
+        'Teachable Per-App UI Nicknames / Landmarks: save any hard-to-describe icon or dropdown (under the user cursor, from an active Number Badge, or by UI ref) under a memorable nickname like "App Launcher" or "Product Dropdown" so click_by_name recognizes it forever.',
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+      inputSchema: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['save', 'list', 'delete'], default: 'list' },
+          nickname: { type: 'string', description: 'Memorable nickname (e.g. "App Launcher", "Product Dropdown").' },
+          aliases: { type: 'array', items: { type: 'string' }, description: 'Optional alternate names.' },
+          source: {
+            type: 'string',
+            enum: ['cursor', 'badge', 'ref'],
+            default: 'cursor',
+            description: 'Where to learn the UI element from: "cursor" (under user mouse), "badge" (active number badge), or "ref" (inspect_ui ref).',
+          },
+          badgeNumber: { type: 'integer', minimum: 1, maximum: 60 },
+          ref: { type: 'string' },
+          processName: { type: 'string', description: 'Optional process filter when listing.' },
+          idOrNickname: { type: 'string', description: 'Landmark id or nickname to delete.' },
+        },
+      },
+      handler: (args) =>
+        runReadOnly('manage_landmarks', args, async () => {
+          const act = String(args?.action || 'list').toLowerCase();
+          if (act === 'list') {
+            const list = landmarks.list({ processName: args?.processName || '' });
+            return textResult({ ok: true, count: list.length, landmarks: list });
+          }
+          if (act === 'delete') {
+            return textResult(landmarks.remove(args?.idOrNickname || args?.nickname || ''));
+          }
+          if (act === 'save') {
+            const nick = String(args?.nickname || '').trim();
+            if (!nick) throw new Error('Provide "nickname" when saving a UI landmark.');
+            const src = String(args?.source || (args?.badgeNumber ? 'badge' : args?.ref ? 'ref' : 'cursor')).toLowerCase();
+
+            let element = null;
+            let processName = '';
+            let windowTitle = '';
+            let windowBounds = null;
+            let relativePos = null;
+            let cursor = null;
+
+            if (src === 'badge') {
+              const target = activeNumberBadges.byNumber.get(Number(args?.badgeNumber));
+              if (!target) {
+                throw new Error(`Number badge #${args?.badgeNumber} is not active. Call show_number_badges first.`);
+              }
+              element = target.element;
+              processName = activeNumberBadges.processName;
+              windowTitle = activeNumberBadges.windowTitle;
+              windowBounds = activeNumberBadges.windowBounds;
+            } else if (src === 'ref') {
+              const el = elements.get(args?.ref);
+              if (!el) throw new Error(`Unknown UI ref "${args?.ref}". Run inspect_ui first.`);
+              element = el;
+              processName = el.processName || elements.processName || '';
+              windowTitle = el.windowTitle || elements.windowTitle || '';
+              if (typeof backend.getForegroundWindow === 'function') {
+                const fg = await backend.getForegroundWindow().catch(() => null);
+                windowBounds = fg?.bounds || null;
+              }
+            } else {
+              // Default: under user's live mouse cursor!
+              if (typeof backend.inspectPoint !== 'function') {
+                throw new Error('inspectPoint is not supported by the active backend.');
+              }
+              const pt = await backend.inspectPoint({});
+              element = pt?.element || null;
+              cursor = pt?.cursor || null;
+              relativePos = pt?.relativePos || null;
+              processName = pt?.window?.processName || '';
+              windowTitle = pt?.window?.title || '';
+              windowBounds = pt?.window?.bounds || null;
+            }
+
+            const saved = landmarks.save({
+              nickname: nick,
+              aliases: args?.aliases || [],
+              processName,
+              windowTitle,
+              windowBounds,
+              element,
+              relativePos,
+              cursor,
+            });
+            return textResult({
+              ok: true,
+              landmark: saved,
+              message: `Remembered "${saved.nickname}" for ${saved.appScope.processName || 'this app'}. You can now say "${saved.nickname}" anytime.`,
+            });
+          }
+          throw new Error(`Unsupported manage_landmarks action: ${act}`);
+        }),
+    },
+    {
       name: 'live_session',
       description:
         'Start, inspect, steer, mute/unmute, or stop a real-time Gemini 4 Live voice + live-video desktop session (requires GEMINI_API_KEY in environment; use action="dry_run" to verify local audio/video setup without an API key). Streams continuous adaptive desktop video + bidirectional 16kHz/24kHz voice with NON_BLOCKING desktop tools, instant barge-in, Stop/Mic/End HUD bar, and Ctrl+Alt+Esc emergency kill switch.',
@@ -3000,7 +3449,7 @@ export function createComputerUseServer(options = {}) {
 
   const server = new McpStdioServer({
     name: 'computer-use-desktop',
-    version: '2.0.6',
+    version: '2.1.0',
     instructions: SERVER_INSTRUCTIONS,
     tools,
     resources,

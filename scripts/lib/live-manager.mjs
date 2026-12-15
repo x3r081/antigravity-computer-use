@@ -7,6 +7,7 @@ import {
   DEFAULT_LIVE_MODEL,
   GeminiLiveSocket,
   buildLiveSetupMessage,
+  hasDeicticPointerCue,
   normalizeTalkbackMode,
 } from './gemini-live-ws.mjs';
 import {
@@ -150,12 +151,13 @@ export class AdaptiveFrameGate {
  *    every NON_BLOCKING tool call strictly sequentially through our guarded MCP tool handlers (`SafetyManager`).
  */
 export class LiveSessionManager {
-  constructor({ env = process.env, backend = null, captures = null, invokeTool = null, onEvent = null, configPath = DEFAULT_MCP_CONFIG_PATH } = {}) {
+  constructor({ env = process.env, backend = null, captures = null, invokeTool = null, hasActiveBadges = null, onEvent = null, configPath = DEFAULT_MCP_CONFIG_PATH } = {}) {
     this.env = env;
     this.configPath = configPath;
     this.backend = backend;
     this.captures = captures;
     this.invokeTool = invokeTool;
+    this.hasActiveBadges = typeof hasActiveBadges === 'function' ? hasActiveBadges : null;
     this.onEvent = onEvent;
 
     this.active = false;
@@ -281,7 +283,7 @@ export class LiveSessionManager {
     return 'display';
   }
 
-  async #captureAndStreamFrame(force = false) {
+  async #captureAndStreamFrame(force = false, { drawCursor = false } = {}) {
     if (!this.isRunning() || !this.socket?.isOpen() || !this.backend || typeof this.backend.screenshot !== 'function') {
       return;
     }
@@ -308,7 +310,7 @@ export class LiveSessionManager {
           format: 'jpeg',
           quality: 68,
           annotate: this.config?.showGrid === false ? 'none' : 'grid',
-          drawCursor: false,
+          drawCursor: Boolean(drawCursor),
           lastClick: activeLastClick,
         });
         if (!shot?.buffer || !this.isRunning() || !this.socket?.isOpen()) return;
@@ -671,6 +673,45 @@ export class LiveSessionManager {
       return { id: callId, name, response: resp, mutated: name === 'run_automation' };
     }
 
+    if (name === 'remember_ui_element' || name === 'list_ui_landmarks') {
+      if (typeof this.invokeTool !== 'function') {
+        const resp = { ok: false, error: 'NO_TOOL_EXECUTOR', message: 'Landmark store is not attached.' };
+        this.#emit({ event: 'tool_result', id: callId, name, ok: false, error: 'NO_TOOL_EXECUTOR', durationMs: Date.now() - started });
+        return { id: callId, name, response: resp, mutated: false };
+      }
+      const mappedArgs =
+        name === 'remember_ui_element'
+          ? {
+              action: 'save',
+              nickname: rawArgs.nickname || '',
+              aliases: rawArgs.aliases || [],
+              source: rawArgs.source || (rawArgs.badgeNumber ? 'badge' : rawArgs.ref ? 'ref' : 'cursor'),
+              badgeNumber: rawArgs.badgeNumber,
+              ref: rawArgs.ref,
+            }
+          : {
+              action: 'list',
+              processName: rawArgs.processName || '',
+            };
+      let resp;
+      try {
+        const mcpRes = await this.invokeTool('manage_landmarks', mappedArgs);
+        resp = mcpRes?.content?.[0]?.text ? JSON.parse(mcpRes.content[0].text) : { ok: !mcpRes?.isError };
+        if (mcpRes?.isError && resp && resp.ok !== false) resp.ok = false;
+      } catch (err) {
+        resp = { ok: false, error: err?.code || 'LANDMARK_ERROR', message: err?.message || String(err) };
+      }
+      this.#emit({
+        event: 'tool_result',
+        id: callId,
+        name,
+        ok: resp?.ok !== false,
+        error: resp?.error || null,
+        durationMs: Date.now() - started,
+      });
+      return { id: callId, name, response: resp, mutated: false };
+    }
+
     if (typeof this.invokeTool !== 'function') {
       const resp = { ok: false, error: 'NO_TOOL_EXECUTOR', message: 'Desktop tool executor is not attached.' };
       this.#emit({ event: 'tool_result', id: callId, name, ok: false, error: 'NO_TOOL_EXECUTOR', durationMs: Date.now() - started });
@@ -716,7 +757,7 @@ export class LiveSessionManager {
       return null;
     }
 
-    const mutated = name !== 'list_windows' && name !== 'inspect_ui';
+    const mutated = !['list_windows', 'inspect_ui', 'inspect_cursor', 'show_number_badges', 'list_ui_landmarks', 'remember_ui_element'].includes(name);
     return { id: callId, name, response, mutated };
   }
 
@@ -994,6 +1035,7 @@ export class LiveSessionManager {
       activeWindow,
       speechMs: utt.speechMs,
       peakRms: utt.peakRms,
+      hasActiveBadges: Boolean(this.hasActiveBadges?.()),
     });
     if (!this.active) return;
 
@@ -1044,9 +1086,28 @@ export class LiveSessionManager {
     this.#emit({ event: 'transcript', role: 'user', text: decision.transcript });
     this.backend?.overlayControl?.({ action: 'show', message: `You: ${decision.transcript.slice(0, 42)}` }).catch(() => {});
 
+    const isDeictic = hasDeicticPointerCue(decision.transcript);
+    let cursorHint = '';
+    if (isDeictic && typeof this.invokeTool === 'function') {
+      try {
+        const curRes = await this.invokeTool('inspect_cursor', {});
+        const parsedCur = curRes?.content?.[0]?.text ? JSON.parse(curRes.content[0].text) : null;
+        if (parsedCur?.ok) {
+          const el = parsedCur.element;
+          const pt = parsedCur.cursor;
+          if (el) {
+            const desc = el.name || el.helpText || (el.nearbyLabel ? `near "${el.nearbyLabel}"` : 'unlabeled');
+            cursorHint = `[Cursor target: ${el.controlType} "${desc}" ref=${el.ref} at screen (${pt?.x},${pt?.y}) — click via click_element(ref="${el.ref}") or save via remember_ui_element(source="cursor", ...)]`;
+          } else if (pt) {
+            cursorHint = `[User cursor is at screen (${pt.x},${pt.y}) — call inspect_cursor() or click near the visible cursor marker]`;
+          }
+        }
+      } catch {}
+    }
+
     const sock = await this.#ensureLiveSocketConnected();
     if (!this.active || !sock?.isOpen()) return;
-    await this.#captureAndStreamFrame(true).catch(() => {});
+    await this.#captureAndStreamFrame(true, { drawCursor: isDeictic }).catch(() => {});
     if (!this.frameTimer) {
       this.#startFrameLoop(this.config?.fps ?? 1.0, { skipInitial: true });
     }
@@ -1055,6 +1116,7 @@ export class LiveSessionManager {
       language: decision.language
         ? { code: decision.language, name: decision.languageName, prob: decision.languageProb }
         : null,
+      cursorHint,
     });
     this.#scheduleCloudSleep();
   }

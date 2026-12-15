@@ -518,7 +518,7 @@ const GATEKEEPER_SYSTEM_PROMPT = [
   'RULES (English & Swedish):',
   '1. "action" (addressed_to_ai: true): ANY request asking the AI to help with or perform work on the computer or in a web app/ERP/browser — including:',
   '   - Business/web workflows: "help me create a sales order", "let\'s fill out this form", "create a new invoice", "look up customer X", "add a line item", "submit this order", "go to the dashboard", "open this link", "search for..."',
-  '   - Desktop controls: open/close/focus apps, click, type, edit text, change font/size/color, draw, calculate, resize windows, scroll, save, undo, switch talkback/mute, automate a workflow.',
+  '   - Desktop controls: open/close/focus apps, click, type, edit text, change font/size/color, draw, calculate, resize windows, scroll, save, undo, switch talkback/mute, automate a workflow, point-and-speak ("click this", "open this arrow", "remember this as Main Menu"), or number badges ("show numbers", "click 12", "12").',
   '   - Collaborative phrasing: "can you help me...", "help me...", "could you...", "please...", "let\'s...", "kan du hjälpa mig...", "skapa en order..."',
   '   - Short follow-ups during an active conversation ("undo", "bigger", "yes", "next", "click save", "18").',
   '2. "question" (addressed_to_ai: true): Direct questions aimed at the AI about the screen, a webpage/ERP record, math/calculations ("what is 9 times 8?"), an error, or a factual question.',
@@ -901,9 +901,15 @@ export class IntentGatekeeper {
   /**
    * End-to-end audio utterance evaluation: VAD PCM buffer -> STT -> Intent Decision.
    */
-  async evaluateAudioUtterance(pcmBuffer, { activeWindow = null, speechMs = 0, peakRms = 0, now = Date.now() } = {}) {
+  async evaluateAudioUtterance(pcmBuffer, { activeWindow = null, speechMs = 0, peakRms = 0, hasActiveBadges = false, now = Date.now() } = {}) {
     const t0 = Date.now();
     let result;
+    const isBadgeSelectionUtterance = (txt) => {
+      if (!hasActiveBadges) return false;
+      const clean = String(txt || '').trim();
+      return /^(?:(?:click|press|number|badge|select|klicka|nummer|ta|välj)\s+)?#?\d{1,2}\b/i.test(clean) ||
+        /^(?:hide|clear|dismiss|close|dölj|rensa)\s+(?:the\s+)?(?:numbers?|badges?|nummer)\b/i.test(clean);
+    };
 
     if (this.effectiveProvider === 'smart_local') {
       if (!this.sttWorker) {
@@ -923,6 +929,31 @@ export class IntentGatekeeper {
             preferredLanguage: this.preferredLanguage,
             fallbackLanguage: this.lastUserLanguage,
           });
+
+        // When Number Badges [1..N] are actively displayed on screen, immediately accept
+        // bare numbers like "4" or "click 12" with 0ms classifier bypass!
+        if (transcript && isBadgeSelectionUtterance(transcript)) {
+          this.clearWakeArmed();
+          const langMeta = resolveTurnLang(transcript);
+          if (langMeta) this.lastUserLanguage = langMeta;
+          this.acceptedCount++;
+          this.recordHistory('user', transcript, 'action', now);
+          return {
+            addressed_to_ai: true,
+            badgeTriggered: true,
+            intent: 'action',
+            confidence: 1.0,
+            reason: 'Active number badge selection',
+            transcript,
+            language: langMeta?.code || null,
+            languageName: langMeta?.name || null,
+            languageProb: stt?.languageProb ?? null,
+            provider: 'number-badge-fastpath',
+            sttMs: stt?.durationMs ?? 0,
+            classifyMs: 0,
+            totalMs: Date.now() - t0,
+          };
+        }
 
         // Filter empty audio or classic short Whisper noise hallucinations
         if (!transcript || transcript.length < 2 || (WHISPER_NOISE_HALLUCINATIONS.has(norm) && !this.isInActiveLatch(now) && !this.isWakeArmed(now))) {

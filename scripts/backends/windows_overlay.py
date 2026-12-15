@@ -774,7 +774,27 @@ def _run_overlay_process(cfg: dict):
                 text=txt, fill=PILL_TEXT, anchor="w", font=("Segoe UI", 9, "bold"),
             )
 
-        for item in items[:24]:
+        def draw_number_badge(bx: int, by: int, bw: int, bh: int, num_txt: str, col: str):
+            txt = str(num_txt or "").strip()[:6]
+            if not txt:
+                return
+            pill_w = max(22, len(txt) * 8 + 10)
+            pill_h = 18
+            # Subtle thin target box around compact icons so the user sees exact hit bounds
+            if 6 <= bw <= 96 and 6 <= bh <= 96:
+                ann_canvas.create_rectangle(bx, by, bx + bw, by + bh, outline=col, width=1)
+            px1 = max(2, min(bx - 2, mw - pill_w - 2))
+            py1 = max(2, min(by - 6 if by >= 10 else by, mh - pill_h - 2))
+            ann_canvas.create_rectangle(
+                px1, py1, px1 + pill_w, py1 + pill_h,
+                fill="#0F172A", outline=col, width=2,
+            )
+            ann_canvas.create_text(
+                px1 + pill_w // 2, py1 + pill_h // 2,
+                text=txt, fill="#FEF08A", anchor="center", font=("Segoe UI", 8, "bold"),
+            )
+
+        for item in items[:64]:
             if not isinstance(item, dict):
                 continue
             raw_col = str(item.get("color") or "cyan").strip()
@@ -782,7 +802,13 @@ def _run_overlay_process(cfg: dict):
             kind = str(item.get("type") or ("box" if ("width" in item and "height" in item) else ("arrow" if ("toX" in item and "toY" in item) else "label"))).lower()
             label = item.get("label") or item.get("text") or ""
 
-            if kind == "box":
+            if kind == "badge":
+                bx = int(item.get("x", 0)) - mx
+                by = int(item.get("y", 0)) - my
+                bw = max(0, int(item.get("width", 0)))
+                bh = max(0, int(item.get("height", 0)))
+                draw_number_badge(bx, by, bw, bh, label, col or THEME_YIELD)
+            elif kind == "box":
                 bx = int(item.get("x", 0)) - mx
                 by = int(item.get("y", 0)) - my
                 bw = max(6, int(item.get("width", 40)))
@@ -810,8 +836,7 @@ def _run_overlay_process(cfg: dict):
 
         ann_state["active"] = True
         ann_state["expires_at"] = (time.monotonic() + duration_ms / 1000.0) if duration_ms > 0 else 0.0
-        if state["visible"]:
-            ann_win.deiconify()
+        ann_win.deiconify()
 
     # 6. Benign OS emergency stop hotkey (Ctrl+Alt+Esc) via RegisterHotKey (zero keyboard hooks).
     hotkey_tid = [0]

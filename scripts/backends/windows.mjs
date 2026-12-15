@@ -341,6 +341,10 @@ export class WindowsBackend {
     return this.#call('inspect_ui', opts, 20000);
   }
 
+  async inspectPoint({ x = null, y = null } = {}) {
+    return this.#call('inspect_point', { x, y }, 10000);
+  }
+
   async moveMouse({ x, y, durationMs = 0 }) {
     return this.#call('move_mouse', { x, y, durationMs });
   }

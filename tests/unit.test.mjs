@@ -10,12 +10,15 @@ import { fileURLToPath } from 'node:url';
 import {
   CaptureRegistry,
   ElementRegistry,
+  buildNumberBadgeTargets,
   computeScaledDimensions,
   findBestUiElement,
   resolveEditableTargetForLabel,
   resolvePoint,
+  resolveSpatialOrIconTarget,
   toWin32VirtualAbsolute,
 } from '../scripts/lib/coordinates.mjs';
+import { LandmarkStore } from '../scripts/lib/landmarks.mjs';
 import { SafetyError, SafetyManager, sanitizeForAudit } from '../scripts/lib/safety.mjs';
 import { normalizeKeyCombo } from '../scripts/backends/index.mjs';
 import {
@@ -23,6 +26,7 @@ import {
   buildLiveSetupMessage,
   classifyUtteranceIntent,
   detectReplyLanguage,
+  hasDeicticPointerCue,
   normalizeTalkbackMode,
   resolveLanguageMeta,
 } from '../scripts/lib/gemini-live-ws.mjs';
@@ -360,7 +364,7 @@ test('MCP stdio server handles initialize, ping, tools/list, eager config parity
 
     const list = await session.rpc('tools/list');
     const toolNames = new Set(list.result.tools.map((t) => t.name));
-    assert.equal(list.result.tools.length, 28);
+    assert.equal(list.result.tools.length, 32);
     assert.ok(toolNames.has('manage_automations'));
 
     // Every eager tool declared in mcp_config.json must exist on the server.
@@ -2234,4 +2238,308 @@ test('automatic per-turn language matching mirrors user spoken language and prev
   assert.equal(g2.addressed_to_ai, true);
   assert.equal(g2.language, 'sv');
   assert.equal(g2.languageName, 'Swedish');
+});
+
+// =============================================================================
+// 20. Point & Speak, Number Badges, Teachable Landmarks & Icon/Dropdown Intelligence
+// =============================================================================
+test('Point & Speak, Voice Number Badges, Teachable Landmarks, and universal icon/dropdown targeting work end-to-end', async () => {
+  // 1. Deictic pointer cue detection (English + Swedish)
+  assert.equal(hasDeicticPointerCue('Nova, click this'), true);
+  assert.equal(hasDeicticPointerCue('Open this arrow please'), true);
+  assert.equal(hasDeicticPointerCue('Remember this as Main Menu'), true);
+  assert.equal(hasDeicticPointerCue('Klicka här på den här pilen'), true);
+  assert.equal(hasDeicticPointerCue('Create a new sales order'), false);
+
+  // 2. Universal Icon & Dropdown Intelligence (HelpText tooltip, dropdown arrow next to field, upper-left tiled box)
+  const winBounds = { x: 0, y: 0, width: 1600, height: 900 };
+  const sampleUi = [
+    // Top-left 3x3 waffle/tiled app menu icon with hidden tooltip
+    {
+      ref: 'e1',
+      controlType: 'Button',
+      name: '',
+      helpText: 'Home Menu',
+      className: 'o_navbar_apps_menu',
+      bounds: { x: 14, y: 88, width: 34, height: 34 },
+      center: { x: 31, y: 105 },
+      enabled: true,
+      patterns: ['Invoke'],
+    },
+    // Top-right settings gear
+    {
+      ref: 'e2',
+      controlType: 'Button',
+      name: '',
+      helpText: 'Settings',
+      bounds: { x: 1520, y: 90, width: 32, height: 32 },
+      center: { x: 1536, y: 106 },
+      enabled: true,
+      patterns: ['Invoke'],
+    },
+    // Product autocomplete input ("Search a product") + tiny unlabeled dropdown arrow at its right edge
+    {
+      ref: 'e3',
+      controlType: 'Edit',
+      name: 'Search a product',
+      bounds: { x: 80, y: 420, width: 420, height: 32 },
+      center: { x: 290, y: 436 },
+      enabled: true,
+      patterns: ['Value'],
+    },
+    {
+      ref: 'e4',
+      controlType: 'Button',
+      name: '',
+      bounds: { x: 478, y: 424, width: 22, height: 24 },
+      center: { x: 489, y: 436 },
+      enabled: true,
+      patterns: ['ExpandCollapse'],
+    },
+    // A second input without a separate arrow button (caret drawn inside ComboBox right edge)
+    {
+      ref: 'e5',
+      controlType: 'ComboBox',
+      name: 'Customer',
+      bounds: { x: 80, y: 260, width: 340, height: 32 },
+      center: { x: 250, y: 276 },
+      enabled: true,
+      patterns: ['Value'],
+    },
+    // Giant background pane that must be filtered out of Number Badges
+    {
+      ref: 'e6',
+      controlType: 'Pane',
+      name: 'Workspace',
+      bounds: { x: 0, y: 80, width: 1580, height: 800 },
+      center: { x: 790, y: 480 },
+      enabled: true,
+      patterns: [],
+    },
+  ];
+
+  // HelpText + universal waffle alias matches Home Menu icon directly
+  assert.equal(findBestUiElement(sampleUi, 'tiled box')?.ref, 'e1');
+  assert.equal(findBestUiElement(sampleUi, 'waffle')?.ref, 'e1');
+  assert.equal(findBestUiElement(sampleUi, 'gear')?.ref, 'e2');
+
+  // Corner spatial fallback matches upper-left tiled box even if helpText were empty!
+  const unlabeledCornerUi = sampleUi.map((el) => (el.ref === 'e1' ? { ...el, helpText: '', className: '' } : el));
+  const cornerHit = resolveSpatialOrIconTarget(unlabeledCornerUi, 'tiled box in the upper left corner', winBounds);
+  assert.equal(cornerHit?.element?.ref, 'e1');
+  assert.equal(cornerHit?.strategy, 'corner_icon_top_left');
+
+  // Dropdown arrow next to "Search a product" resolves to tiny adjacent ExpandCollapse button e4!
+  const ddAdj = resolveSpatialOrIconTarget(sampleUi, 'little downwards arrow next to Search a product', winBounds);
+  assert.equal(ddAdj?.element?.ref, 'e4');
+  assert.equal(ddAdj?.strategy, 'dropdown_adjacent_button');
+
+  // Dropdown arrow on "Customer" (no separate button) resolves to right-edge click + ArrowDown!
+  const ddEdge = resolveSpatialOrIconTarget(sampleUi, 'dropdown arrow for Customer', winBounds);
+  assert.equal(ddEdge?.element?.ref, 'e5');
+  assert.equal(ddEdge?.strategy, 'dropdown_right_edge');
+  assert.equal(ddEdge?.openViaKey, 'ArrowDown');
+  assert.ok(ddEdge.clickPoint.x > 400 && ddEdge.clickPoint.x <= 420);
+
+  // 3. Number Badges layout excludes giant containers and sorts in reading order
+  const badges = buildNumberBadgeTargets(sampleUi, { windowBounds: winBounds });
+  assert.equal(badges.length, 5, 'Giant 1580x800 pane should be excluded from badges');
+  assert.equal(badges[0].ref, 'e1', 'Top-left icon should be badge #1');
+  assert.equal(badges[1].ref, 'e2', 'Top-right icon should be badge #2');
+
+  // 4. End-to-end MCP test: Point & Speak, Number Badges, Teachable Landmarks persistence & click_by_name integration
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'cu-v210-'));
+  const clickedEls = [];
+  const clickedPts = [];
+  const annotateLog = [];
+  let exposeIconInUi = true;
+
+  const mockBackend = {
+    async close() {},
+    async listDisplays() {
+      return { displays: [{ index: 0, bounds: winBounds }], virtualBounds: winBounds };
+    },
+    async getCursor() {
+      return { x: 489, y: 436 };
+    },
+    async getForegroundWindow() {
+      return { hwnd: '0x42', processName: 'chrome', title: 'Sales - Odoo - Google Chrome', bounds: winBounds };
+    },
+    async preflight() {
+      return {
+        cursor: { x: 489, y: 436 },
+        foregroundWindow: { hwnd: '0x42', processName: 'chrome', title: 'Sales - Odoo - Google Chrome', bounds: winBounds },
+        overlay: { userStopped: false },
+        pointWindows: [],
+      };
+    },
+    async inspectPoint() {
+      return {
+        ok: true,
+        cursor: { x: 489, y: 436 },
+        window: { hwnd: '0x42', processName: 'chrome', title: 'Sales - Odoo - Google Chrome', bounds: winBounds },
+        relativePos: { rx: 0.3056, ry: 0.4844 },
+        element: {
+          ref: 'cursor_0',
+          controlType: 'Button',
+          name: '',
+          nearbyLabel: 'Search a product',
+          bounds: { x: 478, y: 424, width: 22, height: 24 },
+          center: { x: 489, y: 436 },
+          patterns: ['ExpandCollapse'],
+          enabled: true,
+        },
+      };
+    },
+    async inspectUi() {
+      return {
+        windowHandle: '0x42',
+        windowTitle: 'Sales - Odoo - Google Chrome',
+        processName: 'chrome',
+        windowBounds: winBounds,
+        elements: exposeIconInUi ? sampleUi : sampleUi.filter((e) => e.ref !== 'e1' && e.ref !== 'e4'),
+      };
+    },
+    async annotateScreen(args) {
+      annotateLog.push(args);
+      return { ok: true, count: (args.annotations || []).length };
+    },
+    async focusWindow() {
+      return { ok: true };
+    },
+    async clickElement({ element }) {
+      clickedEls.push(element.ref);
+      return { ok: true, ref: element.ref, verification: { checked: true, visualChanged: true } };
+    },
+    async click({ x, y }) {
+      clickedPts.push({ x, y });
+      return { ok: true, x, y, verification: { checked: true, visualChanged: true } };
+    },
+    async overlayControl() {
+      return { ok: true, overlay: { userStopped: false } };
+    },
+  };
+
+  const inp = new PassThrough();
+  const out = new PassThrough();
+  const safety = new SafetyManager({ PLUGIN_DATA: tmpData });
+  const { server } = createComputerUseServer({ backend: mockBackend, safety, dataDir: tmpData });
+  server.start(inp, out);
+
+  let buf = '';
+  const waiters = new Map();
+  out.on('data', (chunk) => {
+    buf += chunk.toString('utf8');
+    let nl;
+    while ((nl = buf.indexOf('\n')) !== -1) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      const w = waiters.get(msg.id);
+      if (w) { waiters.delete(msg.id); w(msg); }
+    }
+  });
+  let seq = 1;
+  const call = async (name, args = {}) => {
+    const id = seq++;
+    const res = await new Promise((resolve) => {
+      waiters.set(id, resolve);
+      inp.write(`${JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } })}\n`);
+    });
+    return { isError: Boolean(res.result.isError), meta: JSON.parse(res.result.content[0].text) };
+  };
+
+  try {
+    // 4a. Point & Speak: inspect_cursor registers cursor_0, then click_element invokes it!
+    const curInfo = await call('inspect_cursor', {});
+    assert.equal(curInfo.meta.ok, true);
+    assert.equal(curInfo.meta.element.ref, 'cursor_0');
+    assert.equal(curInfo.meta.element.nearbyLabel, 'Search a product');
+
+    const clickCur = await call('click_element', { ref: 'cursor_0' });
+    assert.equal(clickCur.meta.ok, true);
+    assert.equal(clickedEls[clickedEls.length - 1], 'cursor_0');
+
+    // 4b. Teachable Landmark from cursor ("Product Dropdown"), persisted to disk!
+    const saveLm = await call('manage_landmarks', {
+      action: 'save',
+      nickname: 'Product Dropdown',
+      source: 'cursor',
+    });
+    assert.equal(saveLm.meta.ok, true);
+    assert.equal(saveLm.meta.landmark.nickname, 'Product Dropdown');
+    assert.ok(fs.existsSync(path.join(tmpData, 'landmarks.json')));
+
+    // Reloading LandmarkStore from disk preserves the landmark
+    const reloaded = new LandmarkStore({ dataDir: tmpData });
+    assert.equal(reloaded.list({ processName: 'chrome' }).length, 1);
+
+    // click_by_name("Product Dropdown") resolves automatically to e4 via UIA landmark match!
+    const lmClickUia = await call('click_by_name', { name: 'Product Dropdown', settleMs: 0 });
+    assert.equal(lmClickUia.meta.ok, true);
+    assert.equal(lmClickUia.meta.landmark.nickname, 'Product Dropdown');
+    assert.equal(lmClickUia.meta.landmark.strategy, 'landmark_uia');
+    assert.equal(lmClickUia.meta.matched.ref, 'e4');
+
+    // Even if the icon disappears from UIA, landmark falls back to window-relative coordinates!
+    exposeIconInUi = false;
+    const lmClickRel = await call('click_by_name', { name: 'Product Dropdown', settleMs: 0 });
+    assert.equal(lmClickRel.meta.ok, true);
+    assert.equal(lmClickRel.meta.landmark.strategy, 'landmark_relative_point');
+    assert.equal(clickedPts.length, 1);
+    assert.ok(Math.abs(clickedPts[0].x - 489) <= 2 && Math.abs(clickedPts[0].y - 436) <= 2);
+
+    // 4c. Voice Number Badges: show_number_badges -> click_number_badge(number=1, rememberAs="Main Menu")
+    exposeIconInUi = true;
+    const shown = await call('show_number_badges', { durationMs: 15000 });
+    assert.equal(shown.meta.ok, true);
+    assert.equal(shown.meta.count, 5);
+    assert.equal(annotateLog[annotateLog.length - 1].annotations[0].type, 'badge');
+    assert.equal(annotateLog[annotateLog.length - 1].annotations[0].label, '1');
+
+    const picked = await call('click_number_badge', { number: 1, rememberAs: 'Main Menu' });
+    assert.equal(picked.meta.ok, true);
+    assert.equal(picked.meta.badgeNumber, 1);
+    assert.equal(picked.meta.matched.ref, 'e1');
+    assert.equal(picked.meta.savedLandmark.nickname, 'Main Menu');
+    assert.equal(annotateLog[annotateLog.length - 1].clear, true, 'Badges overlay must clear after selection');
+
+    // 4d. IntentGatekeeper fast-accepts single-digit badge choice ("1") with 0ms Ollama bypass when badges active!
+    let badgeOllamaCalls = 0;
+    const badgeGate = new IntentGatekeeper({
+      mode: 'smart_local',
+      sttWorker: {
+        isReady: () => true,
+        readyInfo: { ready: true, model: 'base', device: 'cuda' },
+        async ensureStarted() { return this.readyInfo; },
+        async transcribe() { return { ok: true, text: '1', language: 'en', languageProb: 0.9, durationMs: 25 }; },
+        async close() {},
+      },
+      fetchImpl: async (url) => {
+        if (String(url).endsWith('/api/tags')) {
+          return { ok: true, async json() { return { models: [{ name: 'llama3.2:3b', size: 2e9 }] }; } };
+        }
+        badgeOllamaCalls++;
+        return { ok: true, async json() { return { message: { content: '{"addressed_to_ai":false,"intent":"ignore"}' } }; } };
+      },
+    });
+    await badgeGate.initialize();
+    const warmCalls = badgeOllamaCalls;
+    const bDec = await badgeGate.evaluateAudioUtterance(Buffer.alloc(6400), { hasActiveBadges: true });
+    assert.equal(bDec.addressed_to_ai, true);
+    assert.equal(bDec.badgeTriggered, true);
+    assert.equal(bDec.transcript, '1');
+    assert.equal(badgeOllamaCalls, warmCalls, 'Active badge number must bypass Ollama with 0ms delay');
+
+    // 4e. Live tool declarations include all new tools
+    const liveSetup = buildLiveSetupMessage();
+    const liveNames = new Set(liveSetup.setup.tools[0].functionDeclarations.map((f) => f.name));
+    for (const reqTool of ['inspect_cursor', 'show_number_badges', 'click_number_badge', 'remember_ui_element', 'list_ui_landmarks']) {
+      assert.ok(liveNames.has(reqTool), `Missing Live tool declaration: ${reqTool}`);
+    }
+  } finally {
+    inp.end();
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
 });
