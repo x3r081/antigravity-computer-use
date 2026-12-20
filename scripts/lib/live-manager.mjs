@@ -8,6 +8,7 @@ import {
   GeminiLiveSocket,
   buildLiveSetupMessage,
   hasDeicticPointerCue,
+  normalizeInteractionMode,
   normalizeTalkbackMode,
 } from './gemini-live-ws.mjs';
 import {
@@ -28,6 +29,19 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PCM_AUDIO_SCRIPT = path.resolve(__dirname, '..', 'live', 'pcm_audio_io.py');
 const DEFAULT_MCP_CONFIG_PATH = path.resolve(__dirname, '..', '..', 'mcp_config.json');
 const MIC_CHUNK_BYTES = 3200; // 100ms of 16kHz 16-bit mono PCM
+
+export const GUIDANCE_READONLY_TOOLS = new Set([
+  'inspect_ui',
+  'inspect_cursor',
+  'list_windows',
+  'annotate_screen',
+  'show_number_badges',
+  'list_ui_landmarks',
+  'set_view',
+  'set_talkback',
+  'set_mode',
+  'list_automations',
+]);
 
 function resolveApiKey(env, configPath = DEFAULT_MCP_CONFIG_PATH) {
   if (env?.GEMINI_API_KEY) return { name: 'GEMINI_API_KEY', value: env.GEMINI_API_KEY };
@@ -180,6 +194,8 @@ export class LiveSessionManager {
     this.state = 'idle';
     this.muted = false;
     this.talkbackMode = normalizeTalkbackMode(env.COMPUTER_USE_TALKBACK_MODE || 'full');
+    this.interactionMode = normalizeInteractionMode(env.COMPUTER_USE_INTERACTION_MODE || 'action');
+    this.customInstructions = String(env.COMPUTER_USE_CUSTOM_INSTRUCTIONS || '').trim().slice(0, 4000);
     this.listenMode = normalizeListenMode(env.COMPUTER_USE_LISTEN_MODE || 'always_on');
     this.wakeWord = String(env.COMPUTER_USE_WAKE_WORD ?? DEFAULT_WAKE_WORD).trim();
     this.language = String(env.COMPUTER_USE_LANGUAGE || 'auto').trim() || 'auto';
@@ -192,6 +208,9 @@ export class LiveSessionManager {
     this.lastError = null;
     this.recentEvents = [];
     this.frameTimer = null;
+    this.frameBaseIntervalMs = 1000;
+    this.motionBurstUntilMs = 0;
+    this.burstFrameIntervalMs = 350;
     this.frameBusy = false;
     this.frameInFlight = null;
     this.aiAudioEndMs = 0;
@@ -231,6 +250,9 @@ export class LiveSessionManager {
       pid: this.isRunning() ? (this.audioProc?.pid || process.pid) : null,
       muted: this.muted,
       talkbackMode: this.talkbackMode,
+      interactionMode: this.interactionMode,
+      customInstructions: this.customInstructions,
+      inMotionBurst: Date.now() < this.motionBurstUntilMs,
       listenMode: this.listenMode,
       wakeWord: this.wakeWord,
       language: this.language,
@@ -373,25 +395,58 @@ export class LiveSessionManager {
     return runCapture;
   }
 
-  #startFrameLoop(fps, { skipInitial = false } = {}) {
-    this.#stopFrameLoop();
-    const intervalMs = Math.max(1000, Math.round(1000 / Math.max(0.2, Math.min(1.0, fps))));
-    if (!skipInitial) {
-      this.#captureAndStreamFrame(true).catch(() => {});
+  triggerMotionBurst(durationMs = 2500) {
+    const dur = Math.max(500, Math.min(8000, Number(durationMs) || 2500));
+    const until = Date.now() + dur;
+    if (until > this.motionBurstUntilMs) {
+      this.motionBurstUntilMs = until;
     }
-    this.frameTimer = setInterval(() => {
-      if (!this.isRunning()) {
+    return this.motionBurstUntilMs;
+  }
+
+  #nextFrameIntervalMs() {
+    if (Date.now() < this.motionBurstUntilMs) {
+      return Math.min(this.frameBaseIntervalMs, this.burstFrameIntervalMs);
+    }
+    return this.frameBaseIntervalMs;
+  }
+
+  #scheduleNextFrameTick() {
+    if (this.frameTimer) {
+      clearTimeout(this.frameTimer);
+      this.frameTimer = null;
+    }
+    if (!this.isRunning() || !this.socket?.isOpen()) return;
+    const delay = this.#nextFrameIntervalMs();
+    this.frameTimer = setTimeout(() => {
+      this.frameTimer = null;
+      if (!this.isRunning() || !this.socket?.isOpen()) {
         this.#stopFrameLoop();
         return;
       }
-      this.#captureAndStreamFrame(false).catch(() => {});
-    }, intervalMs);
+      this.#captureAndStreamFrame(false)
+        .catch(() => {})
+        .finally(() => {
+          if (this.isRunning() && this.socket?.isOpen()) {
+            this.#scheduleNextFrameTick();
+          }
+        });
+    }, delay);
     this.frameTimer.unref?.();
+  }
+
+  #startFrameLoop(fps, { skipInitial = false } = {}) {
+    this.#stopFrameLoop();
+    this.frameBaseIntervalMs = Math.max(1000, Math.round(1000 / Math.max(0.2, Math.min(1.0, fps))));
+    if (!skipInitial) {
+      this.#captureAndStreamFrame(true).catch(() => {});
+    }
+    this.#scheduleNextFrameTick();
   }
 
   #stopFrameLoop() {
     if (this.frameTimer) {
-      clearInterval(this.frameTimer);
+      clearTimeout(this.frameTimer);
       this.frameTimer = null;
     }
   }
@@ -670,6 +725,34 @@ export class LiveSessionManager {
       return consumeIfCancelled() ? null : { id: callId, name, response: resp, mutated: false };
     }
 
+    if (name === 'set_mode') {
+      const mode = normalizeInteractionMode(rawArgs.mode || 'action');
+      this.setInteractionMode(mode);
+      const resp = { ok: true, interactionMode: mode };
+      this.#emit({ event: 'tool_result', id: callId, name, ok: true, error: null, durationMs: Date.now() - started });
+      return consumeIfCancelled() ? null : { id: callId, name, response: resp, mutated: false };
+    }
+
+    // Strict Guidance Mode read-only boundary: block any mutating desktop/automation tool!
+    if (this.interactionMode === 'guidance' && !GUIDANCE_READONLY_TOOLS.has(name)) {
+      const resp = {
+        ok: false,
+        error: 'GUIDANCE_MODE_READ_ONLY',
+        interactionMode: 'guidance',
+        message:
+          `Blocked "${name}" because Guidance Mode (read-only coaching) is active. Highlight the next UI control visually with annotate_screen and coach the user instead, or call set_mode(mode="action") if the user explicitly asks you to take over.`,
+      };
+      this.#emit({
+        event: 'tool_result',
+        id: callId,
+        name,
+        ok: false,
+        error: 'GUIDANCE_MODE_READ_ONLY',
+        durationMs: Date.now() - started,
+      });
+      return consumeIfCancelled() ? null : { id: callId, name, response: resp, mutated: false };
+    }
+
     if (name === 'create_automation' || name === 'list_automations' || name === 'run_automation') {
       if (typeof this.invokeTool !== 'function') {
         const resp = { ok: false, error: 'NO_TOOL_EXECUTOR', message: 'Automation engine is not attached.' };
@@ -837,10 +920,14 @@ export class LiveSessionManager {
     // actually sees the updated canvas/window pixels instead of guessing before the frame arrives!
     // (windows_worker already performs a 30-45ms repaint settle inside each tool, so only 10ms needed here.)
     if (anyMutated) {
+      this.triggerMotionBurst(2500);
       await new Promise((r) => setTimeout(r, 10));
       if (this.isRunning()) {
         await this.#captureAndStreamFrame(true).catch(() => {});
       }
+    } else if (this.interactionMode === 'guidance' && results.some((r) => r.name === 'annotate_screen')) {
+      // In Guidance Mode, boost FPS briefly right after drawing highlights so Nova sees the user's click immediately!
+      this.triggerMotionBurst(3500);
     }
 
     if (!this.isRunning()) return;
@@ -917,6 +1004,12 @@ export class LiveSessionManager {
       try {
         this.setTalkbackMode(ev.mode || 'full', { fromOverlay: true });
       } catch {}
+      return;
+    }
+    if (ev?.event === 'mode_toggled') {
+      try {
+        this.setInteractionMode(ev.mode || 'action', { fromOverlay: true });
+      } catch {}
     }
   }
 
@@ -925,7 +1018,9 @@ export class LiveSessionManager {
       this.state = 'connected';
       if (!this.useSmartListener) {
         this.#startFrameLoop(this.config?.fps ?? 1.0);
-        this.backend?.overlayControl?.({ action: 'live_on', message: 'Live • Listening...' }).catch(() => {});
+        const startLbl = this.interactionMode === 'guidance' ? 'Live • Guidance Mode' : 'Live • Listening...';
+        this.backend?.overlayControl?.({ action: 'live_on', message: startLbl }).catch(() => {});
+        this.backend?.overlayControl?.({ action: 'mode', message: this.interactionMode }).catch(() => {});
         this.backend?.overlayControl?.({ action: 'talkback', message: this.talkbackMode }).catch(() => {});
       } else {
         // In Smart Listener modes, #processGatedUtterance sends the crisp first frame cleanly
@@ -962,7 +1057,9 @@ export class LiveSessionManager {
       return;
     }
     if (ev.event === 'transcript') {
-      if (ev.role === 'model' && ev.text) {
+      if (ev.role === 'user') {
+        this.triggerMotionBurst(2500);
+      } else if (ev.role === 'model' && ev.text) {
         this.gatekeeper?.recordHistory('ai', ev.text);
       }
       const prefix = ev.role === 'user' ? 'You: ' : 'AI: ';
@@ -1056,6 +1153,8 @@ export class LiveSessionManager {
       proactiveVideo: Boolean(cfg.proactiveVideo),
       talkbackMode: this.talkbackMode,
       language: this.language,
+      interactionMode: this.interactionMode,
+      customInstructions: this.customInstructions,
       onAudioOut: (pcm) => {
         if (this.socket !== sock) return;
         this.#playAudioOut(pcm);
@@ -1221,6 +1320,7 @@ export class LiveSessionManager {
 
     const sock = await this.#ensureLiveSocketConnected();
     if (!this.active || !sock?.isOpen()) return;
+    this.triggerMotionBurst(2500);
     await this.#captureAndStreamFrame(true, { drawCursor: isDeictic }).catch(() => {});
     if (!this.active || !sock?.isOpen()) return;
     if (!this.frameTimer) {
@@ -1279,6 +1379,11 @@ export class LiveSessionManager {
       const fps = Math.max(0.2, Math.min(1.0, Number.isFinite(rawFps) ? rawFps : 1.0));
       const enableAudio = opts.enableAudio !== false;
       const talkbackMode = normalizeTalkbackMode(opts.talkbackMode ?? this.talkbackMode ?? 'full');
+      const interactionMode = normalizeInteractionMode(opts.interactionMode ?? this.interactionMode ?? 'action');
+      const customInstructions =
+        opts.customInstructions !== undefined
+          ? String(opts.customInstructions || '').trim().slice(0, 4000)
+          : this.customInstructions;
       const listenMode = normalizeListenMode(opts.listenMode ?? this.env.COMPUTER_USE_LISTEN_MODE ?? 'always_on');
       const wakeWord =
         opts.wakeWord !== undefined && opts.wakeWord !== null
@@ -1291,6 +1396,9 @@ export class LiveSessionManager {
       this.lastError = null;
       this.muted = false;
       this.talkbackMode = talkbackMode;
+      this.interactionMode = interactionMode;
+      this.customInstructions = customInstructions;
+      this.motionBurstUntilMs = 0;
       this.listenMode = listenMode;
       this.useSmartListener = useSmartListener;
       this.wakeWord = wakeWord;
@@ -1318,6 +1426,7 @@ export class LiveSessionManager {
         enableAudio,
         proactiveVideo: Boolean(opts.proactiveVideo),
         talkbackMode,
+        interactionMode,
         listenMode,
         wakeWord,
         language,
@@ -1339,6 +1448,8 @@ export class LiveSessionManager {
         proactiveVideo: Boolean(opts.proactiveVideo),
         talkbackMode,
         language,
+        interactionMode,
+        customInstructions,
       });
       const toolCount = setupPreview.setup.tools[0].functionDeclarations.length;
 
@@ -1435,7 +1546,20 @@ export class LiveSessionManager {
         gatekeeperStatus = await this.gatekeeper.initialize();
         await assertNotAborted();
         this.vad = new VoiceActivitySegmenter({
+          speechProgressMs: 600,
           onUtterance: (utt) => this.#enqueueGatedUtterance(utt),
+          onSpeechProgress: () => {
+            if (!this.active || !this.gatekeeper) return;
+            if (this.socket?.isOpen()) {
+              this.triggerMotionBurst(2500);
+              return;
+            }
+            // Speculative pre-wake: if wake word is armed or user is inside active conversation latch,
+            // pre-warm the Gemini Live WebSocket while they finish speaking so wake latency drops toward 0ms!
+            if (this.gatekeeper.isWakeArmed() || this.gatekeeper.isInActiveLatch()) {
+              this.#ensureLiveSocketConnected().catch(() => {});
+            }
+          },
         });
       }
 
@@ -1453,6 +1577,7 @@ export class LiveSessionManager {
         toolCount,
         proactiveVideo: Boolean(opts.proactiveVideo),
         talkbackMode,
+        interactionMode,
         listenMode,
         wakeWord,
         language,
@@ -1473,6 +1598,7 @@ export class LiveSessionManager {
             ? `Live • Standby (Local ${this.gatekeeper?.ollamaModel || 'Ollama'})`
             : 'Live • Standby (Cloud Lite)';
         this.backend?.overlayControl?.({ action: 'live_on', message: standbyMsg }).catch(() => {});
+        this.backend?.overlayControl?.({ action: 'mode', message: this.interactionMode }).catch(() => {});
         this.backend?.overlayControl?.({ action: 'talkback', message: this.talkbackMode }).catch(() => {});
         this.#emit({ event: 'standby', message: `${standbyMsg} — side conversations ignored locally at $0 cloud cost.` });
 
@@ -1553,6 +1679,7 @@ export class LiveSessionManager {
       err.code = 'LIVE_NOT_RUNNING';
       throw err;
     }
+    this.triggerMotionBurst(2500);
     this.socket.sendText(str, { cursorHint });
     this.gatekeeper?.recordHistory('user', str, 'action');
     if (this.useSmartListener) {
@@ -1602,6 +1729,61 @@ export class LiveSessionManager {
           : 'Talkback: Full voice enabled.';
     this.#emit({ event: 'status', talkbackMode: normalized, message: label });
     return { ok: true, talkbackMode: normalized };
+  }
+
+  setInteractionMode(mode, { fromOverlay = false } = {}) {
+    const normalized = normalizeInteractionMode(mode);
+    this.interactionMode = normalized;
+    if (this.config) {
+      this.config.interactionMode = normalized;
+    }
+    this.socket?.setInteractionMode(normalized);
+    if (!fromOverlay) {
+      this.backend?.overlayControl?.({ action: 'mode', message: normalized }).catch(() => {});
+    }
+    const label =
+      normalized === 'guidance'
+        ? 'Guidance Mode active (read-only coaching with visual highlights).'
+        : 'Action Mode active (direct desktop control enabled).';
+    this.#emit({ event: 'status', interactionMode: normalized, message: label });
+    return { ok: true, interactionMode: normalized };
+  }
+
+  setCustomInstructions(text) {
+    const clean = String(text || '').trim().slice(0, 4000);
+    this.customInstructions = clean;
+    this.socket?.setCustomInstructions(clean);
+    this.#emit({
+      event: 'status',
+      message: clean ? `Custom instructions updated (${clean.length} chars).` : 'Custom instructions cleared.',
+    });
+    return { ok: true, customInstructions: clean };
+  }
+
+  async resetMemory() {
+    this.savedResumptionHandle = null;
+    this.recentEvents = [];
+    this.lastClick = null;
+    this.gatekeeper?.clearHistory();
+    const hadOpenSocket = Boolean(this.socket?.isOpen());
+    if (this.socket) {
+      const oldSock = this.socket;
+      this.socket = null;
+      oldSock.resumptionHandle = null;
+      try { oldSock.close(); } catch {}
+    }
+    this.socketConnectPromise = null;
+    this.#stopFrameLoop();
+
+    if (this.isRunning() && (!this.useSmartListener || hadOpenSocket)) {
+      if (this.useSmartListener) {
+        await this.#enterStandby();
+      } else {
+        await this.#ensureLiveSocketConnected();
+      }
+    }
+    this.#emit({ event: 'memory_reset', message: 'Live session memory cleared — fresh context active.' });
+    return { ok: true, reset: true };
   }
 
   async stop() {

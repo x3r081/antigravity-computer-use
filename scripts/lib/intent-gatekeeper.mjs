@@ -118,8 +118,10 @@ export class VoiceActivitySegmenter {
     silenceEndMs = 450,
     minSpeechMs = 200,
     maxSpeechMs = 16000,
+    speechProgressMs = 600,
     onUtterance = null,
     onSpeechState = null,
+    onSpeechProgress = null,
   } = {}) {
     this.chunkMs = chunkMs;
     this.minSpeechRms = minSpeechRms;
@@ -128,13 +130,16 @@ export class VoiceActivitySegmenter {
     this.silenceEndMs = silenceEndMs;
     this.minSpeechMs = minSpeechMs;
     this.maxSpeechMs = maxSpeechMs;
+    this.speechProgressMs = Math.max(200, Number(speechProgressMs) || 600);
     this.onUtterance = onUtterance;
     this.onSpeechState = onSpeechState;
+    this.onSpeechProgress = onSpeechProgress;
 
     this.noiseFloor = 120;
     this.preRoll = [];
     this.activeChunks = [];
     this.inSpeech = false;
+    this.progressFired = false;
     this.speechMs = 0;
     this.silenceMs = 0;
     this.peakRms = 0;
@@ -154,6 +159,7 @@ export class VoiceActivitySegmenter {
     if (!this.inSpeech) {
       if (isVoice) {
         this.inSpeech = true;
+        this.progressFired = false;
         this.speechMs = this.chunkMs;
         this.silenceMs = 0;
         this.peakRms = rms;
@@ -179,6 +185,10 @@ export class VoiceActivitySegmenter {
     if (isVoice) {
       this.speechMs += this.chunkMs;
       this.silenceMs = 0;
+      if (!this.progressFired && this.speechMs >= this.speechProgressMs) {
+        this.progressFired = true;
+        this.onSpeechProgress?.({ speechMs: this.speechMs, peakRms: Math.round(this.peakRms) });
+      }
     } else {
       this.silenceMs += this.chunkMs;
     }
@@ -197,6 +207,7 @@ export class VoiceActivitySegmenter {
 
   reset() {
     this.inSpeech = false;
+    this.progressFired = false;
     this.preRoll = [];
     this.activeChunks = [];
     this.speechMs = 0;
@@ -210,6 +221,7 @@ export class VoiceActivitySegmenter {
     const peakRms = this.peakRms;
     const noiseFloor = Math.round(this.noiseFloor);
     this.inSpeech = false;
+    this.progressFired = false;
     this.activeChunks = [];
     this.speechMs = 0;
     this.silenceMs = 0;
@@ -540,7 +552,7 @@ const GATEKEEPER_SYSTEM_PROMPT = [
   'RULES (English & Swedish):',
   '1. "action" (addressed_to_ai: true): ANY request asking the AI to help with or perform work on the computer or in a web app/ERP/browser — including:',
   '   - Business/web workflows: "help me create a sales order", "let\'s fill out this form", "create a new invoice", "look up customer X", "add a line item", "submit this order", "go to the dashboard", "open this link", "search for..."',
-  '   - Desktop controls: open/close/focus apps, click, type, edit text, change font/size/color, draw, calculate, resize windows, scroll, save, undo, switch talkback/mute, automate a workflow, point-and-speak ("click this", "open this arrow", "remember this as Main Menu"), or number badges ("show numbers", "click 12", "12").',
+  '   - Desktop controls: open/close/focus apps, click, type, edit text, change font/size/color, draw, calculate, resize windows, scroll, save, undo, switch talkback/mute/guidance mode, walk me through / show me where to click, automate a workflow, point-and-speak ("click this", "open this arrow", "remember this as Main Menu"), or number badges ("show numbers", "click 12", "12").',
   '   - Collaborative phrasing: "can you help me...", "help me...", "could you...", "please...", "let\'s...", "kan du hjälpa mig...", "skapa en order..."',
   '   - Short follow-ups during an active conversation ("undo", "bigger", "yes", "next", "click save", "18").',
   '2. "question" (addressed_to_ai: true): Direct questions aimed at the AI about the screen, a webpage/ERP record, math/calculations ("what is 9 times 8?"), an error, or a factual question.',
@@ -688,6 +700,12 @@ export class IntentGatekeeper {
 
   touchAiActivity(now = Date.now()) {
     this.lastAiActivityTs = now;
+  }
+
+  clearHistory() {
+    this.history = [];
+    this.lastAiActivityTs = 0;
+    this.forceListenUntilMs = 0;
   }
 
   recordHistory(role, text, decision = null, now = Date.now()) {

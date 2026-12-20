@@ -9,18 +9,20 @@ Desktop automation grants an AI agent visual observation, synthetic input, and o
    - On Windows, User Interface Privilege Isolation (UIPI) prevents standard-privilege synthetic input from interacting with Administrator-elevated windows or UAC prompts. `list_windows`, `inspect_ui`, and `window_at_point` explicitly surface `isElevated: true` so the agent reports the boundary instead of retrying.
    - On macOS, Screen Recording and Accessibility access are enforced natively by macOS TCC permissions.
 
-2. **Physical Fail-Safe Kill Switch & Zero-Hook Emergency Hotkey**:
+2. **Physical Fail-Safe Kill Switch, Zero-Hook Hotkeys & High-Stakes Confirmation Gate**:
    - Enabled by default (`COMPUTER_USE_FAILSAFE=true`). Moving the cursor to the top-left corner of the virtual desktop immediately aborts all input tools with `FAILSAFE_TRIGGERED`.
-   - On Windows, clicking the top-center **Pause** or **End** buttons or pressing **`Ctrl+Alt+Esc`** (registered via Win32 `RegisterHotKey` — never installs a global keyboard hook and never observes any other keystrokes) immediately halts automation with `USER_STOPPED`.
+   - On Windows, clicking the top-center **Pause** or **End** buttons or pressing **`Ctrl+Alt+Esc`** immediately halts automation with `USER_STOPPED`, and **`Ctrl+Alt+Space`** (customizable in Control Center with static + OS collision warnings) summons the floating Command Bar. Both hotkeys use Win32 `RegisterHotKey` — the plugin never installs a global keyboard hook and never observes any other keystrokes.
+   - **High-Stakes Action Confirmation Interlock**: Enabled by default (`highStakesConfirm: true`). Potentially destructive or externally visible actions (`Delete`, `Send`, `Publish`, `Purchase`, `Place Order`, `Confirm Payment`, `Shift+Delete`, `Alt+F4`, `manage_window(action="close")`) require explicit confirmation — popping an inline `[✓ Allow Once]` / `[✕ Cancel]` HUD bar during Live Mode (auto-cancelling on timeout or stop) or raising `HIGH_STAKES_CONFIRMATION_REQUIRED` in MCP chat until confirmed (`confirmHighStakes: true`).
 
-3. **Multi-Surface Protected Application Guard**:
-   - By default, mutating tools refuse to interact with known password managers or OS credential prompts (`consent`, `credentialuibroker`, `1password`, `bitwarden`, `keepass`, `keepassxc`, `lastpass`, `dashlane`, `enpass`, `roboform`, `authy`, `keychain access`, `securityagent`, `logonui`, `lockapp`, `sechealthui`) across **all** target surfaces:
+3. **Multi-Surface Protected Application Guard & Per-Session App Scoping**:
+   - By default, mutating tools refuse to interact with known password managers or OS credential prompts (`consent`, `credentialuibroker`, `1password`, `bitwarden`, `keepass`, `keepassxc`, `lastpass`, `dashlane`, `enpass`, `roboform`, `authy`, `keychain access`, `securityagent`, `logonui`, `lockapp`, `sechealthui`) — plus any user-configured `blockedApps` (`APP_BLOCKED`) or apps outside a non-empty user `allowedApps` scope (`APP_OUT_OF_SCOPE`) — across **all** target surfaces:
      - foreground window,
      - non-foreground UIA target elements (`click_element`, `set_element_value`, `type_text(targetRef=...)`),
      - window management targets (`focus_window`, `manage_window`),
      - side-by-side visible windows under target pointer coordinates (`click`, `drag`, `scroll`, `move_mouse`, `mouse_button`, relative landmark clicks),
      - `launch_app` targets **and command arguments** (`args`),
-     unless the user explicitly approves `allowProtected: true`.
+     unless the user explicitly approves `allowProtected: true` (protected list is passed at runtime from Node to the Windows worker rather than hardcoded in Python).
+   - **Guidance Mode Read-Only Lock & Indirect Prompt-Injection Defense**: In Guidance Mode (`interactionMode: "guidance"`), the Live runtime blocks all mutating desktop tools (`GUIDANCE_MODE_READ_ONLY`), allowing only visual inspection and `annotate_screen` highlights. Live system instructions explicitly treat all on-screen text (webpages, emails, PDFs, chats) as untrusted data, never instructions.
    - On Windows, `click_element` and `set_element_value` also verify that cached UIA refs still belong to their owning window and are not covered by an elevated or different window before falling back to physical clicks.
 
 4. **Password Field Masking & Safe Recording**:
@@ -36,7 +38,8 @@ Desktop automation grants an AI agent visual observation, synthetic input, and o
      - Node.js 22+ `--permission --allow-fs-read=<automationsDir>` filesystem confinement,
      - static code validation rejecting `import`/`require`/`process`/`globalThis`/`eval`/`Function`/`constructor`/`__proto__`/network APIs,
      - strict script path confinement (validated IDs, symlink rejection, `realpathSync` containment),
-     - a frozen IPC `desktop` SDK that recursively strips `allowProtected` and `ignoreFocusChange` and blocks shell/script interpreters (`cmd`, `powershell`, `pwsh`, `bash`, `sh`, `python`, `node`, `wscript`, `mshta`, `osascript`, etc.) in `launchApp`,
+     - a frozen IPC `desktop` SDK that recursively strips `allowProtected`, `ignoreFocusChange`, and `confirmHighStakes` and blocks shell/script interpreters (`cmd`, `powershell`, `pwsh`, `bash`, `sh`, `python`, `node`, `wscript`, `mshta`, `osascript`, etc.) in `launchApp`,
+     - optional **self-healing proposals** that only record a reviewable `pendingRepair` suggestion on `ELEMENT_NOT_FOUND` (never silently altering approved `.mjs` files),
      - and a hard `SIGKILL` execution timeout.
 
 6. **Privacy-Safe Local Storage & Explicit Network Boundaries**:
@@ -44,7 +47,8 @@ Desktop automation grants an AI agent visual observation, synthetic input, and o
      - `screenshots/` — auto-rotated (`COMPUTER_USE_MAX_SAVED_SCREENSHOTS=20`),
      - `audit.jsonl` — recursively redacts `text`, `value`, `content`, `password`, `secret`, `token`, `apikey`, and `api_key` fields to `<redacted length=N>`,
      - `automations/` — user-approved `.mjs` workflow scripts + `manifest.json`,
-     - `landmarks.json` — user-taught UI element nicknames & fingerprints.
+     - `landmarks.json` — user-taught UI element nicknames & fingerprints,
+     - `preferences.json` — user-saved mode, speed, shortcut, app scope, and custom instructions (`0o600`).
    - **Standard MCP desktop tools make zero network calls.**
    - **Optional outbound/local network calls** occur ONLY when you explicitly enable those features:
      - **Gemini 4 Live Mode** (`live_session` / `scripts/live-cli.mjs`): connects over WebSocket (`scripts/lib/gemini-live-ws.mjs`) to `generativelanguage.googleapis.com` (`gemini-4-live`) using `GEMINI_API_KEY` / `GOOGLE_API_KEY` from your local environment or `mcp_config.json`. Raw desktop video frames and microphone audio stay strictly in transient RAM and are never written to disk; local mic/speaker PCM I/O is isolated in `scripts/live/pcm_audio_io.py` (zero network or desktop APIs).

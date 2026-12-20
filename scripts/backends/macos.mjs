@@ -74,6 +74,13 @@ export class MacOSBackend {
       cursor,
       foregroundWindow: foreground,
       overlay: { enabled: false, visible: false, userStopped: this.userStopped, stopReason: this.stopReason },
+      capabilities: {
+        overlay: false,
+        visualVerification: false,
+        inspectPoint: true,
+        commandBar: false,
+        confirmHud: false,
+      },
       notes: 'Requires Screen Recording & Accessibility permissions in macOS System Settings.',
     };
   }
@@ -411,6 +418,52 @@ export class MacOSBackend {
       [String(maxElements), query, hwnd || ''],
     );
     return JSON.parse(raw);
+  }
+
+  async inspectPoint({ x = null, y = null } = {}) {
+    const cur = x !== null && x !== undefined && y !== null && y !== undefined
+      ? { x: Math.round(Number(x)), y: Math.round(Number(y)) }
+      : await this.getCursor();
+    const fg = await this.getForegroundWindow().catch(() => null);
+    let win = fg;
+    try {
+      const { windows } = await this.listWindows();
+      const under = windows.find((w) => {
+        const b = w?.bounds;
+        return b && b.width > 0 && b.height > 0 && cur.x >= b.x && cur.x < b.x + b.width && cur.y >= b.y && cur.y < b.y + b.height;
+      });
+      if (under) win = under;
+    } catch {}
+
+    let relativePos = null;
+    if (win?.bounds && win.bounds.width > 0 && win.bounds.height > 0) {
+      relativePos = {
+        rx: Number(((cur.x - win.bounds.x) / win.bounds.width).toFixed(4)),
+        ry: Number(((cur.y - win.bounds.y) / win.bounds.height).toFixed(4)),
+      };
+    }
+
+    let element = null;
+    try {
+      const ui = await this.inspectUi({ hwnd: win?.hwnd ?? null, maxElements: 120 });
+      const candidates = (ui.elements || []).filter((el) => {
+        const b = el?.bounds;
+        return b && b.width > 0 && b.height > 0 && cur.x >= b.x && cur.x <= b.x + b.width && cur.y >= b.y && cur.y <= b.y + b.height;
+      });
+      if (candidates.length > 0) {
+        // Pick the smallest (most specific) bounding box enclosing the cursor
+        candidates.sort((a, b) => a.bounds.width * a.bounds.height - b.bounds.width * b.bounds.height);
+        element = { ...candidates[0], ref: 'cursor_0' };
+      }
+    } catch {}
+
+    return {
+      ok: true,
+      cursor: cur,
+      window: win || null,
+      relativePos,
+      element,
+    };
   }
 
   async moveMouse({ x, y }) {

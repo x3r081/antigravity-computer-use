@@ -42,7 +42,8 @@ import {
   resolveSpatialOrIconTarget,
 } from './lib/coordinates.mjs';
 import { LandmarkStore } from './lib/landmarks.mjs';
-import { SafetyManager } from './lib/safety.mjs';
+import { PreferencesStore, validateShortcut } from './lib/preferences.mjs';
+import { SafetyError, SafetyManager } from './lib/safety.mjs';
 import { LiveSessionManager } from './lib/live-manager.mjs';
 import { detectOllamaStatus } from './lib/intent-gatekeeper.mjs';
 import { AutomationManager } from './lib/automations.mjs';
@@ -108,11 +109,26 @@ export function createComputerUseServer(options = {}) {
   const backend = options.backend || createBackend(options);
   const captures = new CaptureRegistry(16);
   const elements = new ElementRegistry();
+  const resolvedDataDir = options.dataDir || safety.dataDir || process.env.PLUGIN_DATA || null;
+  const preferences =
+    options.preferences ||
+    new PreferencesStore({
+      dataDir: resolvedDataDir,
+    });
+  const initialPrefs = preferences.get();
+  safety.applyPreferences(initialPrefs);
+
   const landmarks =
     options.landmarks ||
     new LandmarkStore({
-      dataDir: options.dataDir || safety.dataDir || process.env.PLUGIN_DATA || null,
+      dataDir: resolvedDataDir,
     });
+  let summonHotkeyStatus = {
+    label: initialPrefs.summonHotkey,
+    registered: false,
+    conflict: false,
+    error: null,
+  };
   let activeNumberBadges = {
     items: [],
     byNumber: new Map(),
@@ -139,13 +155,21 @@ export function createComputerUseServer(options = {}) {
       },
       onEvent: options.onLiveEvent || null,
     });
+  if (typeof liveManager.setInteractionMode === 'function') {
+    liveManager.interactionMode = initialPrefs.interactionMode;
+  }
+  if (typeof liveManager.setCustomInstructions === 'function') {
+    liveManager.customInstructions = initialPrefs.customInstructions;
+  }
 
   const automations =
     options.automations ||
     new AutomationManager({
-      dataDir: options.dataDir || safety.dataDir || process.env.PLUGIN_DATA || null,
+      dataDir: resolvedDataDir,
       env: process.env,
       backend,
+      landmarks,
+      selfHeal: initialPrefs.selfHealAutomations !== false,
       invokeTool: async (name, args) => {
         const t = toolByName.get(name);
         if (!t) {
@@ -155,6 +179,80 @@ export function createComputerUseServer(options = {}) {
       },
       onEvent: options.onAutomationEvent || null,
     });
+
+  function syncBackendRuntimeConfig() {
+    const p = preferences.get();
+    const hk = validateShortcut(p.summonHotkey);
+    const cfg = {
+      protectedApps: [...(safety.protectedApps || []), ...(safety.blockedApps || [])],
+      interactionMode: p.interactionMode,
+      actionSpeed: p.actionSpeed,
+      ...(hk.ok ? { summonHotkey: { label: hk.normalized, fsModifiers: hk.fsModifiers, vk: hk.vk } } : {}),
+    };
+    if (typeof backend.configure === 'function') {
+      backend.configure(cfg).catch(() => {});
+    }
+  }
+  syncBackendRuntimeConfig();
+
+  const unsubServerOverlay =
+    typeof backend.onOverlayEvent === 'function'
+      ? backend.onOverlayEvent((ev) => {
+          if (!ev || typeof ev !== 'object') return;
+          if (ev.event === 'hotkey_status') {
+            summonHotkeyStatus = {
+              label: String(ev.label || preferences.get().summonHotkey),
+              registered: Boolean(ev.registered),
+              conflict: Boolean(ev.conflict),
+              error: ev.error || null,
+            };
+            return;
+          }
+          if (ev.event === 'mode_toggled') {
+            const nextMode = ev.mode === 'guidance' ? 'guidance' : 'action';
+            preferences.update({ interactionMode: nextMode });
+            liveManager.setInteractionMode?.(nextMode, { fromOverlay: true });
+            return;
+          }
+          if (ev.event === 'speed_changed') {
+            const upd = preferences.update({ actionSpeed: ev.speed });
+            safety.applyPreferences(upd);
+            return;
+          }
+          if (ev.event === 'toggle_live') {
+            if (ev.enable) {
+              if (!liveManager.isRunning()) {
+                const p = preferences.get();
+                liveManager
+                  .start({
+                    interactionMode: p.interactionMode,
+                    customInstructions: p.customInstructions,
+                  })
+                  .catch(() => {});
+              }
+            } else if (liveManager.isRunning()) {
+              liveManager.stop().catch(() => {});
+            }
+            return;
+          }
+          if (ev.event === 'command_submit' && ev.text) {
+            const cmdText = String(ev.text).trim();
+            if (!cmdText) return;
+            if (liveManager.isRunning()) {
+              liveManager.sendText(cmdText).catch(() => {});
+            } else {
+              const p = preferences.get();
+              liveManager
+                .start({
+                  interactionMode: p.interactionMode,
+                  customInstructions: p.customInstructions,
+                  initialPrompt: cmdText,
+                })
+                .catch(() => {});
+            }
+          }
+        })
+      : null;
 
   // Start in-session trigger watcher automatically whenever approved+enabled triggers exist
   // (skipped when launched inside standalone automation-watcher.mjs or when a standalone watcher already holds the lock)
@@ -442,8 +540,12 @@ export function createComputerUseServer(options = {}) {
         allowProtected: Boolean(args?.allowProtected),
       });
 
-      if (safety.actionDelayMs > 0) {
-        await sleep(safety.actionDelayMs);
+      const effDelay =
+        typeof safety.getEffectiveActionDelayMs === 'function'
+          ? safety.getEffectiveActionDelayMs()
+          : safety.actionDelayMs;
+      if (effDelay > 0) {
+        await sleep(effDelay);
       }
 
       const result = await fn({
@@ -506,7 +608,40 @@ export function createComputerUseServer(options = {}) {
   }
 
   function needsProtectedTargetCheck(args) {
-    return !args?.allowProtected && safety.protectedApps.length > 0;
+    return (
+      !args?.allowProtected &&
+      (safety.protectedApps.length > 0 ||
+        (Array.isArray(safety.blockedApps) && safety.blockedApps.length > 0) ||
+        (Array.isArray(safety.allowedApps) && safety.allowedApps.length > 0))
+    );
+  }
+
+  async function assertHighStakesConfirmed({ tool, args, element = null }) {
+    if (args?.confirmHighStakes === true) return;
+    if (typeof safety.detectHighStakesAction !== 'function') return;
+    const hit = safety.detectHighStakesAction({ tool, args, element });
+    if (!hit) return;
+
+    if (liveManager.isRunning() && typeof backend.confirmAction === 'function') {
+      const res = await backend.confirmAction({
+        id: `hs-${Date.now()}`,
+        summary: hit.summary,
+        reason: hit.reason,
+        timeoutMs: 15000,
+      });
+      if (res?.approved === true) return;
+      throw new SafetyError(
+        'HIGH_STAKES_CANCELLED',
+        `HIGH_STAKES_CANCELLED: High-stakes action "${hit.summary}" was not approved (${res?.reason || 'USER_CANCELLED'}).`,
+        { summary: hit.summary, reason: res?.reason || 'USER_CANCELLED' },
+      );
+    }
+
+    throw new SafetyError(
+      'HIGH_STAKES_CONFIRMATION_REQUIRED',
+      `HIGH_STAKES_CONFIRMATION_REQUIRED: "${hit.summary}" looks destructive or externally visible (${hit.reason}). Ask the user for explicit confirmation, then retry with confirmHighStakes: true.`,
+      { summary: hit.summary, reason: hit.reason },
+    );
   }
 
   function getCaptureWindowGuard(args) {
@@ -1005,6 +1140,11 @@ export function createComputerUseServer(options = {}) {
             default: 60,
           },
           allowProtected: { type: 'boolean', default: false },
+          confirmHighStakes: {
+            type: 'boolean',
+            default: false,
+            description: 'Set true ONLY after explicit user confirmation for destructive or externally visible actions (Delete, Send, Publish, Purchase).',
+          },
           ...OBSERVE_AFTER_PROPS,
         },
         required: ['ref'],
@@ -1020,6 +1160,9 @@ export function createComputerUseServer(options = {}) {
                 `Unknown element ref "${args.ref}". Run inspect_ui or screenshot(annotate="ui") first to refresh refs.`,
               );
             }
+            await assertHighStakesConfirmed({ tool: 'click_element', args, element: el });
+            await assertHighStakesConfirmed({ tool: 'click_by_name', args, element: el });
+
             const method = args.method ?? 'auto';
             const button = args.button ?? 'left';
             const clicks = args.clicks ?? 1;
@@ -1113,6 +1256,11 @@ export function createComputerUseServer(options = {}) {
             default: 0,
           },
           allowProtected: { type: 'boolean', default: false },
+          confirmHighStakes: {
+            type: 'boolean',
+            default: false,
+            description: 'Set true ONLY after explicit user confirmation for destructive or externally visible actions (Delete, Send, Publish, Purchase).',
+          },
           ...OBSERVE_AFTER_PROPS,
         },
         required: ['name'],
@@ -1157,6 +1305,11 @@ export function createComputerUseServer(options = {}) {
                   await backend.focusWindow({ hwnd: ui.windowHandle }).catch(() => {});
                   await sleep(20);
                 }
+                await assertHighStakesConfirmed({
+                  tool: 'click_by_name',
+                  args,
+                  element: { name: savedLm.nickname },
+                });
                 const ptRes = await backend.click({
                   x: resolvedLm.clickPoint.x,
                   y: resolvedLm.clickPoint.y,
@@ -1348,6 +1501,8 @@ export function createComputerUseServer(options = {}) {
                 },
               };
             }
+
+            await assertHighStakesConfirmed({ tool: 'click_by_name', args, element: el });
 
             const method = args.method ?? 'auto';
             const clicks = args.clicks ?? 1;
@@ -1588,12 +1743,18 @@ export function createComputerUseServer(options = {}) {
             default: 50,
           },
           allowProtected: { type: 'boolean', default: false },
+          confirmHighStakes: {
+            type: 'boolean',
+            default: false,
+            description: 'Set true ONLY after explicit user confirmation for destructive hotkeys (e.g. Shift+Delete, Alt+F4, Ctrl+Shift+Delete).',
+          },
           ...OBSERVE_AFTER_PROPS,
         },
         required: ['keys'],
       },
       handler: (args) =>
         runGuardedInput('press_keys', args, async () => {
+          await assertHighStakesConfirmed({ tool: 'press_keys', args });
           return backend.pressKeys({
             keys: args.keys,
             repeat: args.repeat ?? 1,
@@ -1638,6 +1799,11 @@ export function createComputerUseServer(options = {}) {
             type: 'boolean',
             default: false,
             description: 'Set true ONLY after explicit user confirmation to interact with a protected app.',
+          },
+          confirmHighStakes: {
+            type: 'boolean',
+            default: false,
+            description: 'Set true ONLY after explicit user confirmation for destructive or externally visible batch steps.',
           },
           ...OBSERVE_AFTER_PROPS,
         },
@@ -1700,6 +1866,7 @@ export function createComputerUseServer(options = {}) {
             observeAfter: 'none',
             ...(stepParams.settleMs === undefined ? { settleMs: stepDelay } : {}),
             ...(stepParams.allowProtected === undefined && args?.allowProtected ? { allowProtected: true } : {}),
+            ...(stepParams.confirmHighStakes === undefined && args?.confirmHighStakes ? { confirmHighStakes: true } : {}),
           };
 
           try {
@@ -1940,6 +2107,11 @@ export function createComputerUseServer(options = {}) {
           width: { type: 'integer', minimum: 50, description: 'New width in pixels (for move_resize).' },
           height: { type: 'integer', minimum: 50, description: 'New height in pixels (for move_resize).' },
           allowProtected: { type: 'boolean', default: false },
+          confirmHighStakes: {
+            type: 'boolean',
+            default: false,
+            description: 'Set true ONLY after explicit user confirmation when action="close".',
+          },
         },
         required: ['action'],
       },
@@ -1948,6 +2120,7 @@ export function createComputerUseServer(options = {}) {
           'manage_window',
           args,
           async () => {
+            await assertHighStakesConfirmed({ tool: 'manage_window', args });
             return backend.manageWindow({
               hwnd: args.hwnd ?? null,
               action: args.action,
@@ -2434,9 +2607,9 @@ export function createComputerUseServer(options = {}) {
         properties: {
           action: {
             type: 'string',
-            enum: ['status', 'show', 'hide', 'stop', 'resume', 'end'],
+            enum: ['status', 'show', 'hide', 'stop', 'resume', 'end', 'summon'],
             default: 'status',
-            description: '"status" reads current overlay & Stop state; "show"/"hide" toggles visibility; "stop" pauses automation while keeping the Resume bar visible; "resume" clears manual stop ONLY when explicitly requested by the user; "end" stops completely (halts automation, ends any active Live session, and dismisses the overlay).',
+            description: '"status" reads current overlay & Stop state; "show"/"hide" toggles visibility; "stop" pauses automation while keeping the Resume bar visible; "resume" clears manual stop ONLY when explicitly requested by the user; "end" stops completely (halts automation, ends any active Live session, and dismisses the overlay); "summon" toggles the floating desktop Command Bar.',
           },
           message: {
             type: 'string',
@@ -2753,6 +2926,11 @@ export function createComputerUseServer(options = {}) {
           method: { type: 'string', enum: ['auto', 'click', 'invoke'], default: 'auto' },
           rememberAs: { type: 'string', description: 'Optional nickname to save this control permanently as a UI Landmark.' },
           allowProtected: { type: 'boolean', default: false },
+          confirmHighStakes: {
+            type: 'boolean',
+            default: false,
+            description: 'Set true ONLY after explicit user confirmation for destructive or externally visible badge targets.',
+          },
           ...OBSERVE_AFTER_PROPS,
         },
         required: ['number'],
@@ -2805,6 +2983,7 @@ export function createComputerUseServer(options = {}) {
                 pressEnter: args.pressEnter !== false,
               });
             } else {
+              await assertHighStakesConfirmed({ tool: 'click_number_badge', args, element: el });
               res = await backend.clickElement({
                 element: el,
                 method: args.method ?? 'auto',
@@ -2975,9 +3154,9 @@ export function createComputerUseServer(options = {}) {
         properties: {
           action: {
             type: 'string',
-            enum: ['status', 'start', 'stop', 'send_text', 'mute', 'unmute', 'set_talkback', 'dry_run'],
+            enum: ['status', 'start', 'stop', 'send_text', 'mute', 'unmute', 'set_talkback', 'set_mode', 'reset_memory', 'dry_run'],
             default: 'status',
-            description: '"status" shows session state & recent transcripts; "start" launches real-time voice+video mode; "send_text" sends a text instruction into the live session; "mute"/"unmute" toggles mic; "set_talkback" switches spoken voice replies live ("full", "questions_only", or "off"); "stop" closes the session; "dry_run" validates local audio/video/SDK readiness without connecting.',
+            description: '"status" shows session state & recent transcripts; "start" launches real-time voice+video mode; "send_text" sends a text instruction into the live session; "mute"/"unmute" toggles mic; "set_talkback" switches spoken voice replies live; "set_mode" switches between "action" and read-only "guidance" coaching mode; "reset_memory" wipes current Live session memory/context; "stop" closes the session; "dry_run" validates local readiness.',
           },
           model: {
             type: 'string',
@@ -3034,6 +3213,11 @@ export function createComputerUseServer(options = {}) {
             default: 'full',
             description: 'Spoken voice reply mode: "full" speaks normally, "questions_only" executes actions silently and speaks only when answering questions or errors, "off" mutes all spoken talkback.',
           },
+          interactionMode: {
+            type: 'string',
+            enum: ['action', 'guidance'],
+            description: '"action" lets Nova operate mouse/keyboard/UIA directly; "guidance" locks mutating tools and coaches you step-by-step using on-screen arrows and highlight boxes.',
+          },
           listenMode: {
             type: 'string',
             enum: ['smart_local', 'smart_cloud_lite', 'always_on'],
@@ -3075,12 +3259,15 @@ export function createComputerUseServer(options = {}) {
             return textResult(liveManager.getStatus());
           }
           if (act === 'start' || act === 'dry_run') {
+            const curPrefs = preferences.get();
             const res = await liveManager.start({
               model: args.model,
               voice: args.voice,
               thinkingLevel: args.thinkingLevel,
               proactiveVideo: Boolean(args.proactiveVideo),
               talkbackMode: args.talkbackMode,
+              interactionMode: args.interactionMode ?? curPrefs.interactionMode,
+              customInstructions: curPrefs.customInstructions,
               listenMode: args.listenMode,
               ollamaModel: args.ollamaModel,
               whisperModel: args.whisperModel,
@@ -3108,6 +3295,14 @@ export function createComputerUseServer(options = {}) {
           }
           if (act === 'set_talkback') {
             return textResult(liveManager.setTalkbackMode(args.talkbackMode || 'full'));
+          }
+          if (act === 'set_mode') {
+            const nextMode = args.interactionMode === 'guidance' ? 'guidance' : 'action';
+            preferences.update({ interactionMode: nextMode });
+            return textResult(liveManager.setInteractionMode(nextMode));
+          }
+          if (act === 'reset_memory') {
+            return textResult(await liveManager.resetMemory());
           }
           throw new Error(`Unsupported live_session action: ${act}`);
         }),
@@ -3285,6 +3480,13 @@ export function createComputerUseServer(options = {}) {
               'mute',
               'unmute',
               'set_talkback',
+              'set_mode',
+              'set_action_speed',
+              'set_summon_hotkey',
+              'set_custom_instructions',
+              'reset_live_memory',
+              'set_safety_prefs',
+              'summon_command_bar',
               'send_text',
               'pause',
               'resume',
@@ -3299,6 +3501,8 @@ export function createComputerUseServer(options = {}) {
               'auto_disable',
               'auto_run',
               'auto_delete',
+              'auto_apply_repair',
+              'auto_dismiss_repair',
               'auto_record_start',
               'auto_record_stop',
               'auto_watcher_start',
@@ -3316,6 +3520,14 @@ export function createComputerUseServer(options = {}) {
           enableAudio: { type: 'boolean' },
           proactiveVideo: { type: 'boolean' },
           talkbackMode: { type: 'string', enum: ['full', 'questions_only', 'off'] },
+          interactionMode: { type: 'string', enum: ['action', 'guidance'] },
+          actionSpeed: { type: 'string', enum: ['fast', 'balanced', 'deliberate'] },
+          summonHotkey: { type: 'string' },
+          customInstructions: { type: 'string' },
+          highStakesConfirm: { type: 'boolean' },
+          allowedApps: { type: 'array', items: { type: 'string' } },
+          blockedApps: { type: 'array', items: { type: 'string' } },
+          selfHealAutomations: { type: 'boolean' },
           listenMode: { type: 'string', enum: ['smart_local', 'smart_cloud_lite', 'always_on'] },
           ollamaModel: { type: 'string' },
           whisperModel: { type: 'string' },
@@ -3341,6 +3553,7 @@ export function createComputerUseServer(options = {}) {
             if (typeof backend.overlayControl === 'function') {
               await backend.overlayControl({ action: 'resume', message: 'Starting Live…' }).catch(() => {});
             }
+            const curPrefs = preferences.get();
             const startedRes = await liveManager.start({
               voice: args.voice,
               thinkingLevel: args.thinkingLevel || 'minimal',
@@ -3349,6 +3562,8 @@ export function createComputerUseServer(options = {}) {
               enableAudio: args.enableAudio !== false,
               proactiveVideo: Boolean(args.proactiveVideo),
               talkbackMode: args.talkbackMode,
+              interactionMode: args.interactionMode ?? curPrefs.interactionMode,
+              customInstructions: curPrefs.customInstructions,
               listenMode: args.listenMode || 'always_on',
               ollamaModel: args.ollamaModel,
               whisperModel: args.whisperModel,
@@ -3371,6 +3586,79 @@ export function createComputerUseServer(options = {}) {
                 : res.talkbackMode === 'questions_only'
                   ? 'Talkback set to Questions Only — silent on actions, speaks answers.'
                   : 'Talkback set to Full Voice.';
+          } else if (act === 'set_mode') {
+            const nextMode = args.interactionMode === 'guidance' ? 'guidance' : 'action';
+            preferences.update({ interactionMode: nextMode });
+            liveManager.setInteractionMode(nextMode);
+            syncBackendRuntimeConfig();
+            notice =
+              nextMode === 'guidance'
+                ? 'Guidance Mode active — Nova highlights controls with arrows/boxes without clicking.'
+                : 'Action Mode active — Nova can operate your desktop directly.';
+          } else if (act === 'set_action_speed') {
+            const upd = preferences.update({ actionSpeed: args.actionSpeed || 'balanced' });
+            safety.applyPreferences(upd);
+            syncBackendRuntimeConfig();
+            notice = `Action speed set to ${upd.actionSpeed} (${safety.getEffectiveActionDelayMs()}ms pacing).`;
+          } else if (act === 'set_summon_hotkey') {
+            const check = validateShortcut(args.summonHotkey);
+            if (!check.ok) {
+              notice = `Invalid shortcut: ${check.errors.join(' ')}`;
+              noticeKind = 'warn';
+            } else {
+              preferences.update({ summonHotkey: check.normalized });
+              summonHotkeyStatus = {
+                label: check.normalized,
+                registered: false,
+                conflict: false,
+                error: null,
+              };
+              if (typeof backend.setSummonHotkey === 'function') {
+                await backend
+                  .setSummonHotkey({
+                    label: check.normalized,
+                    fsModifiers: check.fsModifiers,
+                    vk: check.vk,
+                  })
+                  .catch(() => {});
+                await sleep(140);
+              }
+              if (summonHotkeyStatus.conflict) {
+                notice = `Saved "${check.normalized}", but Windows reported it is already registered by another app (${summonHotkeyStatus.error || 'HOTKEY_IN_USE'}). Pick another shortcut to avoid collisions.`;
+                noticeKind = 'warn';
+              } else if (check.warnings.length > 0) {
+                const warnText = check.warnings.map((w) => (typeof w === 'string' ? w : w?.message || '')).filter(Boolean).join(' ');
+                notice = `Shortcut set to "${check.normalized}". Warning: ${warnText}`;
+                noticeKind = 'warn';
+              } else {
+                notice = `Desktop Command Bar shortcut updated to "${check.normalized}".`;
+              }
+            }
+          } else if (act === 'set_custom_instructions') {
+            const upd = preferences.update({ customInstructions: args.customInstructions ?? '' });
+            liveManager.setCustomInstructions(upd.customInstructions);
+            notice = upd.customInstructions
+              ? `Saved custom instructions (${upd.customInstructions.length} chars).`
+              : 'Cleared custom instructions.';
+          } else if (act === 'reset_live_memory') {
+            await liveManager.resetMemory();
+            notice = 'Live session memory cleared — Nova now starts from a fresh context.';
+          } else if (act === 'set_safety_prefs') {
+            const patch = {};
+            if (args.highStakesConfirm !== undefined) patch.highStakesConfirm = Boolean(args.highStakesConfirm);
+            if (args.allowedApps !== undefined) patch.allowedApps = args.allowedApps;
+            if (args.blockedApps !== undefined) patch.blockedApps = args.blockedApps;
+            if (args.selfHealAutomations !== undefined) patch.selfHealAutomations = Boolean(args.selfHealAutomations);
+            const upd = preferences.update(patch);
+            safety.applyPreferences(upd);
+            automations.setSelfHealEnabled?.(upd.selfHealAutomations);
+            syncBackendRuntimeConfig();
+            notice = 'Updated safety guardrails & app scope preferences.';
+          } else if (act === 'summon_command_bar') {
+            if (typeof backend.overlayControl === 'function') {
+              await backend.overlayControl({ action: 'summon', message: 'open' }).catch(() => {});
+            }
+            notice = 'Opened floating desktop Command Bar.';
           } else if (act === 'send_text') {
             if (!args.text) throw new Error('Enter a message to send to the Live session.');
             await liveManager.sendText(args.text);
@@ -3453,6 +3741,12 @@ export function createComputerUseServer(options = {}) {
           } else if (act === 'auto_delete') {
             const del = automations.remove(args.automationId);
             notice = `Deleted automation "${del.name}".`;
+          } else if (act === 'auto_apply_repair') {
+            const repaired = automations.applyRepair(args.automationId, { trustedUserEdit: true });
+            notice = `Applied self-healing fix to "${repaired.name}"!`;
+          } else if (act === 'auto_dismiss_repair') {
+            const dismissed = automations.dismissRepair(args.automationId);
+            notice = `Dismissed suggested repair for "${dismissed.name}".`;
           } else if (act === 'auto_record_start') {
             const recSt = await automations.startRecording();
             notice = recSt?.warning || 'Recording your desktop clicks — perform your workflow, then click Stop & Draft.';
@@ -3536,10 +3830,21 @@ export function createComputerUseServer(options = {}) {
       } catch {}
     }
     const safetyCfg = typeof safety.getConfig === 'function' ? safety.getConfig() : {};
+    const curPrefs = preferences.get();
+    const shortcutValidation = validateShortcut(curPrefs.summonHotkey);
+    const activeHotkeyStatus = overlay?.summonHotkeyStatus || summonHotkeyStatus;
     return {
       ok: true,
       live,
       ollama,
+      preferences: curPrefs,
+      shortcutValidation: {
+        ok: shortcutValidation.ok,
+        normalized: shortcutValidation.normalized,
+        warnings: shortcutValidation.warnings,
+        errors: shortcutValidation.errors,
+      },
+      hotkeyStatus: activeHotkeyStatus,
       automations: {
         ...automations.getStatus(),
         backgroundWatcher: getBackgroundWatcherStatus(),
@@ -3554,6 +3859,7 @@ export function createComputerUseServer(options = {}) {
             displayCount: desktopStatus.displayCount,
             virtualBounds: desktopStatus.virtualBounds,
             foregroundWindow: desktopStatus.foregroundWindow,
+            capabilities: desktopStatus.capabilities || null,
           }
         : { platform: process.platform },
       safety: {
@@ -3561,6 +3867,11 @@ export function createComputerUseServer(options = {}) {
         failsafe: safetyCfg.failsafe !== false,
         protectedAppsCount: Array.isArray(safetyCfg.protectedApps) ? safetyCfg.protectedApps.length : 0,
         maxActionsPerSec: safetyCfg.maxActionsPerSec ?? 20,
+        actionSpeed: safetyCfg.actionSpeed || curPrefs.actionSpeed,
+        effectiveActionDelayMs: safetyCfg.effectiveActionDelayMs ?? 0,
+        highStakesConfirm: safetyCfg.highStakesConfirm !== false,
+        allowedApps: safetyCfg.allowedApps || [],
+        blockedApps: safetyCfg.blockedApps || [],
       },
       ...extra,
     };
@@ -3584,18 +3895,19 @@ export function createComputerUseServer(options = {}) {
 
   const server = new McpStdioServer({
     name: 'computer-use-desktop',
-    version: '2.2.0',
+    version: '2.3.0',
     instructions: SERVER_INSTRUCTIONS,
     tools,
     resources,
     onClose: async () => {
+      unsubServerOverlay?.();
       await automations.close().catch(() => {});
       await liveManager.close().catch(() => {});
       await backend.close();
     },
   });
 
-  return { server, backend, safety, captures, elements, liveManager, automations };
+  return { server, backend, safety, captures, elements, liveManager, automations, preferences, landmarks };
 }
 
 // Run directly when executed as the MCP stdio server entrypoint.

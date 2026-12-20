@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "computer-use",
   "displayName": "Computer Use",
-  "version": "2.2.0",
-  "description": "DPI-aware desktop vision, UI Automation targeting, Point & Speak, Number Badges, Gemini 4 Live voice + video, and sandboxed workflow automations.",
+  "version": "2.3.0",
+  "description": "DPI-aware desktop vision, UI Automation, Guidance Mode, floating Command Bar, Point & Speak, Gemini 4 Live voice + video, and self-healing automations.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Take a UI-annotated screenshot of my active window and list its interactive controls",

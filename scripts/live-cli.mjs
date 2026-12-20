@@ -33,6 +33,7 @@ function parseArgs(argv) {
     viewScope: 'auto',
     showGrid: true,
     talkbackMode: process.env.COMPUTER_USE_TALKBACK_MODE || 'full',
+    interactionMode: process.env.COMPUTER_USE_INTERACTION_MODE || 'action',
     listenMode: process.env.COMPUTER_USE_LISTEN_MODE || 'always_on',
     ollamaModel: process.env.COMPUTER_USE_OLLAMA_MODEL || '',
     whisperModel: process.env.COMPUTER_USE_WHISPER_MODEL || 'base',
@@ -53,6 +54,7 @@ function parseArgs(argv) {
     else if (a === '--thinking' && hasNext) opts.thinkingLevel = argv[++i];
     else if (a === '--view' && hasNext) opts.viewScope = argv[++i];
     else if (a === '--talkback' && hasNext) opts.talkbackMode = argv[++i];
+    else if (a === '--mode' && hasNext) opts.interactionMode = argv[++i];
     else if (a === '--listen' && hasNext) opts.listenMode = argv[++i];
     else if (a === '--ollama-model' && hasNext) opts.ollamaModel = argv[++i];
     else if (a === '--whisper-model' && hasNext) opts.whisperModel = argv[++i];
@@ -96,7 +98,7 @@ async function main() {
         console.log(`[Result] ${ev.name} -> ${ev.ok ? 'OK' : `BLOCKED/${ev.error}`} (${ev.durationMs}ms)`);
       } else if (ev.event === 'connected') {
         console.log(
-          `[LIVE] Connected to ${ev.model} (${ev.resumed ? 'resumed' : 'new session'}). Speak naturally or type commands (/mute, /unmute, /talkback full|questions_only|off, /quit).`,
+          `[LIVE] Connected to ${ev.model} (${ev.resumed ? 'resumed' : 'new session'}). Speak naturally or type commands (/mode action|guidance, /reset, /mute, /unmute, /talkback full|questions_only|off, /quit).`,
         );
       } else if (ev.event === 'wake_armed') {
         console.log(`[WAKE] ⚡ ${ev.message}`);
@@ -150,6 +152,11 @@ async function main() {
       } else if (txt.startsWith('/talkback')) {
         const mode = txt.split(/\s+/)[1] || 'full';
         liveManager.setTalkbackMode(mode);
+      } else if (txt.startsWith('/mode')) {
+        const mode = txt.split(/\s+/)[1] || 'action';
+        liveManager.setInteractionMode(mode);
+      } else if (txt === '/reset') {
+        Promise.resolve(liveManager.resetMemory()).catch((e) => console.error(`[ERROR] ${redactKey(e?.message || e)}`));
       } else {
         Promise.resolve(liveManager.sendText(txt)).catch((e) => console.error(`[ERROR] ${redactKey(e?.message || e)}`));
       }

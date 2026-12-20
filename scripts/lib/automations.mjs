@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { findBestUiElement, resolveSpatialOrIconTarget } from './coordinates.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RUNNER_SCRIPT_PATH = path.resolve(__dirname, 'automation-runner.mjs');
@@ -82,7 +83,7 @@ function stripSecurityBypassFlags(args) {
   if (!args || typeof args !== 'object') return args;
   const out = {};
   for (const [k, v] of Object.entries(args)) {
-    if (k === 'allowProtected' || k === 'ignoreFocusChange') continue;
+    if (k === 'allowProtected' || k === 'ignoreFocusChange' || k === 'confirmHighStakes') continue;
     out[k] = v && typeof v === 'object' ? stripSecurityBypassFlags(v) : v;
   }
   return out;
@@ -535,6 +536,169 @@ export function validateGeneratedCode(code) {
   return src;
 }
 
+const REPAIR_SYNONYMS = {
+  create: ['new', 'add', 'compose', 'skapa', 'ny'],
+  new: ['create', 'add', 'compose', 'ny', 'skapa'],
+  save: ['apply', 'submit', 'ok', 'done', 'spara'],
+  submit: ['send', 'save', 'confirm', 'apply', 'skicka'],
+  send: ['submit', 'post', 'deliver', 'skicka'],
+  delete: ['remove', 'trash', 'discard', 'erase', 'ta bort', 'radera'],
+  remove: ['delete', 'discard', 'clear', 'ta bort'],
+  settings: ['preferences', 'options', 'configure', 'inställningar'],
+  preferences: ['settings', 'options', 'inställningar'],
+  search: ['find', 'filter', 'lookup', 'sök'],
+  find: ['search', 'filter', 'sök'],
+  close: ['dismiss', 'cancel', 'exit', 'stäng'],
+  next: ['continue', 'forward', 'proceed', 'nästa'],
+  confirm: ['ok', 'approve', 'accept', 'yes', 'bekräfta'],
+  edit: ['modify', 'change', 'update', 'redigera'],
+  export: ['download', 'save as', 'exportera'],
+};
+
+function diceSimilarity(a, b) {
+  const s1 = String(a || '').toLowerCase().replace(/[^a-z0-9åäö]+/g, ' ').trim();
+  const s2 = String(b || '').toLowerCase().replace(/[^a-z0-9åäö]+/g, ' ').trim();
+  if (!s1 || !s2) return 0;
+  if (s1 === s2) return 1;
+  if (s1.length < 2 || s2.length < 2) return s1 === s2 ? 1 : 0;
+  const bigrams = (s) => {
+    const map = new Map();
+    for (let i = 0; i < s.length - 1; i++) {
+      const bg = s.slice(i, i + 2);
+      map.set(bg, (map.get(bg) || 0) + 1);
+    }
+    return map;
+  };
+  const b1 = bigrams(s1);
+  const b2 = bigrams(s2);
+  let overlap = 0;
+  for (const [bg, count] of b1.entries()) {
+    if (b2.has(bg)) overlap += Math.min(count, b2.get(bg));
+  }
+  return (2 * overlap) / (s1.length - 1 + (s2.length - 1));
+}
+
+/**
+ * Find a strong replacement UI control when an automation step fails with ELEMENT_NOT_FOUND
+ * due to a renamed button/field after an app or web UI update.
+ */
+export function findRelaxedRepairCandidate(elements, missingName, controlType = '') {
+  const missing = String(missingName || '').trim();
+  if (!missing || !Array.isArray(elements) || elements.length === 0) return null;
+  const missingLow = missing.toLowerCase();
+  const wantType = String(controlType || '').trim().toLowerCase();
+
+  // 1. Check direct synonym matches first (e.g. "Create" -> "New", "Save" -> "Apply")
+  const words = missingLow.split(/[^a-z0-9åäö]+/).filter((w) => w.length >= 2);
+  const synonymQueries = new Set();
+  if (REPAIR_SYNONYMS[missingLow]) {
+    for (const s of REPAIR_SYNONYMS[missingLow]) synonymQueries.add(s);
+  }
+  for (const w of words) {
+    if (REPAIR_SYNONYMS[w]) {
+      for (const s of REPAIR_SYNONYMS[w]) {
+        synonymQueries.add(missingLow.replace(w, s));
+        synonymQueries.add(s);
+      }
+    }
+  }
+
+  for (const sq of synonymQueries) {
+    const hit = findBestUiElement(elements, sq, controlType || '');
+    if (hit && hit.name && hit.name.trim().toLowerCase() !== missingLow) {
+      return {
+        name: hit.name.trim(),
+        controlType: hit.controlType || '',
+        ref: hit.ref || '',
+        score: 0.9,
+        reason: `Synonym match ("${missing}" → "${hit.name.trim()}")`,
+      };
+    }
+  }
+
+  // 2. Fuzzy token + bigram similarity across named controls
+  let best = null;
+  let bestScore = 0;
+  for (const el of elements) {
+    const candName = String(el?.name || '').trim();
+    if (!candName) continue;
+    const candLow = candName.toLowerCase();
+    if (candLow === missingLow) continue;
+
+    let score = diceSimilarity(missingLow, candLow);
+    const candWords = candLow.split(/[^a-z0-9åäö]+/).filter((w) => w.length >= 2);
+    if (words.length > 0 && candWords.length > 0) {
+      const shared = words.filter((w) => candWords.some((cw) => cw === w || cw.startsWith(w) || w.startsWith(cw))).length;
+      const tokenRatio = shared / Math.max(words.length, candWords.length);
+      score = Math.max(score, tokenRatio * 0.92);
+    }
+    if (wantType && String(el?.controlType || '').toLowerCase() === wantType) {
+      score += 0.12;
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      best = el;
+    }
+  }
+
+  if (best && bestScore >= 0.45) {
+    return {
+      name: best.name.trim(),
+      controlType: best.controlType || '',
+      ref: best.ref || '',
+      score: Math.round(Math.min(1, bestScore) * 100) / 100,
+      reason: `Fuzzy label match (${Math.round(Math.min(1, bestScore) * 100)}% similarity)`,
+    };
+  }
+
+  // 3. Spatial / icon fallback if the missing name describes a spatial icon
+  const spatial = resolveSpatialOrIconTarget(elements, missing);
+  if (spatial?.element?.name && spatial.element.name.trim().toLowerCase() !== missingLow) {
+    return {
+      name: spatial.element.name.trim(),
+      controlType: spatial.element.controlType || '',
+      ref: spatial.element.ref || '',
+      score: 0.72,
+      reason: `Spatial/icon fallback (${spatial.strategy})`,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Produce a validated proposed script replacing a missing `clickByName` label with a suggested one.
+ */
+export function proposeCodeReplacement(code, missingName, suggestedName) {
+  const src = String(code || '');
+  const oldLabel = String(missingName || '').trim();
+  const newLabel = String(suggestedName || '').trim();
+  if (!src || !oldLabel || !newLabel || oldLabel === newLabel) return null;
+
+  const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const jsonOld = JSON.stringify(oldLabel);
+  const jsonNew = JSON.stringify(newLabel);
+  const singleOld = `'${oldLabel.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
+
+  let next = src;
+  // 1. JSON object form: { "name": "Old" } or { name: "Old" }
+  const propRe = new RegExp(`((?:"name"|'name'|\\bname)\\s*:\\s*)(?:${escRe(jsonOld)}|${escRe(singleOld)})`, 'g');
+  next = next.replace(propRe, `$1${jsonNew}`);
+
+  // 2. Direct string shorthand: clickByName("Old") or clickByName('Old')
+  if (next === src) {
+    const callRe = new RegExp(`(clickByName\\s*\\(\\s*)(?:${escRe(jsonOld)}|${escRe(singleOld)})(\\s*\\))`, 'g');
+    next = next.replace(callRe, `$1${jsonNew}$2`);
+  }
+
+  if (next === src) return null;
+  try {
+    return validateGeneratedCode(next);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Manages persisted `.mjs` workflow automations, LLM/deterministic code synthesis,
  * mandatory user approval gates, isolated child-process execution, and event-driven triggers.
@@ -544,6 +708,8 @@ export class AutomationManager {
     dataDir = null,
     env = process.env,
     backend = null,
+    landmarks = null,
+    selfHeal = true,
     invokeTool = null,
     recorder = null,
     fetchImpl = globalThis.fetch,
@@ -555,6 +721,8 @@ export class AutomationManager {
     this.lockPath = path.join(this.automationsDir, 'watcher.lock.json');
     this.env = env;
     this.backend = backend;
+    this.landmarks = landmarks;
+    this.selfHeal = Boolean(selfHeal);
     this.invokeTool = invokeTool;
     this.recorder = recorder || new WorkflowRecorder();
     this.fetchImpl = fetchImpl;
@@ -663,6 +831,11 @@ export class AutomationManager {
     } catch {}
   }
 
+  setSelfHealEnabled(enabled) {
+    this.selfHeal = Boolean(enabled);
+    return this.selfHeal;
+  }
+
   #mergeAndSaveRunResult(id, runPatch) {
     this.#loadManifest(true);
     const target = this.items.find((a) => a.id === id);
@@ -672,6 +845,9 @@ export class AutomationManager {
     }
     target.lastRunAt = runPatch.lastRunAt;
     target.lastResult = runPatch.lastResult;
+    if (runPatch.pendingRepair !== undefined) {
+      target.pendingRepair = runPatch.pendingRepair;
+    }
     this.#saveManifest();
   }
 
@@ -1003,6 +1179,40 @@ export class AutomationManager {
     return this.get(id);
   }
 
+  applyRepair(id, { trustedUserEdit = false } = {}) {
+    this.#loadManifest(false);
+    const item = this.items.find((a) => a.id === id);
+    if (!item) throw new Error(`Automation "${id}" not found.`);
+    if (!item.pendingRepair?.proposedCode) {
+      throw new Error(`No pending self-healing repair exists for "${item.name}".`);
+    }
+    const proposed = item.pendingRepair.proposedCode;
+    this.updateCode(item.id, { code: proposed, trustedUserEdit });
+    const fresh = this.items.find((a) => a.id === item.id);
+    if (fresh) {
+      fresh.pendingRepair = null;
+      fresh.updatedAt = new Date().toISOString();
+      this.#saveManifest();
+    }
+    this.#emit({
+      event: 'automation_repair_applied',
+      id: item.id,
+      name: item.name,
+      message: `Applied self-healing repair to "${item.name}".`,
+    });
+    return this.get(id);
+  }
+
+  dismissRepair(id) {
+    this.#loadManifest(false);
+    const item = this.items.find((a) => a.id === id);
+    if (!item) throw new Error(`Automation "${id}" not found.`);
+    item.pendingRepair = null;
+    item.updatedAt = new Date().toISOString();
+    this.#saveManifest();
+    return this.get(id);
+  }
+
   approve(id, { enable = true } = {}) {
     this.#loadManifest(false);
     const item = this.items.find((a) => a.id === id);
@@ -1066,12 +1276,12 @@ export class AutomationManager {
     return { ok: true, deletedId: id, name: removed.name };
   }
 
-  #createDesktopSdk(logs) {
+  #createDesktopSdk(logs, failureState = null) {
     const call = async (toolName, rawArgs = {}) => {
       if (typeof this.invokeTool !== 'function') {
         throw new Error('Desktop tool executor is not attached to AutomationManager.');
       }
-      // Hardened boundary: strip any attempt by an automation script to bypass protected-app or focus guards
+      // Hardened boundary: strip any attempt by an automation script to bypass protected-app, focus, or high-stakes guards
       const safeArgs = stripSecurityBypassFlags(rawArgs && typeof rawArgs === 'object' ? rawArgs : {});
       if (toolName === 'launch_app' && isBlockedShellTarget(safeArgs.target)) {
         const err = new Error(
@@ -1100,8 +1310,16 @@ export class AutomationManager {
         parsed = { ok: !res?.isError, raw: res?.content?.[0]?.text || '' };
       }
       if (res?.isError || parsed?.ok === false) {
+        const errCode = parsed?.error || 'AUTOMATION_STEP_FAILED';
+        if (failureState && errCode === 'ELEMENT_NOT_FOUND' && toolName === 'click_by_name' && safeArgs.name) {
+          failureState.lastMissingElement = {
+            tool: toolName,
+            name: String(safeArgs.name),
+            controlType: String(safeArgs.controlType || ''),
+          };
+        }
         const err = new Error(parsed?.message || parsed?.error || `${toolName} failed`);
-        err.code = parsed?.error || 'AUTOMATION_STEP_FAILED';
+        err.code = errCode;
         throw err;
       }
       return parsed;
@@ -1291,8 +1509,9 @@ export class AutomationManager {
       this.#emit({ event: 'automation_started', id: item.id, name: item.name, triggerEvent });
       this.backend?.overlayControl?.({ action: 'show', message: `⚡ Running: ${item.name.slice(0, 32)}` }).catch(() => {});
 
+      const failureState = { lastMissingElement: null };
       try {
-        const desktop = this.#createDesktopSdk(logs);
+        const desktop = this.#createDesktopSdk(logs, failureState);
         const ctx = {
           automationId: item.id,
           automationName: item.name,
@@ -1307,16 +1526,76 @@ export class AutomationManager {
           incrementRunCount: true,
           lastRunAt: new Date().toISOString(),
           lastResult: { ok: true, durationMs, logs: logs.slice(-10) },
+          pendingRepair: null,
         });
         this.#emit({ event: 'automation_completed', id: item.id, name: item.name, ok: true, durationMs });
         return { ok: true, id: item.id, name: item.name, durationMs, logs };
       } catch (err) {
         const durationMs = Date.now() - started;
         const errMsg = err?.message || String(err);
+        let pendingRepair = undefined;
+
+        if (
+          this.selfHeal &&
+          failureState.lastMissingElement &&
+          (err?.code === 'ELEMENT_NOT_FOUND' || /ELEMENT_NOT_FOUND/i.test(errMsg))
+        ) {
+          try {
+            let ui = null;
+            if (typeof this.backend?.inspectUi === 'function') {
+              ui = await this.backend.inspectUi({ interactiveOnly: true, maxDepth: 14, maxElements: 140 }).catch(() => null);
+            }
+            const candidate = ui?.elements?.length
+              ? findRelaxedRepairCandidate(
+                  ui.elements,
+                  failureState.lastMissingElement.name,
+                  failureState.lastMissingElement.controlType,
+                )
+              : null;
+            if (candidate) {
+              const currentCode = fs.readFileSync(safePath, 'utf8');
+              const proposedCode = proposeCodeReplacement(
+                currentCode,
+                failureState.lastMissingElement.name,
+                candidate.name,
+              );
+              if (proposedCode) {
+                pendingRepair = {
+                  missingName: failureState.lastMissingElement.name,
+                  suggestedName: candidate.name,
+                  controlType: candidate.controlType || '',
+                  ref: candidate.ref || '',
+                  score: candidate.score,
+                  reason: candidate.reason,
+                  windowTitle: ui?.windowTitle || '',
+                  proposedCode,
+                  createdAt: new Date().toISOString(),
+                };
+                this.#emit({
+                  event: 'automation_repair_suggested',
+                  id: item.id,
+                  name: item.name,
+                  missingName: pendingRepair.missingName,
+                  suggestedName: pendingRepair.suggestedName,
+                  message: `Self-healing suggestion for "${item.name}": "${pendingRepair.missingName}" → "${pendingRepair.suggestedName}". Review & apply in Control Center.`,
+                });
+              }
+            }
+          } catch {}
+        }
+
         this.#mergeAndSaveRunResult(item.id, {
           incrementRunCount: false,
           lastRunAt: new Date().toISOString(),
-          lastResult: { ok: false, error: err?.code || 'RUN_ERROR', message: errMsg, durationMs, logs: logs.slice(-10) },
+          lastResult: {
+            ok: false,
+            error: err?.code || 'RUN_ERROR',
+            message: errMsg,
+            durationMs,
+            logs: logs.slice(-10),
+            ...(pendingRepair ? { repairSuggested: `${pendingRepair.missingName} → ${pendingRepair.suggestedName}` } : {}),
+          },
+          ...(pendingRepair ? { pendingRepair } : {}),
         });
         this.#emit({ event: 'automation_completed', id: item.id, name: item.name, ok: false, error: errMsg, durationMs });
         throw err;

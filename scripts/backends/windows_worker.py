@@ -179,18 +179,31 @@ ELEMENT_CACHE: dict[str, auto.Control] = {}
 ELEMENT_CACHE_META: dict[str, dict] = {}
 _ELEMENT_CACHE_GEN = 0
 
-_PROTECTED_PROCESS_HINTS = (
-    "1password", "bitwarden", "keepass", "keepassxc", "lastpass", "dashlane",
-    "enpass", "roboform", "authy", "consent", "credentialuibroker", "logonui",
-    "lockapp", "sechealthui",
-)
+# Runtime-configured protected process names supplied by the parent MCP SafetyManager
+# (or optional COMPUTER_USE_PROTECTED_APPS env var) so no sensitive process lists are hardcoded here.
+_PROTECTED_PROCESSES: set[str] = {
+    s.strip().lower().removesuffix(".exe")
+    for s in os.environ.get("COMPUTER_USE_PROTECTED_APPS", "").split(",")
+    if s.strip()
+}
+
+
+def _set_protected_processes(names) -> None:
+    global _PROTECTED_PROCESSES
+    if not isinstance(names, (list, tuple, set)):
+        return
+    _PROTECTED_PROCESSES = {
+        str(s).strip().lower().removesuffix(".exe")
+        for s in names
+        if str(s or "").strip()
+    }
 
 
 def _is_protected_process_name(proc_name: str) -> bool:
     low = (proc_name or "").strip().lower().removesuffix(".exe")
-    if not low:
+    if not low or not _PROTECTED_PROCESSES:
         return False
-    return any(h in low for h in _PROTECTED_PROCESS_HINTS)
+    return any(h in low for h in _PROTECTED_PROCESSES)
 
 
 def _is_password_control_or_ancestor(ctrl, max_levels: int = 3) -> bool:
@@ -2579,8 +2592,37 @@ def overlay_control(action: str = "status", message: str = "") -> dict:
         OVERLAY.set_muted(act == "mute")
     elif act == "talkback":
         OVERLAY.set_talkback_mode(message or "full")
+    elif act == "mode":
+        OVERLAY.set_interaction_mode(message or "action")
+    elif act == "speed":
+        OVERLAY.set_action_speed(message or "balanced")
+    elif act == "summon":
+        _ensure_overlay()
+        show_arg = None
+        if message == "open":
+            show_arg = True
+        elif message == "close":
+            show_arg = False
+        OVERLAY.toggle_command_bar(show=show_arg)
     elif act != "status":
         raise ValueError(f"Unsupported overlay action: {action}")
+    return {"ok": True, "overlay": OVERLAY.get_state()}
+
+
+def configure_worker(params: dict) -> dict:
+    if isinstance(params.get("protectedApps"), list):
+        _set_protected_processes(params["protectedApps"])
+    if isinstance(params.get("interactionMode"), str):
+        OVERLAY.set_interaction_mode(params["interactionMode"])
+    if isinstance(params.get("actionSpeed"), str):
+        OVERLAY.set_action_speed(params["actionSpeed"])
+    hk = params.get("summonHotkey")
+    if isinstance(hk, dict) and hk.get("vk") and hk.get("fsModifiers"):
+        OVERLAY.set_summon_hotkey(
+            str(hk.get("label") or "Ctrl+Alt+Space"),
+            int(hk["fsModifiers"]),
+            int(hk["vk"]),
+        )
     return {"ok": True, "overlay": OVERLAY.get_state()}
 
 
@@ -2600,7 +2642,31 @@ def handle_command(cmd: str, p: dict):
             "cursor": cur,
             "foregroundWindow": fg,
             "overlay": OVERLAY.get_state(),
+            "capabilities": {
+                "overlay": OVERLAY_ENABLED,
+                "visualVerification": VERIFY_VISUAL,
+                "inspectPoint": True,
+                "commandBar": OVERLAY_ENABLED,
+                "confirmHud": OVERLAY_ENABLED,
+            },
         }
+    if cmd == "configure":
+        return configure_worker(p)
+    if cmd == "set_summon_hotkey":
+        OVERLAY.set_summon_hotkey(
+            str(p.get("label") or "Ctrl+Alt+Space"),
+            int(p.get("fsModifiers") or 0),
+            int(p.get("vk") or 0),
+        )
+        return {"ok": True, "overlay": OVERLAY.get_state()}
+    if cmd == "confirm_action":
+        _ensure_overlay()
+        return OVERLAY.request_confirmation(
+            confirm_id=str(p.get("id") or ""),
+            summary=str(p.get("summary") or "Confirm sensitive action"),
+            reason=str(p.get("reason") or ""),
+            timeout_ms=int(p.get("timeoutMs", 15000)),
+        )
     if cmd == "overlay":
         return overlay_control(p.get("action", "status"), p.get("message", ""))
     if cmd == "list_displays":

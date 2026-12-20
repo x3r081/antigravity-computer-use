@@ -110,6 +110,7 @@ export class WindowsBackend {
     this.closed = false;
     this.launcher = null;
     this.overlayListeners = new Set();
+    this.runtimeConfig = null;
   }
 
   #killProcessTree(child) {
@@ -152,6 +153,11 @@ export class WindowsBackend {
     }
 
     if (!this.launcher) {
+      if (!fs.existsSync(WORKER_SCRIPT)) {
+        throw new Error(
+          `WORKER_SCRIPT_MISSING: Windows automation worker "${WORKER_SCRIPT}" is missing (commonly caused by antivirus quarantine such as Emsisoft Behavior Blocker or Windows Security). Restore it from quarantine or add an exclusion for the plugin folder, then re-sync/reinstall the plugin.`,
+        );
+      }
       this.launcher = resolveWindowsWorkerLauncher();
     }
 
@@ -207,6 +213,14 @@ export class WindowsBackend {
           if (!ready && msg.ready) {
             ready = true;
             clearTimeout(startTimer);
+            if (this.runtimeConfig && child.stdin && !child.stdin.destroyed && child.stdin.writable) {
+              try {
+                child.stdin.write(
+                  `${JSON.stringify({ id: ++this.seq, cmd: 'configure', params: this.runtimeConfig })}\n`,
+                  'utf8',
+                );
+              } catch {}
+            }
             resolve(msg);
             continue;
           }
@@ -250,8 +264,15 @@ export class WindowsBackend {
 
       child.on('exit', (code, signal) => {
         clearTimeout(startTimer);
+        const trimmedErr = stderrLog.trim();
+        const looksQuarantined =
+          !fs.existsSync(WORKER_SCRIPT) ||
+          (/windows_worker\.py/i.test(trimmedErr) && /(No such file or directory|Errno 2)/i.test(trimmedErr));
+        const hint = looksQuarantined
+          ? ' Hint: windows_worker.py appears missing — check antivirus quarantine (e.g., Emsisoft / Windows Security) and add an exclusion for the plugin folder.'
+          : '';
         const err = new Error(
-          `Windows automation worker exited unexpectedly (code=${code}, signal=${signal}). ${stderrLog.trim()}`,
+          `Windows automation worker exited unexpectedly (code=${code}, signal=${signal}). ${trimmedErr}${hint}`,
         );
         if (this.proc === child) {
           this.proc = null;
@@ -462,6 +483,34 @@ export class WindowsBackend {
 
   async overlayControl({ action = 'status', message = '' } = {}) {
     return this.#call('overlay', { action, message });
+  }
+
+  async configure(opts = {}) {
+    this.runtimeConfig = { ...(this.runtimeConfig || {}), ...opts };
+    if (this.proc && !this.proc.killed && this.proc.exitCode === null) {
+      return this.#call('configure', this.runtimeConfig, 10000);
+    }
+    return { ok: true, deferred: true };
+  }
+
+  async setSummonHotkey({ label, fsModifiers, vk }) {
+    this.runtimeConfig = {
+      ...(this.runtimeConfig || {}),
+      summonHotkey: { label, fsModifiers, vk },
+    };
+    if (this.proc && !this.proc.killed && this.proc.exitCode === null) {
+      return this.#call('set_summon_hotkey', { label, fsModifiers, vk }, 10000);
+    }
+    return { ok: true, deferred: true };
+  }
+
+  async confirmAction({ id, summary, reason = '', timeoutMs = 15000 } = {}) {
+    const safeTimeout = Math.max(3000, Math.min(60000, Number(timeoutMs) || 15000));
+    return this.#call(
+      'confirm_action',
+      { id, summary, reason, timeoutMs: safeTimeout },
+      safeTimeout + 5000,
+    );
   }
 
   async startUserRecording() {

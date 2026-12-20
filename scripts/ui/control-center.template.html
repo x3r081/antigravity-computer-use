@@ -531,8 +531,76 @@
         resize: vertical;
         outline: none;
       }
+      .pill.guidance {
+        border-color: rgba(129, 140, 248, 0.55);
+        background: rgba(129, 140, 248, 0.16);
+        color: #a5b4fc;
+      }
+      .pill.guidance .dot {
+        background: #818cf8;
+      }
+
       .code-editor:focus {
         border-color: var(--accent);
+      }
+
+      .prefs-textarea {
+        width: 100%;
+        min-height: 64px;
+        font-family: inherit;
+        font-size: 12px;
+        line-height: 1.45;
+        color: var(--fg-1);
+        background: var(--bg-1);
+        border: 1px solid var(--bd-1);
+        border-radius: 7px;
+        padding: 7px 9px;
+        resize: vertical;
+        outline: none;
+      }
+      .prefs-textarea:focus {
+        border-color: var(--accent);
+      }
+
+      .shortcut-msg {
+        font-size: 11.5px;
+        padding: 7px 9px;
+        border-radius: 7px;
+        border: 1px solid var(--bd-2);
+        display: none;
+      }
+      .shortcut-msg.show {
+        display: block;
+      }
+      .shortcut-msg.ok {
+        background: var(--success-bg);
+        border-color: rgba(34, 197, 94, 0.35);
+        color: var(--fg-1);
+      }
+      .shortcut-msg.warn {
+        background: var(--warn-bg);
+        border-color: rgba(245, 158, 11, 0.45);
+        color: var(--fg-1);
+      }
+      .shortcut-msg.error {
+        background: var(--danger-bg);
+        border-color: rgba(239, 68, 68, 0.45);
+        color: var(--fg-1);
+      }
+
+      .repair-box {
+        background: var(--warn-bg);
+        border: 1px solid rgba(245, 158, 11, 0.45);
+        border-radius: 7px;
+        padding: 8px 10px;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        font-size: 12px;
+      }
+      .repair-box-title {
+        font-weight: 650;
+        color: var(--warn);
       }
     </style>
   </head>
@@ -564,12 +632,40 @@
       <section class="card">
         <div class="card-head">
           <h2 class="card-title">Master Control &amp; Safety</h2>
-          <span class="card-hint">Hotkey: Ctrl+Alt+Esc • Fail-safe: top-left corner</span>
+          <span id="masterHotkeysHint" class="card-hint">Stop: Ctrl+Alt+Esc • Command Bar: Ctrl+Alt+Space • Fail-safe: top-left</span>
         </div>
         <div class="btn-row">
           <button id="pauseResumeBtn" class="warn grow">⏸ Pause</button>
           <button id="stopCompletelyBtn" class="danger grow">✕ Stop Completely</button>
+          <button id="summonBarBtn" class="ghost" title="Open the floating desktop Command Bar">⌘ Command Bar</button>
           <button id="overlayToggleBtn">Hide Screen Frame</button>
+        </div>
+        <div class="grid">
+          <div class="field">
+            <label for="interactionModeSelect">Interaction Mode</label>
+            <select id="interactionModeSelect" title="Switch live between direct Action control and read-only visual Guidance coaching">
+              <option value="action" selected>Action Mode (Direct Control)</option>
+              <option value="guidance">Guidance Mode (Highlight &amp; Coach Only)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="actionSpeedSelect">Action Speed</label>
+            <select id="actionSpeedSelect" title="Controls execution pacing between desktop actions">
+              <option value="fast" selected>Fast (0ms delay)</option>
+              <option value="balanced">Balanced (80ms)</option>
+              <option value="deliberate">Deliberate (320ms • Easy to Watch)</option>
+            </select>
+          </div>
+        </div>
+        <div class="field">
+          <label for="summonHotkeyInput">Desktop Command Bar Shortcut (Customizable)</label>
+          <div class="steer-row">
+            <input id="summonHotkeyInput" type="text" value="Ctrl+Alt+Space" placeholder="e.g. Ctrl+Alt+Space, Ctrl+Alt+K" />
+            <button id="recordHotkeyBtn" class="ghost" title="Click then press your desired shortcut keys">⌨ Record</button>
+            <button id="applyHotkeyBtn" class="primary">Apply</button>
+            <button id="resetHotkeyBtn" class="ghost" title="Restore collision-free default Ctrl+Alt+Space">Default</button>
+          </div>
+          <div id="hotkeyWarningBox" class="shortcut-msg"></div>
         </div>
       </section>
 
@@ -586,6 +682,7 @@
         <div class="btn-row">
           <button id="liveStartStopBtn" class="primary grow">🎙 Start Live Voice + Video</button>
           <button id="muteBtn" class="hidden">🔇 Mute Mic</button>
+          <button id="resetMemoryBtn" class="ghost" title="Clear Nova's Live session memory and conversation history">↺ Reset Memory</button>
           <button id="dryRunBtn" class="ghost" title="Verify local audio devices, WebSocket config, and screen capture without connecting">Check Setup</button>
         </div>
 
@@ -669,6 +766,38 @@
         <div id="steerWrap" class="steer-row hidden">
           <input id="steerInput" type="text" placeholder="Type an instruction to steer the Live session…" />
           <button id="steerSendBtn" class="primary">Send</button>
+        </div>
+      </section>
+
+      <!-- Guardrails, App Scope & Custom Instructions -->
+      <section class="card">
+        <div class="card-head">
+          <h2 class="card-title">Guardrails, App Scope &amp; Personalization</h2>
+          <span class="card-hint">Persisted locally in preferences.json</span>
+        </div>
+        <div class="checks">
+          <label class="check"><input id="highStakesCheck" type="checkbox" checked /> Confirm high-stakes actions (Delete, Send, Publish, Purchase, Close)</label>
+          <label class="check"><input id="selfHealCheck" type="checkbox" checked /> Suggest self-healing fixes for renamed UI controls</label>
+        </div>
+        <div class="grid">
+          <div class="field">
+            <label for="allowedAppsInput">Allowed Apps Scope (optional, comma-separated)</label>
+            <input id="allowedAppsInput" type="text" placeholder="Blank = all non-protected apps (e.g. notepad, chrome, WINWORD)" />
+          </div>
+          <div class="field">
+            <label for="blockedAppsInput">Extra Blocked Apps (comma-separated)</label>
+            <input id="blockedAppsInput" type="text" placeholder="e.g. outlook, slack, teams" />
+          </div>
+        </div>
+        <div class="btn-row">
+          <button id="saveSafetyBtn" class="primary">Save Guardrails &amp; Scope</button>
+        </div>
+        <div class="field">
+          <label for="customInstructionsInput">Custom Instructions for Nova (applies live)</label>
+          <textarea id="customInstructionsInput" class="prefs-textarea" placeholder="e.g. Always keep answers under one sentence. In Odoo, default customer currency is SEK."></textarea>
+        </div>
+        <div class="btn-row">
+          <button id="saveInstructionsBtn" class="ghost">Save Custom Instructions</button>
         </div>
       </section>
 

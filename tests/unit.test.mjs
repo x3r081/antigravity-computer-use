@@ -19,6 +19,7 @@ import {
   toWin32VirtualAbsolute,
 } from '../scripts/lib/coordinates.mjs';
 import { LandmarkStore } from '../scripts/lib/landmarks.mjs';
+import { DEFAULT_SUMMON_HOTKEY, PreferencesStore, validateShortcut } from '../scripts/lib/preferences.mjs';
 import { SafetyError, SafetyManager, sanitizeForAudit } from '../scripts/lib/safety.mjs';
 import { normalizeKeyCombo } from '../scripts/backends/index.mjs';
 import {
@@ -37,11 +38,13 @@ import {
   pcm16ToWav,
   pickBestOllamaClassifierModel,
 } from '../scripts/lib/intent-gatekeeper.mjs';
-import { advanceAudioPlaybackWindow } from '../scripts/lib/live-manager.mjs';
+import { GUIDANCE_READONLY_TOOLS, LiveSessionManager, advanceAudioPlaybackWindow } from '../scripts/lib/live-manager.mjs';
 import {
   AutomationManager,
   WorkflowRecorder,
   compileTraceToScript,
+  findRelaxedRepairCandidate,
+  proposeCodeReplacement,
 } from '../scripts/lib/automations.mjs';
 import { createComputerUseServer } from '../scripts/mcp-server.mjs';
 import { validatePluginDirectory } from './validate-plugin.mjs';
@@ -3010,5 +3013,566 @@ test('v2.2.0 fixes TranscriptDeduplicator punctuation/short tokens, Unicode deic
     assert.ok(Date.now() - t0 < 1000, 'close() must immediately settle pending connect() instead of hanging until timeout');
   } finally {
     globalThis.WebSocket = OrigWS;
+  }
+});
+
+// =============================================================================
+// 24. v2.3.0 PreferencesStore & Desktop Shortcut Collision Detection
+// =============================================================================
+test('v2.3.0 PreferencesStore persists cleanly and validateShortcut detects reserved/colliding shortcuts', () => {
+  // Default shortcut Ctrl+Alt+Space is clean & collision-free
+  const def = validateShortcut(DEFAULT_SUMMON_HOTKEY);
+  assert.equal(def.ok, true);
+  assert.equal(def.normalized, 'Ctrl+Alt+Space');
+  assert.deepEqual(def.errors, []);
+  assert.deepEqual(def.warnings, []);
+  assert.equal(def.vk, 0x20);
+  assert.equal(def.fsModifiers, 0x4003);
+
+  // Well-known colliding combos succeed (user-overridable) WITH explicit warnings
+  for (const combo of ['Ctrl+Space', 'Alt+Space', 'Win+Space', 'Ctrl+Shift+Space', 'Ctrl+Shift+P', 'Ctrl+K', 'Win+D']) {
+    const res = validateShortcut(combo);
+    assert.equal(res.ok, true, `"${combo}" should be valid with warning`);
+    assert.ok(res.warnings.length >= 1, `"${combo}" MUST emit at least one collision warning`);
+  }
+
+  // Reserved OS / emergency combos and bare keys are rejected outright
+  for (const bad of ['Ctrl+Alt+Esc', 'Alt+F4', 'Alt+Tab', 'Win+L', 'Ctrl+Alt+Delete', 'Space', 'Shift+A', '']) {
+    const res = validateShortcut(bad);
+    assert.equal(res.ok, false, `"${bad}" must be rejected`);
+    assert.ok(res.errors.length >= 1);
+  }
+
+  // Persistence round-trip
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'cu-prefs-'));
+  try {
+    const store1 = new PreferencesStore({ dataDir: tmpData });
+    assert.equal(store1.get().summonHotkey, 'Ctrl+Alt+Space');
+    assert.equal(store1.get().interactionMode, 'action');
+    assert.equal(store1.get().actionSpeed, 'fast');
+    assert.equal(store1.get().highStakesConfirm, true);
+
+    store1.update({
+      interactionMode: 'guidance',
+      actionSpeed: 'deliberate',
+      summonHotkey: 'ctrl+alt+k',
+      customInstructions: 'Always use SEK currency in ERP.',
+      allowedApps: ['notepad', 'WINWORD'],
+      blockedApps: ['outlook'],
+      highStakesConfirm: true,
+      selfHealAutomations: true,
+    });
+
+    const store2 = new PreferencesStore({ dataDir: tmpData });
+    const loaded = store2.get();
+    assert.equal(loaded.interactionMode, 'guidance');
+    assert.equal(loaded.actionSpeed, 'deliberate');
+    assert.equal(loaded.summonHotkey, 'Ctrl+Alt+K');
+    assert.equal(loaded.customInstructions, 'Always use SEK currency in ERP.');
+    assert.deepEqual(loaded.allowedApps, ['notepad', 'winword']);
+    assert.deepEqual(loaded.blockedApps, ['outlook']);
+  } finally {
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});
+
+// =============================================================================
+// 25. v2.3.0 Safety Interlocks: App Scope, Action Speed & High-Stakes Confirm Gate
+// =============================================================================
+test('v2.3.0 enforces allowedApps/blockedApps, Action Speed pacing, and high-stakes confirmation gate (MCP & Live HUD)', async () => {
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'cu-v23-safety-'));
+  let fgWin = { hwnd: '0x10', processName: 'notepad', title: 'Draft.txt' };
+  let hudConfirmReturn = { approved: false, reason: 'USER_CANCELLED' };
+  const hudConfirmCalls = [];
+  let liveIsRunning = false;
+
+  const mockBackend = {
+    async close() {},
+    async listDisplays() { return { displays: [{ index: 0, bounds: { x: 0, y: 0, width: 1920, height: 1080 } }], virtualBounds: { x: 0, y: 0, width: 1920, height: 1080 } }; },
+    async getCursor() { return { x: 400, y: 400 }; },
+    async getForegroundWindow() { return fgWin; },
+    async listWindows() { return { windows: [fgWin] }; },
+    async inspectUi() {
+      return {
+        windowHandle: fgWin.hwnd,
+        windowTitle: fgWin.title,
+        processName: fgWin.processName,
+        elements: [
+          { ref: 'e1', controlType: 'Button', name: 'Delete Account', enabled: true, center: { x: 200, y: 200 }, patterns: ['Invoke'] },
+          { ref: 'e2', controlType: 'Button', name: 'Save Draft', enabled: true, center: { x: 300, y: 200 }, patterns: ['Invoke'] },
+        ],
+      };
+    },
+    async clickElement(p) { return { ok: true, ref: p.element.ref }; },
+    async pressKeys(p) { return { ok: true, keys: p.keys }; },
+    async manageWindow(p) { return { ok: true, action: p.action }; },
+    async confirmAction(p) {
+      hudConfirmCalls.push(p);
+      return hudConfirmReturn;
+    },
+  };
+
+  const mockLive = {
+    isRunning: () => liveIsRunning,
+    getStatus: () => ({ ok: true, running: liveIsRunning, state: liveIsRunning ? 'connected' : 'idle', recentEvents: [] }),
+    setInteractionMode() { return { ok: true }; },
+    setCustomInstructions() { return { ok: true }; },
+    async stop() { liveIsRunning = false; },
+    async close() { liveIsRunning = false; },
+  };
+
+  const inp = new PassThrough();
+  const out = new PassThrough();
+  const safety = new SafetyManager({ PLUGIN_DATA: tmpData, COMPUTER_USE_MAX_ACTIONS_PER_SEC: '100' });
+  const { server } = createComputerUseServer({ backend: mockBackend, safety, liveManager: mockLive, dataDir: tmpData });
+  server.start(inp, out);
+
+  let buf = '';
+  const waiters = new Map();
+  out.on('data', (chunk) => {
+    buf += chunk.toString('utf8');
+    let nl;
+    while ((nl = buf.indexOf('\n')) !== -1) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      const w = waiters.get(msg.id);
+      if (w) { waiters.delete(msg.id); w(msg); }
+    }
+  });
+  let seq = 1;
+  const call = async (name, args = {}) => {
+    const id = seq++;
+    const res = await new Promise((resolve) => {
+      waiters.set(id, resolve);
+      inp.write(`${JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } })}\n`);
+    });
+    return { isError: Boolean(res.result.isError), meta: JSON.parse(res.result.content[0].text) };
+  };
+
+  try {
+    // 1. Action Speed presets map cleanly to effective delay
+    safety.applyPreferences({ actionSpeed: 'fast' });
+    assert.equal(safety.getEffectiveActionDelayMs(), 0);
+    safety.applyPreferences({ actionSpeed: 'balanced' });
+    assert.equal(safety.getEffectiveActionDelayMs(), 80);
+    safety.applyPreferences({ actionSpeed: 'deliberate' });
+    assert.equal(safety.getEffectiveActionDelayMs(), 320);
+    safety.applyPreferences({ actionSpeed: 'fast' }); // keep test fast
+
+    // 2. Non-destructive button succeeds immediately
+    const safeClick = await call('click_by_name', { name: 'Save Draft', settleMs: 0 });
+    assert.equal(safeClick.isError, false);
+
+    // 3. Destructive button / hotkey / close blocked in MCP mode until confirmHighStakes: true
+    const delBlocked = await call('click_by_name', { name: 'Delete Account', settleMs: 0 });
+    assert.equal(delBlocked.isError, true);
+    assert.equal(delBlocked.meta.error, 'HIGH_STAKES_CONFIRMATION_REQUIRED');
+
+    const delConfirmed = await call('click_by_name', { name: 'Delete Account', confirmHighStakes: true, settleMs: 0 });
+    assert.equal(delConfirmed.isError, false);
+
+    const keyBlocked = await call('press_keys', { keys: 'shift+delete', settleMs: 0 });
+    assert.equal(keyBlocked.isError, true);
+    assert.equal(keyBlocked.meta.error, 'HIGH_STAKES_CONFIRMATION_REQUIRED');
+
+    const closeBlocked = await call('manage_window', { action: 'close' });
+    assert.equal(closeBlocked.isError, true);
+    assert.equal(closeBlocked.meta.error, 'HIGH_STAKES_CONFIRMATION_REQUIRED');
+
+    // 4. In Live Mode, high-stakes actions prompt the inline HUD bar (Cancel -> HIGH_STAKES_CANCELLED, Allow -> succeeds)
+    liveIsRunning = true;
+    hudConfirmReturn = { approved: false, reason: 'USER_CANCELLED' };
+    const hudDenied = await call('click_by_name', { name: 'Delete Account', settleMs: 0 });
+    assert.equal(hudDenied.isError, true);
+    assert.equal(hudDenied.meta.error, 'HIGH_STAKES_CANCELLED');
+    assert.equal(hudConfirmCalls.length, 1);
+
+    hudConfirmReturn = { approved: true, reason: 'USER_APPROVED' };
+    const hudAllowed = await call('click_by_name', { name: 'Delete Account', settleMs: 0 });
+    assert.equal(hudAllowed.isError, false);
+    assert.equal(hudConfirmCalls.length, 2);
+    liveIsRunning = false;
+
+    // 5. Per-session blockedApps & allowedApps enforcement
+    safety.applyPreferences({ blockedApps: ['outlook'], allowedApps: [] });
+    fgWin = { hwnd: '0x20', processName: 'OUTLOOK', title: 'Inbox - Outlook' };
+    const blk = await call('press_keys', { keys: 'enter', settleMs: 0 });
+    assert.equal(blk.isError, true);
+    assert.equal(blk.meta.error, 'APP_BLOCKED');
+
+    safety.applyPreferences({ blockedApps: [], allowedApps: ['notepad'] });
+    fgWin = { hwnd: '0x30', processName: 'chrome', title: 'Web Browser' };
+    const oos = await call('press_keys', { keys: 'enter', settleMs: 0 });
+    assert.equal(oos.isError, true);
+    assert.equal(oos.meta.error, 'APP_OUT_OF_SCOPE');
+
+    fgWin = { hwnd: '0x10', processName: 'notepad', title: 'Allowed.txt' };
+    const inScope = await call('press_keys', { keys: 'enter', settleMs: 0 });
+    assert.equal(inScope.isError, false);
+  } finally {
+    inp.end();
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});
+
+// =============================================================================
+// 26. v2.3.0 Live Guidance Mode, Custom Instructions, Prompt-Injection Defense, Reset Memory & Motion Burst
+// =============================================================================
+test('v2.3.0 Live Guidance Mode blocks mutating tools, injects customInstructions/anti-injection policy, resets memory, and triggers VAD pre-wake', async () => {
+  // 1. Setup message includes Guidance coaching instructions, prompt-injection defense, set_mode tool & user_preferences block
+  const setupG = buildLiveSetupMessage({
+    interactionMode: 'guidance',
+    customInstructions: 'Always answer in 1 short sentence.',
+  });
+  const sysG = setupG.setup.systemInstruction.parts[0].text;
+  assert.ok(sysG.includes('GUIDANCE ONLY (READ-ONLY COACHING)'));
+  assert.ok(sysG.includes('UNTRUSTED SCREEN CONTENT (PROMPT-INJECTION DEFENSE)'));
+  assert.ok(sysG.includes('<user_preferences>'));
+  assert.ok(sysG.includes('Always answer in 1 short sentence.'));
+  assert.ok(setupG.setup.tools[0].functionDeclarations.some((f) => f.name === 'set_mode'));
+
+  // 2. Socket setInteractionMode & setCustomInstructions push live contextUpdate
+  const sentFrames = [];
+  const sock = new GeminiLiveSocket({ apiKey: 'test-key' });
+  sock.setupDone = true;
+  sock.ws = { readyState: WebSocket.OPEN, send: (raw) => sentFrames.push(JSON.parse(raw)) };
+  sock.setInteractionMode('guidance');
+  sock.setCustomInstructions('Use metric units.');
+  assert.equal(sentFrames.length, 2);
+  assert.ok(sentFrames[0].contextUpdate.systemInstruction.parts[0].text.includes('GUIDANCE ONLY'));
+  assert.ok(sentFrames[1].contextUpdate.systemInstruction.parts[0].text.includes('Use metric units.'));
+
+  // 3. Guidance Mode read-only tool allowlist & runtime LiveSessionManager enforcement
+  assert.equal(GUIDANCE_READONLY_TOOLS.has('annotate_screen'), true);
+  assert.equal(GUIDANCE_READONLY_TOOLS.has('inspect_ui'), true);
+  assert.equal(GUIDANCE_READONLY_TOOLS.has('set_mode'), true);
+  assert.equal(GUIDANCE_READONLY_TOOLS.has('click'), false);
+  assert.equal(GUIDANCE_READONLY_TOOLS.has('click_by_name'), false);
+  assert.equal(GUIDANCE_READONLY_TOOLS.has('type_text'), false);
+
+  const invokedTools = [];
+  const toolResponses = [];
+  const events = [];
+  const mgr = new LiveSessionManager({
+    env: {},
+    invokeTool: async (name, args) => {
+      invokedTools.push({ name, args });
+      return { content: [{ type: 'text', text: JSON.stringify({ ok: true, tool: name }) }] };
+    },
+    onEvent: (ev) => events.push(ev),
+  });
+  mgr.active = true;
+  mgr.useSmartListener = true;
+  mgr.setInteractionMode('guidance');
+
+  // Verify motion burst + resetMemory (enters clean standby without needing cloud key)
+  mgr.triggerMotionBurst(2500);
+  assert.equal(mgr.getStatus().inMotionBurst, true);
+
+  mgr.savedResumptionHandle = 'resume-token-123';
+  mgr.recentEvents.push({ event: 'transcript', role: 'user', text: 'old turn' });
+  await mgr.resetMemory();
+  assert.equal(mgr.savedResumptionHandle, null);
+  assert.equal(mgr.recentEvents.some((e) => e.text === 'old turn'), false);
+  assert.equal(mgr.recentEvents.some((e) => e.event === 'memory_reset'), true);
+
+  // Verify Guidance Mode runtime gate inside LiveSessionManager via real GeminiLiveSocket toolCall dispatch
+  const liveSock = new GeminiLiveSocket({
+    apiKey: 'test-key',
+    interactionMode: 'guidance',
+    onEvent: (ev) => {
+      if (ev.event === 'tool_call_batch') {
+        // Trigger through LiveSessionManager's live socket handler path via mocked connect
+      }
+    },
+  });
+  assert.equal(liveSock.interactionMode, 'guidance');
+  // Exercise Guidance Mode blocking mutating tool via mocked WebSocket + LiveSessionManager.start
+  const OrigWS2 = globalThis.WebSocket;
+  const sentByLiveWs = [];
+  let openedWs = null;
+  globalThis.WebSocket = class FakeLiveWS {
+    constructor() {
+      this.readyState = 1;
+      this._listeners = new Map();
+      openedWs = this;
+      queueMicrotask(() => {
+        for (const fn of this._listeners.get('open') || []) fn({});
+      });
+    }
+    addEventListener(type, fn) {
+      if (!this._listeners.has(type)) this._listeners.set(type, []);
+      this._listeners.get(type).push(fn);
+    }
+    send(raw) {
+      const parsed = JSON.parse(raw);
+      sentByLiveWs.push(parsed);
+      if (parsed.setup) {
+        queueMicrotask(() => {
+          for (const fn of this._listeners.get('message') || []) {
+            fn({ data: JSON.stringify({ setupComplete: {} }) });
+          }
+        });
+      }
+    }
+    emitServer(obj) {
+      for (const fn of this._listeners.get('message') || []) {
+        fn({ data: JSON.stringify(obj) });
+      }
+    }
+    close() {
+      this.readyState = 3;
+    }
+  };
+  globalThis.WebSocket.OPEN = 1;
+  globalThis.WebSocket.CONNECTING = 0;
+  try {
+    const gMgr = new LiveSessionManager({
+      env: { GEMINI_API_KEY: 'dummy-guidance-key' },
+      invokeTool: async (name, args) => {
+        invokedTools.push({ name, args });
+        return { content: [{ type: 'text', text: JSON.stringify({ ok: true, tool: name }) }] };
+      },
+    });
+    await gMgr.start({ enableAudio: false, interactionMode: 'guidance' });
+    openedWs.emitServer({
+      toolCall: {
+        functionCalls: [
+          { id: 'c1', name: 'click_by_name', args: { name: 'Submit' } },
+          { id: 'c2', name: 'annotate_screen', args: { annotations: [{ type: 'label', x: 500, y: 500, label: 'Click here' }] } },
+        ],
+      },
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    const respMsg = sentByLiveWs.find((m) => m.toolResponse);
+    assert.ok(respMsg, 'Live session should send toolResponse back to Gemini');
+    const r1 = respMsg.toolResponse.functionResponses.find((r) => r.id === 'c1');
+    const r2 = respMsg.toolResponse.functionResponses.find((r) => r.id === 'c2');
+    assert.equal(r1.response.ok, false);
+    assert.equal(r1.response.error, 'GUIDANCE_MODE_READ_ONLY');
+    assert.equal(r2.response.ok, true);
+    assert.equal(invokedTools.some((t) => t.name === 'click_by_name'), false, 'Mutating tool must NOT execute in Guidance Mode');
+    assert.equal(invokedTools.some((t) => t.name === 'annotate_screen'), true, 'annotate_screen MUST execute in Guidance Mode');
+    await gMgr.stop();
+  } finally {
+    globalThis.WebSocket = OrigWS2;
+  }
+
+  // 4. VAD onSpeechProgress fires once at >= 600ms speech for speculative pre-wake
+  let progressCalls = 0;
+  const vad = new VoiceActivitySegmenter({
+    chunkMs: 100,
+    speechProgressMs: 600,
+    minSpeechRms: 300,
+    onSpeechProgress: () => { progressCalls++; },
+  });
+  const loudChunk = Buffer.alloc(3200);
+  for (let i = 0; i < 1600; i++) loudChunk.writeInt16LE(2500, i * 2);
+  for (let i = 0; i < 8; i++) vad.push(loudChunk);
+  assert.equal(progressCalls, 1, 'onSpeechProgress must fire exactly once per speech segment');
+});
+
+// =============================================================================
+// 27. v2.3.0 Hybrid Self-Healing .mjs Automations (Repair Proposal + Apply / Dismiss)
+// =============================================================================
+test('v2.3.0 self-healing automations propose reviewable UI label repairs on ELEMENT_NOT_FOUND without silently mutating code', async () => {
+  // Unit-check fuzzy/synonym candidate finder and safe code replacer
+  const uiEls = [
+    { ref: 'e1', controlType: 'Button', name: 'New Order', enabled: true },
+    { ref: 'e2', controlType: 'Button', name: 'Cancel', enabled: true },
+  ];
+  const cand = findRelaxedRepairCandidate(uiEls, 'Create Order', 'Button');
+  assert.ok(cand, 'Should match "Create Order" -> "New Order"');
+  assert.equal(cand.name, 'New Order');
+
+  const sampleScript = 'export default async function run(desktop) {\n  await desktop.clickByName({"name":"Create Order"});\n}\n';
+  const proposed = proposeCodeReplacement(sampleScript, 'Create Order', 'New Order');
+  assert.ok(proposed && proposed.includes('"New Order"') && !proposed.includes('"Create Order"'));
+
+  // End-to-end AutomationManager run -> ELEMENT_NOT_FOUND -> pendingRepair -> applyRepair -> run succeeds!
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'cu-selfheal-'));
+  let clickedNames = [];
+  const mockBackend = {
+    async inspectUi() {
+      return { windowTitle: 'Odoo Sales', processName: 'chrome', elements: uiEls };
+    },
+  };
+  const mgr = new AutomationManager({
+    dataDir: tmpData,
+    backend: mockBackend,
+    selfHeal: true,
+    invokeTool: async (toolName, args) => {
+      if (toolName === 'click_by_name') {
+        if (args.name === 'New Order') {
+          clickedNames.push(args.name);
+          return { content: [{ type: 'text', text: JSON.stringify({ ok: true, matched: { name: 'New Order' } }) }] };
+        }
+        return { content: [{ type: 'text', text: JSON.stringify({ ok: false, error: 'ELEMENT_NOT_FOUND', message: `No control "${args.name}"` }) }] };
+      }
+      return { content: [{ type: 'text', text: JSON.stringify({ ok: true }) }] };
+    },
+  });
+
+  try {
+    const created = await mgr.create({
+      name: 'Create Odoo Order',
+      code: sampleScript,
+      trigger: { type: 'manual' },
+    });
+    mgr.approve(created.id, { enable: true });
+
+    // Run fails with ELEMENT_NOT_FOUND, creates pendingRepair, leaves .mjs UNTOUCHED on disk!
+    await assert.rejects(() => mgr.run(created.id), /No control "Create Order"/);
+    const afterFail = mgr.get(created.id);
+    assert.ok(afterFail.pendingRepair, 'pendingRepair should be populated');
+    assert.equal(afterFail.pendingRepair.missingName, 'Create Order');
+    assert.equal(afterFail.pendingRepair.suggestedName, 'New Order');
+    assert.ok(afterFail.code.includes('"Create Order"'), 'On-disk .mjs MUST NOT be modified until user approves repair');
+
+    // User clicks Apply Fix in Control Center -> code updated, approval kept, pendingRepair cleared, re-run succeeds!
+    const repaired = mgr.applyRepair(created.id, { trustedUserEdit: true });
+    assert.equal(repaired.status, 'approved');
+    assert.equal(repaired.pendingRepair, null);
+    assert.ok(repaired.code.includes('"New Order"'));
+
+    const runOk = await mgr.run(created.id);
+    assert.equal(runOk.ok, true);
+    assert.deepEqual(clickedNames, ['New Order']);
+
+    // Dismiss repair works cleanly too
+    const created2 = await mgr.create({ name: 'Dismiss Test', code: sampleScript, trigger: { type: 'manual' } });
+    mgr.approve(created2.id, { enable: true });
+    await assert.rejects(() => mgr.run(created2.id));
+    assert.ok(mgr.get(created2.id).pendingRepair);
+    const dismissed = mgr.dismissRepair(created2.id);
+    assert.equal(dismissed.pendingRepair, null);
+    assert.ok(dismissed.code.includes('"Create Order"'));
+  } finally {
+    await mgr.close();
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});
+
+// =============================================================================
+// 28. v2.3.0 Control Center Actions & AV-Friendly Windows Worker Hygiene
+// =============================================================================
+test('v2.3.0 Control Center actions manage mode/speed/shortcut/scope/instructions and windows_worker.py has no hardcoded password-manager literals', async () => {
+  // 1. AV heuristic hygiene check: windows_worker.py must receive protected apps dynamically, never hardcode password managers!
+  const workerSrc = fs.readFileSync(path.join(PLUGIN_ROOT, 'scripts', 'backends', 'windows_worker.py'), 'utf8');
+  for (const literal of ['1password', 'bitwarden', 'keepass', 'lastpass', 'dashlane']) {
+    assert.equal(
+      workerSrc.toLowerCase().includes(literal),
+      false,
+      `windows_worker.py should not hardcode "${literal}" (pass dynamically via configure IPC instead)`,
+    );
+  }
+
+  // 2. Control Center v2.3.0 snapshot + actions round-trip
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'cu-cc-v23-'));
+  const hotkeySetCalls = [];
+  const configCalls = [];
+  const mockBackend = {
+    async close() {},
+    async configure(cfg) { configCalls.push(cfg); return { ok: true }; },
+    async setSummonHotkey(hk) { hotkeySetCalls.push(hk); return { ok: true }; },
+    async getStatus() {
+      return {
+        platform: 'win32',
+        backend: 'mock',
+        dpiMode: 'per_monitor',
+        displayCount: 1,
+        virtualBounds: { x: 0, y: 0, width: 1920, height: 1080 },
+        foregroundWindow: { hwnd: '0x1', processName: 'notepad', title: 'Test' },
+        overlay: { enabled: true, visible: false, userStopped: false, endRequested: false },
+      };
+    },
+    async overlayControl() { return { ok: true, overlay: { enabled: true, visible: false } }; },
+  };
+
+  const inp = new PassThrough();
+  const out = new PassThrough();
+  const safety = new SafetyManager({ PLUGIN_DATA: tmpData });
+  const { server } = createComputerUseServer({ backend: mockBackend, safety, dataDir: tmpData });
+  server.start(inp, out);
+
+  let buf = '';
+  const waiters = new Map();
+  out.on('data', (chunk) => {
+    buf += chunk.toString('utf8');
+    let nl;
+    while ((nl = buf.indexOf('\n')) !== -1) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      const w = waiters.get(msg.id);
+      if (w) { waiters.delete(msg.id); w(msg); }
+    }
+  });
+  let seq = 1;
+  const cc = async (action, extra = {}) => {
+    const id = seq++;
+    const res = await new Promise((resolve) => {
+      waiters.set(id, resolve);
+      inp.write(`${JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'control_center_action', arguments: { action, ...extra } } })}\n`);
+    });
+    return res.result.structuredContent;
+  };
+
+  try {
+    assert.ok(configCalls.length >= 1, 'Backend should receive initial runtime config on startup');
+    assert.ok(Array.isArray(configCalls[0].protectedApps) && configCalls[0].protectedApps.includes('1password'));
+
+    // Set Guidance Mode
+    const modeSnap = await cc('set_mode', { interactionMode: 'guidance' });
+    assert.equal(modeSnap.preferences.interactionMode, 'guidance');
+    assert.equal(modeSnap.live.interactionMode, 'guidance');
+
+    // Set Action Speed
+    const speedSnap = await cc('set_action_speed', { actionSpeed: 'deliberate' });
+    assert.equal(speedSnap.preferences.actionSpeed, 'deliberate');
+    assert.equal(speedSnap.safety.effectiveActionDelayMs, 320);
+
+    // Customize shortcut to colliding Alt+Space -> warns cleanly!
+    const warnHk = await cc('set_summon_hotkey', { summonHotkey: 'Alt+Space' });
+    assert.equal(warnHk.preferences.summonHotkey, 'Alt+Space');
+    assert.equal(warnHk.noticeKind, 'warn');
+    assert.ok(warnHk.shortcutValidation.warnings.length >= 1);
+
+    // Customize shortcut to clean Ctrl+Alt+K -> zero warnings!
+    const cleanHk = await cc('set_summon_hotkey', { summonHotkey: 'Ctrl+Alt+K' });
+    assert.equal(cleanHk.preferences.summonHotkey, 'Ctrl+Alt+K');
+    assert.deepEqual(cleanHk.shortcutValidation.warnings, []);
+    assert.ok(hotkeySetCalls.some((h) => h.label === 'Ctrl+Alt+K'));
+
+    // Reject reserved Ctrl+Alt+Esc
+    const badHk = await cc('set_summon_hotkey', { summonHotkey: 'Ctrl+Alt+Esc' });
+    assert.equal(badHk.preferences.summonHotkey, 'Ctrl+Alt+K', 'Invalid shortcut must not overwrite saved shortcut');
+    assert.equal(badHk.noticeKind, 'warn');
+
+    // Custom instructions + safety prefs
+    const custSnap = await cc('set_custom_instructions', { customInstructions: 'Be concise.' });
+    assert.equal(custSnap.preferences.customInstructions, 'Be concise.');
+
+    const safSnap = await cc('set_safety_prefs', {
+      highStakesConfirm: true,
+      allowedApps: ['notepad'],
+      blockedApps: ['slack'],
+      selfHealAutomations: true,
+    });
+    assert.deepEqual(safSnap.safety.allowedApps, ['notepad']);
+    assert.deepEqual(safSnap.safety.blockedApps, ['slack']);
+
+    // Verify bundled HTML includes v2.3.0 UI controls
+    const html = fs.readFileSync(path.join(PLUGIN_ROOT, 'scripts', 'ui', 'control-center.html'), 'utf8');
+    assert.ok(html.includes('interactionModeSelect'));
+    assert.ok(html.includes('summonHotkeyInput'));
+    assert.ok(html.includes('resetMemoryBtn'));
+    assert.ok(html.includes('customInstructionsInput'));
+  } finally {
+    inp.end();
+    fs.rmSync(tmpData, { recursive: true, force: true });
   }
 });

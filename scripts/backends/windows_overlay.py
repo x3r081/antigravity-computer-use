@@ -70,8 +70,16 @@ THEME_INVOKE = "#10B981"   # Emerald (background UIA)
 THEME_YIELD = "#F59E0B"    # Amber (yielding to user)
 THEME_STOPPED = "#EF4444"  # Red (stopped by user)
 THEME_SPEAKING = "#A855F7" # Violet (Live Mode AI speaking)
+THEME_GUIDANCE = "#818CF8" # Indigo (Guidance / Observe-only mode)
 PILL_BG = "#0F172A"
 PILL_TEXT = "#F8FAFC"
+WM_APP_SET_HOTKEY = 0x8001
+
+DEFAULT_SUMMON_HOTKEY = {
+    "label": "Ctrl+Alt+Space",
+    "fsModifiers": 0x4003,  # MOD_CONTROL (0x2) | MOD_ALT (0x1) | MOD_NOREPEAT (0x4000)
+    "vk": 0x20,             # VK_SPACE
+}
 
 
 # =============================================================================
@@ -98,6 +106,17 @@ class OverlayClient:
         self._user_stopped = False
         self._muted = False
         self._talkback_mode = "full"
+        self._interaction_mode = "action"
+        self._action_speed = "balanced"
+        self._summon_hotkey = dict(DEFAULT_SUMMON_HOTKEY)
+        self._summon_hotkey_status = {
+            "label": DEFAULT_SUMMON_HOTKEY["label"],
+            "registered": False,
+            "conflict": False,
+            "error": None,
+        }
+        self._command_bar_open = False
+        self._pending_confirm = None
         self._end_requested = False
         self._stop_reason = None
         self._mode = "active"
@@ -134,6 +153,9 @@ class OverlayClient:
                         "virtualBounds": vbounds,
                         "excludeFromCapture": self.exclude_from_capture,
                         "liveMode": self.live_mode,
+                        "interactionMode": self._interaction_mode,
+                        "actionSpeed": self._action_speed,
+                        "summonHotkey": self._summon_hotkey,
                     }),
                 ]
                 creationflags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
@@ -178,12 +200,17 @@ class OverlayClient:
                         self._mode = "stopped"
                         self._stop_reason = ev.get("reason") or "Stopped manually via top control bar"
                         self._status_text = "Computer Use • STOPPED"
+                        self._cancel_pending_confirm_locked("USER_STOPPED")
                 elif etype == "resumed":
                     with self._lock:
                         self._user_stopped = False
-                        self._mode = "active"
+                        self._mode = "guidance" if self._interaction_mode == "guidance" else "active"
                         self._stop_reason = None
-                        self._status_text = "Computer Use • Active"
+                        self._status_text = (
+                            "Computer Use • Guidance"
+                            if self._interaction_mode == "guidance"
+                            else "Computer Use • Active"
+                        )
                 elif etype == "user_mouse_moved":
                     now = time.monotonic()
                     with self._lock:
@@ -205,21 +232,77 @@ class OverlayClient:
                 elif etype == "talkback_changed":
                     with self._lock:
                         self._talkback_mode = str(ev.get("mode") or "full")
+                elif etype == "mode_toggled":
+                    with self._lock:
+                        m = str(ev.get("mode") or "action").strip().lower()
+                        self._interaction_mode = "guidance" if m == "guidance" else "action"
+                        if not self._user_stopped:
+                            self._mode = "guidance" if self._interaction_mode == "guidance" else "active"
+                elif etype == "speed_changed":
+                    with self._lock:
+                        sp = str(ev.get("speed") or "balanced").strip().lower()
+                        if sp in ("fast", "balanced", "deliberate"):
+                            self._action_speed = sp
+                elif etype == "hotkey_status":
+                    with self._lock:
+                        self._summon_hotkey_status = {
+                            "label": str(ev.get("label") or self._summon_hotkey.get("label") or DEFAULT_SUMMON_HOTKEY["label"]),
+                            "registered": bool(ev.get("registered", False)),
+                            "conflict": bool(ev.get("conflict", False)),
+                            "error": ev.get("error"),
+                        }
+                elif etype == "command_bar_state":
+                    with self._lock:
+                        self._command_bar_open = bool(ev.get("open", False))
+                elif etype == "confirm_result":
+                    with self._lock:
+                        pending = self._pending_confirm
+                        ev_id = str(ev.get("id") or "")
+                        if pending and (not ev_id or pending.get("id") == ev_id):
+                            pending["result"] = {
+                                "approved": bool(ev.get("approved", False)),
+                                "reason": str(ev.get("reason") or ("USER_APPROVED" if ev.get("approved") else "USER_CANCELLED")),
+                                "id": pending.get("id"),
+                            }
+                            pending["event"].set()
                 elif etype == "end_session":
                     with self._lock:
                         self._end_requested = True
                         self._user_stopped = True
                         self._visible = False
+                        self._command_bar_open = False
                         self._mode = "stopped"
                         self._stop_reason = ev.get("reason") or "Stopped completely via top control bar"
                         self._status_text = "Computer Use • STOPPED"
-                if self._on_event is not None and etype in ("stopped", "resumed", "mute_toggled", "talkback_changed", "end_session"):
+                        self._cancel_pending_confirm_locked("END_SESSION")
+                if self._on_event is not None and etype in (
+                    "stopped",
+                    "resumed",
+                    "mute_toggled",
+                    "talkback_changed",
+                    "end_session",
+                    "hotkey_status",
+                    "command_submit",
+                    "toggle_live",
+                    "mode_toggled",
+                    "speed_changed",
+                    "confirm_result",
+                ):
                     try:
                         self._on_event(ev)
                     except Exception:
                         pass
         except Exception:
             pass
+        finally:
+            with self._lock:
+                self._cancel_pending_confirm_locked("OVERLAY_EXITED")
+
+    def _cancel_pending_confirm_locked(self, reason: str):
+        pending = self._pending_confirm
+        if pending and not pending["event"].is_set():
+            pending["result"] = {"approved": False, "reason": reason, "id": pending.get("id")}
+            pending["event"].set()
 
     def _send(self, payload: dict):
         with self._lock:
@@ -238,6 +321,8 @@ class OverlayClient:
             self._proc = None
             self._overlay_pid = 0
             self._visible = False
+            self._command_bar_open = False
+            self._cancel_pending_confirm_locked("OVERLAY_CLOSED")
         if proc:
             if proc.poll() is None:
                 try:
@@ -294,6 +379,89 @@ class OverlayClient:
         with self._lock:
             self.live_mode = bool(enabled)
         self._send({"cmd": "live_mode", "enabled": bool(enabled)})
+
+    def set_interaction_mode(self, mode: str):
+        norm = "guidance" if str(mode or "").strip().lower() == "guidance" else "action"
+        with self._lock:
+            self._interaction_mode = norm
+            if not self._user_stopped:
+                self._mode = "guidance" if norm == "guidance" else "active"
+        self._send({"cmd": "interaction_mode", "mode": norm})
+
+    def set_action_speed(self, speed: str):
+        norm = str(speed or "balanced").strip().lower()
+        if norm not in ("fast", "balanced", "deliberate"):
+            norm = "balanced"
+        with self._lock:
+            self._action_speed = norm
+        self._send({"cmd": "action_speed", "speed": norm})
+
+    def set_summon_hotkey(self, label: str, fs_modifiers: int, vk: int):
+        cfg = {
+            "label": str(label or DEFAULT_SUMMON_HOTKEY["label"]),
+            "fsModifiers": int(fs_modifiers),
+            "vk": int(vk),
+        }
+        with self._lock:
+            self._summon_hotkey = cfg
+            self._summon_hotkey_status = {
+                "label": cfg["label"],
+                "registered": False,
+                "conflict": False,
+                "error": None,
+            }
+        self._send({"cmd": "set_summon_hotkey", **cfg})
+
+    def toggle_command_bar(self, show=None):
+        if not self.enabled:
+            return
+        if show is True:
+            self.show()
+            self._send({"cmd": "command_bar", "show": True})
+        elif show is False:
+            self._send({"cmd": "command_bar", "show": False})
+        else:
+            self._send({"cmd": "summon_toggle"})
+
+    def request_confirmation(
+        self,
+        confirm_id: str,
+        summary: str,
+        reason: str = "",
+        timeout_ms: int = 15000,
+    ) -> dict:
+        cid = str(confirm_id or f"cfm-{int(time.time() * 1000)}")
+        t_ms = max(3000, min(60000, int(timeout_ms or 15000)))
+        if not self.is_running():
+            return {"approved": False, "reason": "OVERLAY_NOT_RUNNING", "id": cid}
+        if self.is_user_stopped():
+            return {"approved": False, "reason": "USER_STOPPED", "id": cid}
+
+        ev = threading.Event()
+        entry = {"id": cid, "event": ev, "result": None}
+        with self._lock:
+            self._cancel_pending_confirm_locked("SUPERSEDED")
+            self._pending_confirm = entry
+            self._visible = True
+
+        self._send({
+            "cmd": "confirm_prompt",
+            "id": cid,
+            "summary": str(summary or "Confirm sensitive action")[:140],
+            "reason": str(reason or "")[:180],
+            "timeoutMs": t_ms,
+        })
+
+        signaled = ev.wait(timeout=(t_ms / 1000.0) + 1.0)
+        with self._lock:
+            res = entry.get("result")
+            if self._pending_confirm is entry:
+                self._pending_confirm = None
+
+        if signaled and isinstance(res, dict):
+            return res
+        self._send({"cmd": "confirm_cancel", "id": cid})
+        return {"approved": False, "reason": "TIMEOUT", "id": cid}
 
     def end_completely(self, reason: str = "Stopped completely via overlay control"):
         with self._lock:
@@ -415,6 +583,11 @@ class OverlayClient:
                 "muted": self._muted,
                 "talkbackMode": self._talkback_mode,
                 "liveMode": self.live_mode,
+                "interactionMode": self._interaction_mode,
+                "actionSpeed": self._action_speed,
+                "summonHotkey": self._summon_hotkey,
+                "summonHotkeyStatus": self._summon_hotkey_status,
+                "commandBarOpen": self._command_bar_open,
                 "stopReason": self._stop_reason,
                 "mode": self._mode,
                 "statusText": self._status_text,
@@ -499,6 +672,11 @@ def _run_overlay_process(cfg: dict):
     vbounds = cfg.get("virtualBounds") or bounds
     exclude_capture = bool(cfg.get("excludeFromCapture", True))
     live_mode = bool(cfg.get("liveMode", False))
+    init_interaction_mode = "guidance" if str(cfg.get("interactionMode") or "").strip().lower() == "guidance" else "action"
+    init_action_speed = str(cfg.get("actionSpeed") or "balanced").strip().lower()
+    if init_action_speed not in ("fast", "balanced", "deliberate"):
+        init_action_speed = "balanced"
+    init_summon_hotkey = cfg.get("summonHotkey") or dict(DEFAULT_SUMMON_HOTKEY)
     mx = _safe_int(bounds.get("x"), 0)
     my = _safe_int(bounds.get("y"), 0)
     mw = max(320, _safe_int(bounds.get("width"), 1920))
@@ -547,12 +725,12 @@ def _run_overlay_process(cfg: dict):
         _configure_hwnd(_get_win32_hwnd(w), click_through=True, exclude_capture=exclude_capture)
         borders.append(w)
 
-    # 2. Top-center floating control pill with Pause/Resume, End (stop completely), and Live Mic toggle
+    # 2. Top-center floating control pill with Command Bar toggle, Pause/Resume, End, and Live Mic/Talkback
     live_flag = [live_mode]
     pill_h = 40
 
     def _compute_bar_width() -> int:
-        return 660 if live_flag[0] else 470
+        return 705 if live_flag[0] else 515
 
     pill_w = _compute_bar_width()
     pill_x = mx + (mw - pill_w) // 2
@@ -588,6 +766,11 @@ def _run_overlay_process(cfg: dict):
         "stopped": False,
         "muted": False,
         "talkback": "full",
+        "interaction_mode": init_interaction_mode,
+        "action_speed": init_action_speed,
+        "summon_label": str(init_summon_hotkey.get("label") or DEFAULT_SUMMON_HOTKEY["label"]),
+        "summon_conflict": False,
+        "command_bar_open": False,
         "visible": True,
         "agent_mouse": False,
         "agent_kb": False,
@@ -603,7 +786,7 @@ def _run_overlay_process(cfg: dict):
     }
 
     def apply_theme(mode: str, text: str):
-        color = THEME_ACTIVE
+        color = THEME_GUIDANCE if state["interaction_mode"] == "guidance" else THEME_ACTIVE
         if mode == "stopped":
             color = THEME_STOPPED
         elif mode == "yield":
@@ -612,6 +795,8 @@ def _run_overlay_process(cfg: dict):
             color = THEME_INVOKE
         elif mode == "speaking":
             color = THEME_SPEAKING
+        elif mode == "guidance":
+            color = THEME_GUIDANCE
 
         for bw in borders:
             bw.configure(bg=color)
@@ -631,10 +816,17 @@ def _run_overlay_process(cfg: dict):
     def on_stop_click():
         if state["stopped"]:
             state["stopped"] = False
-            apply_theme("active", "Computer Use • Live" if live_flag[0] else "Computer Use • Active")
+            default_mode = "guidance" if state["interaction_mode"] == "guidance" else "active"
+            default_lbl = (
+                "Computer Use • Guidance"
+                if state["interaction_mode"] == "guidance"
+                else ("Computer Use • Live" if live_flag[0] else "Computer Use • Active")
+            )
+            apply_theme(default_mode, default_lbl)
             _emit({"event": "resumed"})
         else:
             state["stopped"] = True
+            dismiss_confirm_bar(approved=False, reason="USER_STOPPED")
             apply_theme("stopped", "Computer Use • PAUSED")
             _emit({"event": "stopped", "reason": "Paused manually via top control bar"})
 
@@ -668,9 +860,14 @@ def _run_overlay_process(cfg: dict):
 
     def on_end_click():
         state["stopped"] = True
+        dismiss_confirm_bar(approved=False, reason="END_SESSION")
+        set_command_bar_open(False)
         apply_theme("stopped", "Computer Use • STOPPED")
         set_visible(False)
         _emit({"event": "end_session", "reason": "Stopped completely via top control bar"})
+
+    def on_cmd_toggle_click():
+        set_command_bar_open(not state["command_bar_open"])
 
     end_btn = tk.Button(
         inner,
@@ -705,6 +902,23 @@ def _run_overlay_process(cfg: dict):
         font=("Segoe UI", 9, "bold"),
     )
     stop_btn.pack(side=tk.RIGHT, padx=(4, 2), pady=3)
+
+    cmd_toggle_btn = tk.Button(
+        inner,
+        text="⌘",
+        command=on_cmd_toggle_click,
+        bg="#1E293B",
+        fg="#E2E8F0",
+        activebackground="#334155",
+        activeforeground="#FFFFFF",
+        relief=tk.FLAT,
+        bd=0,
+        padx=8,
+        pady=2,
+        cursor="hand2",
+        font=("Segoe UI", 9, "bold"),
+    )
+    cmd_toggle_btn.pack(side=tk.RIGHT, padx=(4, 2), pady=3)
 
     mute_btn = tk.Button(
         inner,
@@ -753,7 +967,295 @@ def _run_overlay_process(cfg: dict):
         new_x = mx + (mw - new_w) // 2
         bar.geometry(f"{new_w}x{pill_h}+{new_x}+{pill_y}")
         inner.place(x=2, y=2, width=new_w - 4, height=pill_h - 4)
+        update_cmd_bar_controls()
 
+    # 2b. Floating Command Bar Drawer (summoned via customizable global hotkey or ⌘ button)
+    cmd_w, cmd_h = 560, 84
+    cmd_x = mx + (mw - cmd_w) // 2
+    cmd_y = pill_y + pill_h + 6
+
+    cmd_win = tk.Toplevel(root)
+    cmd_win.title("Nova Command Bar")
+    cmd_win.overrideredirect(True)
+    cmd_win.attributes("-topmost", True)
+    cmd_win.attributes("-alpha", 0.97)
+    cmd_win.configure(bg=THEME_ACTIVE)
+    cmd_win.geometry(f"{cmd_w}x{cmd_h}+{cmd_x}+{cmd_y}")
+    # Intentionally omit WS_EX_NOACTIVATE so the command input accepts keyboard focus cleanly.
+    _configure_hwnd(_get_win32_hwnd(cmd_win), click_through=False, exclude_capture=exclude_capture, no_activate=False)
+    cmd_win.withdraw()
+
+    cmd_inner = tk.Frame(cmd_win, bg=PILL_BG)
+    cmd_inner.place(x=2, y=2, width=cmd_w - 4, height=cmd_h - 4)
+
+    cmd_top = tk.Frame(cmd_inner, bg=PILL_BG)
+    cmd_top.pack(fill=tk.X, padx=10, pady=(8, 4))
+
+    tk.Label(
+        cmd_top,
+        text="Nova ▸",
+        fg=THEME_ACTIVE,
+        bg=PILL_BG,
+        font=("Segoe UI", 9, "bold"),
+    ).pack(side=tk.LEFT, padx=(0, 6))
+
+    cmd_entry = tk.Entry(
+        cmd_top,
+        bg="#1E293B",
+        fg="#F8FAFC",
+        insertbackground="#38BDF8",
+        relief=tk.FLAT,
+        font=("Segoe UI", 10),
+    )
+    cmd_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=4, padx=(0, 6))
+
+    def on_cmd_submit(_event=None):
+        txt = cmd_entry.get().strip()
+        if not txt:
+            return
+        cmd_entry.delete(0, tk.END)
+        set_command_bar_open(False)
+        _emit({"event": "command_submit", "text": txt})
+
+    cmd_send_btn = tk.Button(
+        cmd_top,
+        text="Send ↵",
+        command=on_cmd_submit,
+        bg="#0284C7",
+        fg="#FFFFFF",
+        activebackground="#0369A1",
+        activeforeground="#FFFFFF",
+        relief=tk.FLAT,
+        bd=0,
+        padx=10,
+        pady=3,
+        cursor="hand2",
+        font=("Segoe UI", 9, "bold"),
+    )
+    cmd_send_btn.pack(side=tk.RIGHT)
+
+    cmd_bot = tk.Frame(cmd_inner, bg=PILL_BG)
+    cmd_bot.pack(fill=tk.X, padx=10, pady=(2, 6))
+
+    def on_cmd_toggle_live():
+        _emit({"event": "toggle_live", "enable": not live_flag[0]})
+
+    def on_cmd_toggle_mode():
+        nxt = "guidance" if state["interaction_mode"] != "guidance" else "action"
+        state["interaction_mode"] = nxt
+        update_cmd_bar_controls()
+        if not state["stopped"]:
+            apply_theme("guidance" if nxt == "guidance" else "active", "Computer Use • Guidance" if nxt == "guidance" else ("Computer Use • Live" if live_flag[0] else "Computer Use • Active"))
+        _emit({"event": "mode_toggled", "mode": nxt})
+
+    def on_cmd_cycle_speed():
+        order = ("fast", "balanced", "deliberate")
+        cur = state["action_speed"]
+        nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else "balanced"
+        state["action_speed"] = nxt
+        update_cmd_bar_controls()
+        _emit({"event": "speed_changed", "speed": nxt})
+
+    cmd_live_btn = tk.Button(
+        cmd_bot,
+        text="🎙 Start Live",
+        command=on_cmd_toggle_live,
+        bg="#0284C7",
+        fg="#FFFFFF",
+        activebackground="#0369A1",
+        activeforeground="#FFFFFF",
+        relief=tk.FLAT,
+        bd=0,
+        padx=8,
+        pady=2,
+        cursor="hand2",
+        font=("Segoe UI", 8, "bold"),
+    )
+    cmd_live_btn.pack(side=tk.LEFT, padx=(0, 6))
+
+    cmd_mode_btn = tk.Button(
+        cmd_bot,
+        text="Mode: Action",
+        command=on_cmd_toggle_mode,
+        bg="#1E293B",
+        fg="#E2E8F0",
+        activebackground="#334155",
+        activeforeground="#FFFFFF",
+        relief=tk.FLAT,
+        bd=0,
+        padx=8,
+        pady=2,
+        cursor="hand2",
+        font=("Segoe UI", 8, "bold"),
+    )
+    cmd_mode_btn.pack(side=tk.LEFT, padx=(0, 6))
+
+    cmd_speed_btn = tk.Button(
+        cmd_bot,
+        text="Speed: Balanced",
+        command=on_cmd_cycle_speed,
+        bg="#1E293B",
+        fg="#E2E8F0",
+        activebackground="#334155",
+        activeforeground="#FFFFFF",
+        relief=tk.FLAT,
+        bd=0,
+        padx=8,
+        pady=2,
+        cursor="hand2",
+        font=("Segoe UI", 8, "bold"),
+    )
+    cmd_speed_btn.pack(side=tk.LEFT, padx=(0, 6))
+
+    cmd_hint_lbl = tk.Label(
+        cmd_bot,
+        text=state["summon_label"],
+        fg="#94A3B8",
+        bg=PILL_BG,
+        font=("Segoe UI", 8),
+        anchor="e",
+    )
+    cmd_hint_lbl.pack(side=tk.RIGHT)
+
+    def update_cmd_bar_controls():
+        if live_flag[0]:
+            cmd_live_btn.configure(text="⏹ End Live", bg="#DC2626", activebackground="#B91C1C")
+        else:
+            cmd_live_btn.configure(text="🎙 Start Live", bg="#0284C7", activebackground="#0369A1")
+
+        if state["interaction_mode"] == "guidance":
+            cmd_mode_btn.configure(text="Mode: Guidance", bg="#4F46E5", activebackground="#4338CA", fg="#FFFFFF")
+            cmd_win.configure(bg=THEME_GUIDANCE)
+        else:
+            cmd_mode_btn.configure(text="Mode: Action", bg="#1E293B", activebackground="#334155", fg="#E2E8F0")
+            cmd_win.configure(bg=THEME_ACTIVE)
+
+        sp = state["action_speed"]
+        sp_lbl = "Fast" if sp == "fast" else ("Slow" if sp == "deliberate" else "Balanced")
+        cmd_speed_btn.configure(text=f"Speed: {sp_lbl}")
+
+        if state["summon_conflict"]:
+            cmd_hint_lbl.configure(text=f"⚠ {state['summon_label']} in use", fg="#F59E0B")
+        else:
+            cmd_hint_lbl.configure(text=f"{state['summon_label']} • Esc closes", fg="#94A3B8")
+
+    def set_command_bar_open(open_flag: bool):
+        want = bool(open_flag)
+        state["command_bar_open"] = want
+        if want:
+            if not state["visible"]:
+                set_visible(True)
+            update_cmd_bar_controls()
+            cmd_win.deiconify()
+            cmd_win.lift()
+            try:
+                cmd_win.focus_force()
+                cmd_entry.focus_set()
+            except Exception:
+                pass
+            cmd_toggle_btn.configure(bg="#0284C7", fg="#FFFFFF")
+        else:
+            cmd_win.withdraw()
+            cmd_toggle_btn.configure(bg="#1E293B", fg="#E2E8F0")
+        _reposition_confirm_bar()
+        _emit({"event": "command_bar_state", "open": want})
+
+    cmd_entry.bind("<Return>", on_cmd_submit)
+    cmd_entry.bind("<Escape>", lambda _e: set_command_bar_open(False))
+    cmd_win.bind("<Escape>", lambda _e: set_command_bar_open(False))
+
+    # 2c. Inline High-Stakes Confirmation HUD Bar
+    cfm_w, cfm_h = 580, 52
+    cfm_x = mx + (mw - cfm_w) // 2
+
+    confirm_win = tk.Toplevel(root)
+    confirm_win.title("")
+    confirm_win.overrideredirect(True)
+    confirm_win.attributes("-topmost", True)
+    confirm_win.attributes("-alpha", 0.97)
+    confirm_win.configure(bg=THEME_YIELD)
+    confirm_win.geometry(f"{cfm_w}x{cfm_h}+{cfm_x}+{pill_y + pill_h + 6}")
+    _configure_hwnd(_get_win32_hwnd(confirm_win), click_through=False, exclude_capture=exclude_capture, no_activate=True)
+    confirm_win.withdraw()
+
+    cfm_inner = tk.Frame(confirm_win, bg="#1E1B18")
+    cfm_inner.place(x=2, y=2, width=cfm_w - 4, height=cfm_h - 4)
+
+    cfm_lbl = tk.Label(
+        cfm_inner,
+        text="⚠ Confirm sensitive action",
+        fg="#FEF3C7",
+        bg="#1E1B18",
+        font=("Segoe UI", 9, "bold"),
+        anchor="w",
+    )
+    cfm_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(10, 6))
+
+    confirm_state = {"active": False, "id": "", "summary": "", "expires_at": 0.0}
+
+    def _reposition_confirm_bar():
+        cy = (cmd_y + cmd_h + 6) if state["command_bar_open"] else (pill_y + pill_h + 6)
+        confirm_win.geometry(f"{cfm_w}x{cfm_h}+{cfm_x}+{cy}")
+
+    def dismiss_confirm_bar(approved: bool = False, reason: str = "USER_CANCELLED", emit_event: bool = True):
+        if not confirm_state["active"]:
+            return
+        cid = confirm_state["id"]
+        confirm_state["active"] = False
+        confirm_state["id"] = ""
+        confirm_state["expires_at"] = 0.0
+        confirm_win.withdraw()
+        if emit_event:
+            _emit({"event": "confirm_result", "id": cid, "approved": bool(approved), "reason": reason})
+
+    def show_confirm_bar(cid: str, summary: str, timeout_ms: int):
+        if confirm_state["active"]:
+            dismiss_confirm_bar(approved=False, reason="SUPERSEDED", emit_event=True)
+        confirm_state["active"] = True
+        confirm_state["id"] = str(cid or "")
+        confirm_state["summary"] = str(summary or "Sensitive action")[:68]
+        confirm_state["expires_at"] = time.monotonic() + max(3.0, min(60.0, timeout_ms / 1000.0))
+        rem = max(1, int(math.ceil(confirm_state["expires_at"] - time.monotonic())))
+        cfm_lbl.configure(text=f"⚠ Confirm: {confirm_state['summary']} ({rem}s)")
+        if not state["visible"]:
+            set_visible(True)
+        _reposition_confirm_bar()
+        confirm_win.deiconify()
+        confirm_win.lift()
+
+    tk.Button(
+        cfm_inner,
+        text="✕ Cancel",
+        command=lambda: dismiss_confirm_bar(approved=False, reason="USER_CANCELLED"),
+        bg="#DC2626",
+        fg="#FFFFFF",
+        activebackground="#B91C1C",
+        activeforeground="#FFFFFF",
+        relief=tk.FLAT,
+        bd=0,
+        padx=10,
+        pady=4,
+        cursor="hand2",
+        font=("Segoe UI", 9, "bold"),
+    ).pack(side=tk.RIGHT, padx=(4, 8), pady=6)
+
+    tk.Button(
+        cfm_inner,
+        text="✓ Allow Once",
+        command=lambda: dismiss_confirm_bar(approved=True, reason="USER_APPROVED"),
+        bg="#16A34A",
+        fg="#FFFFFF",
+        activebackground="#15803D",
+        activeforeground="#FFFFFF",
+        relief=tk.FLAT,
+        bd=0,
+        padx=10,
+        pady=4,
+        cursor="hand2",
+        font=("Segoe UI", 9, "bold"),
+    ).pack(side=tk.RIGHT, padx=(4, 2), pady=6)
+
+    update_cmd_bar_controls()
     if live_mode:
         apply_live_mode(True)
 
@@ -921,8 +1423,12 @@ def _run_overlay_process(cfg: dict):
         ann_state["expires_at"] = (time.monotonic() + duration_ms / 1000.0) if duration_ms > 0 else 0.0
         ann_win.deiconify()
 
-    # 6. Benign OS emergency stop hotkey (Ctrl+Alt+Esc) via RegisterHotKey (zero keyboard hooks).
+    # 6. Benign OS hotkeys via RegisterHotKey (zero keyboard hooks):
+    #    ID 1: Emergency stop (Ctrl+Alt+Esc)
+    #    ID 2: Customizable desktop Command Bar summon shortcut (default Ctrl+Alt+Space)
     hotkey_tid = [0]
+    hotkey_cfg_lock = threading.Lock()
+    hotkey_cfg = [dict(init_summon_hotkey)]
 
     def _hotkey_listener():
         try:
@@ -942,8 +1448,42 @@ def _run_overlay_process(cfg: dict):
             MOD_NOREPEAT = 0x4000
             VK_ESCAPE = 0x1B
             WM_HOTKEY = 0x0312
-            if not u32.RegisterHotKey(None, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_ESCAPE):
-                return
+
+            stop_ok = bool(u32.RegisterHotKey(None, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_ESCAPE))
+            summon_registered = [False]
+
+            def _apply_summon_reg():
+                if summon_registered[0]:
+                    try:
+                        u32.UnregisterHotKey(None, 2)
+                    except Exception:
+                        pass
+                    summon_registered[0] = False
+                with hotkey_cfg_lock:
+                    cur_cfg = dict(hotkey_cfg[0])
+                lbl = str(cur_cfg.get("label") or DEFAULT_SUMMON_HOTKEY["label"])
+                fs_mod = _safe_int(cur_cfg.get("fsModifiers"), DEFAULT_SUMMON_HOTKEY["fsModifiers"])
+                vk = _safe_int(cur_cfg.get("vk"), DEFAULT_SUMMON_HOTKEY["vk"])
+                ok = False
+                if fs_mod and vk:
+                    ok = bool(u32.RegisterHotKey(None, 2, fs_mod, vk))
+                summon_registered[0] = ok
+                cmd_queue.put({
+                    "cmd": "hotkey_status_internal",
+                    "label": lbl,
+                    "registered": ok,
+                    "conflict": not ok,
+                    "error": None if ok else "HOTKEY_IN_USE",
+                })
+                _emit({
+                    "event": "hotkey_status",
+                    "label": lbl,
+                    "registered": ok,
+                    "conflict": not ok,
+                    "error": None if ok else "HOTKEY_IN_USE",
+                })
+
+            _apply_summon_reg()
             try:
                 class _MSG(ctypes.Structure):
                     _fields_ = [
@@ -957,10 +1497,18 @@ def _run_overlay_process(cfg: dict):
                     ]
                 msg = _MSG()
                 while u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-                    if msg.message == WM_HOTKEY and msg.wParam == 1:
-                        cmd_queue.put({"cmd": "hotkey_stop"})
+                    if msg.message == WM_HOTKEY:
+                        if msg.wParam == 1:
+                            cmd_queue.put({"cmd": "hotkey_stop"})
+                        elif msg.wParam == 2:
+                            cmd_queue.put({"cmd": "summon_toggle"})
+                    elif msg.message == WM_APP_SET_HOTKEY:
+                        _apply_summon_reg()
             finally:
-                u32.UnregisterHotKey(None, 1)
+                if stop_ok:
+                    u32.UnregisterHotKey(None, 1)
+                if summon_registered[0]:
+                    u32.UnregisterHotKey(None, 2)
         except Exception:
             pass
 
@@ -1009,6 +1557,11 @@ def _run_overlay_process(cfg: dict):
         if not show:
             rip_win.withdraw()
             ann_win.withdraw()
+            cmd_win.withdraw()
+            state["command_bar_open"] = False
+            cmd_toggle_btn.configure(bg="#1E293B", fg="#E2E8F0")
+            if not confirm_state["active"]:
+                confirm_win.withdraw()
         elif ann_state["active"]:
             ann_win.deiconify()
 
@@ -1037,10 +1590,55 @@ def _run_overlay_process(cfg: dict):
                     root.destroy()
                     return
                 elif cmd == "hotkey_stop":
+                    dismiss_confirm_bar(approved=False, reason="USER_STOPPED")
+                    set_command_bar_open(False)
                     if not state["stopped"]:
                         state["stopped"] = True
                         apply_theme("stopped", "Computer Use • STOPPED (Hotkey)")
                         _emit({"event": "stopped", "reason": "Stopped via emergency hotkey (Ctrl+Alt+Esc)"})
+                elif cmd == "summon_toggle":
+                    set_command_bar_open(not state["command_bar_open"])
+                elif cmd == "command_bar":
+                    set_command_bar_open(bool(msg.get("show", True)))
+                elif cmd == "set_summon_hotkey":
+                    with hotkey_cfg_lock:
+                        hotkey_cfg[0] = {
+                            "label": str(msg.get("label") or DEFAULT_SUMMON_HOTKEY["label"]),
+                            "fsModifiers": _safe_int(msg.get("fsModifiers"), DEFAULT_SUMMON_HOTKEY["fsModifiers"]),
+                            "vk": _safe_int(msg.get("vk"), DEFAULT_SUMMON_HOTKEY["vk"]),
+                        }
+                    state["summon_label"] = hotkey_cfg[0]["label"]
+                    update_cmd_bar_controls()
+                    if hotkey_tid[0]:
+                        try:
+                            user32.PostThreadMessageW(hotkey_tid[0], WM_APP_SET_HOTKEY, 0, 0)
+                        except Exception:
+                            pass
+                elif cmd == "hotkey_status_internal":
+                    state["summon_label"] = str(msg.get("label") or state["summon_label"])
+                    state["summon_conflict"] = bool(msg.get("conflict", False))
+                    update_cmd_bar_controls()
+                elif cmd == "interaction_mode":
+                    m = "guidance" if str(msg.get("mode") or "").strip().lower() == "guidance" else "action"
+                    state["interaction_mode"] = m
+                    update_cmd_bar_controls()
+                    if not state["stopped"]:
+                        apply_theme("guidance" if m == "guidance" else "active", "Computer Use • Guidance" if m == "guidance" else ("Computer Use • Live" if live_flag[0] else "Computer Use • Active"))
+                elif cmd == "action_speed":
+                    sp = str(msg.get("speed") or "balanced").strip().lower()
+                    if sp in ("fast", "balanced", "deliberate"):
+                        state["action_speed"] = sp
+                        update_cmd_bar_controls()
+                elif cmd == "confirm_prompt":
+                    show_confirm_bar(
+                        str(msg.get("id") or ""),
+                        str(msg.get("summary") or "Confirm sensitive action"),
+                        _safe_int(msg.get("timeoutMs"), 15000),
+                    )
+                elif cmd == "confirm_cancel":
+                    cid = str(msg.get("id") or "")
+                    if confirm_state["active"] and (not cid or confirm_state["id"] == cid):
+                        dismiss_confirm_bar(approved=False, reason="CANCELLED", emit_event=False)
                 elif cmd == "muted":
                     state["muted"] = bool(msg.get("muted", False))
                     update_mute_btn()
@@ -1169,6 +1767,14 @@ def _run_overlay_process(cfg: dict):
                         rip_canvas.create_oval(c - r2, c - r2, c + r2, c + r2, outline="#FFFFFF", width=max(1.0, 2.5 * (1.0 - t2)))
                     if t < 0.45:
                         rip_canvas.create_oval(c - 4, c - 4, c + 4, c + 4, fill=ripple["color"], outline="#FFFFFF", width=1)
+
+            # Update inline high-stakes confirmation countdown
+            if confirm_state["active"]:
+                rem_sec = confirm_state["expires_at"] - now
+                if rem_sec <= 0:
+                    dismiss_confirm_bar(approved=False, reason="TIMEOUT", emit_event=True)
+                else:
+                    cfm_lbl.configure(text=f"⚠ Confirm: {confirm_state['summary']} ({int(math.ceil(rem_sec))}s)")
 
             # Auto-expire timed visual annotations
             if ann_state["active"] and ann_state["expires_at"] > 0 and now >= ann_state["expires_at"]:

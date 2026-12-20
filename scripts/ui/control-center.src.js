@@ -4,22 +4,108 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 
-const app = new App({ name: 'Computer Use Control Center', version: '2.2.0' }, {});
+const app = new App({ name: 'Computer Use Control Center', version: '2.3.0' }, {});
 
 const $ = (id) => document.getElementById(id);
+
+const DEFAULT_SUMMON_HOTKEY = 'Ctrl+Alt+Space';
+
+const CLIENT_RESERVED_SHORTCUTS = new Map([
+  ['Ctrl+Alt+Esc', 'Reserved for Computer Use emergency stop.'],
+  ['Ctrl+Alt+Delete', 'Reserved by Windows security screen.'],
+  ['Ctrl+Shift+Esc', 'Reserved by Windows Task Manager.'],
+  ['Alt+F4', 'Reserved by Windows for closing the active window.'],
+  ['Alt+Tab', 'Reserved by Windows for switching windows.'],
+  ['Win+L', 'Reserved by Windows for locking your workstation.'],
+]);
+
+const CLIENT_COLLISION_WARNINGS = new Map([
+  ['Ctrl+Space', 'Collides with OpenAI Skydive, VS Code IntelliSense, and Windows CJK IME toggle.'],
+  ['Alt+Space', 'Collides with Windows window menu and PowerToys Run / Raycast.'],
+  ['Win+Space', 'Collides with Windows keyboard layout / input language switcher.'],
+  ['Ctrl+Shift+Space', 'Collides with VS Code / Antigravity parameter hints.'],
+  ['Ctrl+Shift+P', 'Collides with VS Code / Antigravity Command Palette.'],
+  ['Ctrl+Shift+I', 'Collides with browser DevTools.'],
+  ['Ctrl+Shift+N', 'Collides with browser New Incognito Window and Explorer New Folder.'],
+  ['Ctrl+Shift+T', 'Collides with browser Reopen Closed Tab.'],
+  ['Win+D', 'Collides with Windows Show Desktop.'],
+  ['Win+R', 'Collides with Windows Run dialog.'],
+  ['Win+E', 'Collides with Windows File Explorer.'],
+  ['Win+S', 'Collides with Windows Search.'],
+  ['Win+V', 'Collides with Windows Clipboard History.'],
+]);
+
+function previewShortcutClient(raw) {
+  const txt = String(raw || '').trim();
+  if (!txt) return { ok: false, normalized: '', errors: ['Enter a shortcut like Ctrl+Alt+Space.'], warnings: [] };
+  const parts = txt.split('+').map((p) => p.trim()).filter(Boolean);
+  const mods = new Set();
+  const keys = [];
+  for (const p of parts) {
+    const low = p.toLowerCase();
+    if (low === 'ctrl' || low === 'control') mods.add('Ctrl');
+    else if (low === 'alt' || low === 'option') mods.add('Alt');
+    else if (low === 'shift') mods.add('Shift');
+    else if (low === 'win' || low === 'meta' || low === 'super' || low === 'cmd') mods.add('Win');
+    else {
+      const key =
+        low === 'space' || low === 'spacebar' ? 'Space'
+        : low === 'esc' || low === 'escape' ? 'Esc'
+        : low === 'del' || low === 'delete' ? 'Delete'
+        : low === 'tab' ? 'Tab'
+        : /^f([1-9]|1[0-9]|2[0-4])$/.test(low) ? low.toUpperCase()
+        : /^[a-z0-9]$/.test(low) ? low.toUpperCase()
+        : p;
+      keys.push(key);
+    }
+  }
+  const orderedMods = ['Ctrl', 'Alt', 'Shift', 'Win'].filter((m) => mods.has(m));
+  if (keys.length !== 1) return { ok: false, normalized: txt, errors: ['Include exactly one main key plus modifier(s) (e.g. Ctrl+Alt+Space).'], warnings: [] };
+  const nonShift = orderedMods.filter((m) => m !== 'Shift');
+  if (nonShift.length === 0) return { ok: false, normalized: [...orderedMods, keys[0]].join('+'), errors: ['Include Ctrl, Alt, or Win so normal typing is not intercepted.'], warnings: [] };
+  const normalized = [...orderedMods, keys[0]].join('+');
+  const reserved = CLIENT_RESERVED_SHORTCUTS.get(normalized);
+  if (reserved) return { ok: false, normalized, errors: [`"${normalized}" cannot be used: ${reserved}`], warnings: [] };
+  const warnings = [];
+  const known = CLIENT_COLLISION_WARNINGS.get(normalized);
+  if (known) warnings.push(known);
+  else if (orderedMods.length === 1 && (orderedMods[0] === 'Ctrl' || orderedMods[0] === 'Alt') && /^[A-Z0-9]$/.test(keys[0])) {
+    warnings.push(`Single-modifier "${normalized}" frequently collides with built-in app shortcuts. Prefer Ctrl+Alt+<Key> or Ctrl+Alt+Space.`);
+  } else if (orderedMods.includes('Win')) {
+    warnings.push(`Win-key shortcuts like "${normalized}" may collide with Windows shell shortcuts.`);
+  }
+  return { ok: true, normalized, errors: [], warnings };
+}
+
+function parseCsvList(str) {
+  return String(str || '')
+    .split(/[\n,;]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
 
 const els = {
   statusPill: $('statusPill'),
   statusPillText: $('statusPillText'),
   refreshBtn: $('refreshBtn'),
   alertBanner: $('alertBanner'),
+  masterHotkeysHint: $('masterHotkeysHint'),
   pauseResumeBtn: $('pauseResumeBtn'),
   stopCompletelyBtn: $('stopCompletelyBtn'),
+  summonBarBtn: $('summonBarBtn'),
   overlayToggleBtn: $('overlayToggleBtn'),
+  interactionModeSelect: $('interactionModeSelect'),
+  actionSpeedSelect: $('actionSpeedSelect'),
+  summonHotkeyInput: $('summonHotkeyInput'),
+  recordHotkeyBtn: $('recordHotkeyBtn'),
+  applyHotkeyBtn: $('applyHotkeyBtn'),
+  resetHotkeyBtn: $('resetHotkeyBtn'),
+  hotkeyWarningBox: $('hotkeyWarningBox'),
   ollamaBadge: $('ollamaBadge'),
   apiKeyBadge: $('apiKeyBadge'),
   liveStartStopBtn: $('liveStartStopBtn'),
   muteBtn: $('muteBtn'),
+  resetMemoryBtn: $('resetMemoryBtn'),
   dryRunBtn: $('dryRunBtn'),
   liveOptions: $('liveOptions'),
   voiceSelect: $('voiceSelect'),
@@ -35,6 +121,13 @@ const els = {
   steerWrap: $('steerWrap'),
   steerInput: $('steerInput'),
   steerSendBtn: $('steerSendBtn'),
+  highStakesCheck: $('highStakesCheck'),
+  selfHealCheck: $('selfHealCheck'),
+  allowedAppsInput: $('allowedAppsInput'),
+  blockedAppsInput: $('blockedAppsInput'),
+  saveSafetyBtn: $('saveSafetyBtn'),
+  customInstructionsInput: $('customInstructionsInput'),
+  saveInstructionsBtn: $('saveInstructionsBtn'),
   platformHint: $('platformHint'),
   kvWindow: $('kvWindow'),
   kvDisplays: $('kvDisplays'),
@@ -62,6 +155,7 @@ let pollTimer = null;
 let listenModeInitialized = false;
 let editingAutoId = null;
 let editingCodeDraft = null;
+let recordingHotkey = false;
 
 function setBanner(kind, message) {
   if (!message) {
@@ -79,11 +173,20 @@ function setBusy(isBusy) {
   const controls = [
     els.pauseResumeBtn,
     els.stopCompletelyBtn,
+    els.summonBarBtn,
     els.overlayToggleBtn,
+    els.interactionModeSelect,
+    els.actionSpeedSelect,
+    els.recordHotkeyBtn,
+    els.applyHotkeyBtn,
+    els.resetHotkeyBtn,
     els.liveStartStopBtn,
     els.muteBtn,
+    els.resetMemoryBtn,
     els.dryRunBtn,
     els.steerSendBtn,
+    els.saveSafetyBtn,
+    els.saveInstructionsBtn,
     els.refreshBtn,
     els.recordWorkflowBtn,
     els.watcherToggleBtn,
@@ -354,6 +457,33 @@ function renderAutomations(autoState, { forceEditorRender = false } = {}) {
     acts.appendChild(delBtn);
     card.appendChild(acts);
 
+    if (item.pendingRepair && item.pendingRepair.suggestedName) {
+      const repBox = document.createElement('div');
+      repBox.className = 'repair-box';
+      const repTitle = document.createElement('div');
+      repTitle.className = 'repair-box-title';
+      repTitle.textContent = `⚠ Suggested Self-Healing Fix: "${item.pendingRepair.missingName}" → "${item.pendingRepair.suggestedName}"`;
+      const repMeta = document.createElement('div');
+      repMeta.className = 'auto-meta';
+      repMeta.textContent = `${item.pendingRepair.reason || 'Updated UI control detected'}${item.pendingRepair.windowTitle ? ` in ${item.pendingRepair.windowTitle}` : ''}`;
+      const repBtns = document.createElement('div');
+      repBtns.className = 'auto-actions';
+      const applyRepBtn = document.createElement('button');
+      applyRepBtn.className = 'success';
+      applyRepBtn.textContent = '✓ Apply Fix';
+      applyRepBtn.addEventListener('click', () => runAction('auto_apply_repair', { automationId: item.id }));
+      const dismissRepBtn = document.createElement('button');
+      dismissRepBtn.className = 'ghost';
+      dismissRepBtn.textContent = 'Dismiss';
+      dismissRepBtn.addEventListener('click', () => runAction('auto_dismiss_repair', { automationId: item.id }));
+      repBtns.appendChild(applyRepBtn);
+      repBtns.appendChild(dismissRepBtn);
+      repBox.appendChild(repTitle);
+      repBox.appendChild(repMeta);
+      repBox.appendChild(repBtns);
+      card.appendChild(repBox);
+    }
+
     if (isEditing) {
       const ta = document.createElement('textarea');
       ta.className = 'code-editor';
@@ -446,6 +576,53 @@ function renderLandmarks(landmarksState) {
   }
 }
 
+function renderShortcutStatus(rawShortcut, serverValidation = null, hotkeyStatus = null) {
+  if (!els.hotkeyWarningBox) return;
+  const preview = previewShortcutClient(rawShortcut);
+  const box = els.hotkeyWarningBox;
+  box.className = 'shortcut-msg';
+
+  if (!preview.ok) {
+    box.className = 'shortcut-msg show error';
+    box.textContent = `✕ ${preview.errors.join(' ')}`;
+    return;
+  }
+
+  const savedMatchesInput =
+    serverValidation?.normalized &&
+    serverValidation.normalized.toLowerCase() === preview.normalized.toLowerCase();
+
+  if (savedMatchesInput && hotkeyStatus?.conflict) {
+    box.className = 'shortcut-msg show error';
+    box.textContent = `⚠ Collision detected by Windows: "${preview.normalized}" is already claimed by another application (${hotkeyStatus.error || 'HOTKEY_IN_USE'}). Choose a different shortcut.`;
+    return;
+  }
+
+  const allWarns = [];
+  if (savedMatchesInput && Array.isArray(serverValidation?.warnings)) {
+    for (const w of serverValidation.warnings) {
+      const msg = typeof w === 'string' ? w : w?.message;
+      if (msg) allWarns.push(msg);
+    }
+  } else {
+    allWarns.push(...preview.warnings);
+  }
+
+  if (allWarns.length > 0) {
+    box.className = 'shortcut-msg show warn';
+    box.textContent = `⚠ Potential shortcut collision: ${allWarns.join(' ')}`;
+    return;
+  }
+
+  if (savedMatchesInput && hotkeyStatus?.registered) {
+    box.className = 'shortcut-msg show ok';
+    box.textContent = `✓ "${preview.normalized}" active globally with no detected conflicts.`;
+  } else if (preview.normalized) {
+    box.className = 'shortcut-msg show ok';
+    box.textContent = `✓ "${preview.normalized}" looks collision-free.${savedMatchesInput ? '' : ' Click Apply to save.'}`;
+  }
+}
+
 function render(state) {
   if (!state || typeof state !== 'object') return;
   currentState = state;
@@ -455,22 +632,30 @@ function render(state) {
   const overlay = state.overlay || {};
   const desktop = state.desktop || {};
   const safety = state.safety || {};
+  const prefs = state.preferences || {};
+  const hotkeyStatus = state.hotkeyStatus || overlay.summonHotkeyStatus || null;
 
   const isLive = Boolean(live.running);
   const isPaused = Boolean(overlay.userStopped);
   const isEnded = Boolean(overlay.endRequested);
   const isOverlayVisible = Boolean(overlay.visible);
+  const interactionMode = live.interactionMode || prefs.interactionMode || 'action';
 
   // Header status pill
   els.statusPill.className = 'pill';
   if (isLive && !isPaused) {
-    els.statusPill.classList.add(live.state === 'standby' ? 'active' : 'live');
-    if (live.muted) {
-      els.statusPillText.textContent = 'Live • Muted';
-    } else if (live.state === 'standby') {
-      els.statusPillText.textContent = 'Standby • $0 Idle';
+    if (interactionMode === 'guidance') {
+      els.statusPill.classList.add('guidance');
+      els.statusPillText.textContent = 'Live • Guidance Only';
     } else {
-      els.statusPillText.textContent = `Live • ${live.state || 'connected'}`;
+      els.statusPill.classList.add(live.state === 'standby' ? 'active' : 'live');
+      if (live.muted) {
+        els.statusPillText.textContent = 'Live • Muted';
+      } else if (live.state === 'standby') {
+        els.statusPillText.textContent = 'Standby • $0 Idle';
+      } else {
+        els.statusPillText.textContent = `Live • ${live.state || 'connected'}`;
+      }
     }
   } else if (isPaused && isEnded) {
     els.statusPill.classList.add('stopped');
@@ -478,11 +663,52 @@ function render(state) {
   } else if (isPaused) {
     els.statusPill.classList.add('paused');
     els.statusPillText.textContent = 'Paused';
+  } else if (interactionMode === 'guidance') {
+    els.statusPill.classList.add('guidance');
+    els.statusPillText.textContent = 'Guidance Mode';
   } else if (isOverlayVisible) {
     els.statusPill.classList.add('active');
     els.statusPillText.textContent = 'Active';
   } else {
     els.statusPillText.textContent = 'Idle';
+  }
+
+  // Master hotkey hint + Mode / Speed / Shortcut controls
+  const curShortcut = prefs.summonHotkey || DEFAULT_SUMMON_HOTKEY;
+  if (els.masterHotkeysHint) {
+    els.masterHotkeysHint.textContent = `Stop: Ctrl+Alt+Esc • Command Bar: ${curShortcut} • Fail-safe: top-left`;
+  }
+  if (els.interactionModeSelect && els.interactionModeSelect.value !== interactionMode) {
+    els.interactionModeSelect.value = interactionMode;
+  }
+  const curSpeed = safety.actionSpeed || prefs.actionSpeed || 'balanced';
+  if (els.actionSpeedSelect && els.actionSpeedSelect.value !== curSpeed) {
+    els.actionSpeedSelect.value = curSpeed;
+  }
+  if (els.summonHotkeyInput && document.activeElement !== els.summonHotkeyInput && !recordingHotkey) {
+    els.summonHotkeyInput.value = curShortcut;
+  }
+  renderShortcutStatus(
+    els.summonHotkeyInput ? els.summonHotkeyInput.value : curShortcut,
+    state.shortcutValidation || null,
+    hotkeyStatus,
+  );
+
+  // Guardrails & Custom Instructions (never clobber while user is actively typing)
+  if (els.highStakesCheck) {
+    els.highStakesCheck.checked = prefs.highStakesConfirm !== false;
+  }
+  if (els.selfHealCheck) {
+    els.selfHealCheck.checked = prefs.selfHealAutomations !== false;
+  }
+  if (els.allowedAppsInput && document.activeElement !== els.allowedAppsInput) {
+    els.allowedAppsInput.value = Array.isArray(prefs.allowedApps) ? prefs.allowedApps.join(', ') : '';
+  }
+  if (els.blockedAppsInput && document.activeElement !== els.blockedAppsInput) {
+    els.blockedAppsInput.value = Array.isArray(prefs.blockedApps) ? prefs.blockedApps.join(', ') : '';
+  }
+  if (els.customInstructionsInput && document.activeElement !== els.customInstructionsInput) {
+    els.customInstructionsInput.value = typeof prefs.customInstructions === 'string' ? prefs.customInstructions : '';
   }
 
   // Pause / Resume button
@@ -594,6 +820,10 @@ function render(state) {
   const guards = [];
   if (safety.readOnly) guards.push('Read-Only');
   if (safety.failsafe) guards.push('Fail-Safe');
+  if (safety.highStakesConfirm !== false) guards.push('Confirm Gate');
+  if (Array.isArray(safety.allowedApps) && safety.allowedApps.length > 0) {
+    guards.push(`Scope:${safety.allowedApps.length}`);
+  }
   guards.push(`${safety.protectedAppsCount ?? 0} Protected`);
   els.kvSafety.textContent = guards.join(' • ');
 
@@ -690,6 +920,120 @@ els.overlayToggleBtn.addEventListener('click', () => {
   runAction(vis ? 'hide_overlay' : 'show_overlay');
 });
 
+if (els.summonBarBtn) {
+  els.summonBarBtn.addEventListener('click', () => {
+    runAction('summon_command_bar');
+  });
+}
+
+if (els.interactionModeSelect) {
+  els.interactionModeSelect.addEventListener('change', () => {
+    runAction('set_mode', { interactionMode: els.interactionModeSelect.value });
+  });
+}
+
+if (els.actionSpeedSelect) {
+  els.actionSpeedSelect.addEventListener('change', () => {
+    runAction('set_action_speed', { actionSpeed: els.actionSpeedSelect.value });
+  });
+}
+
+if (els.summonHotkeyInput) {
+  els.summonHotkeyInput.addEventListener('input', () => {
+    renderShortcutStatus(
+      els.summonHotkeyInput.value,
+      currentState?.shortcutValidation || null,
+      currentState?.hotkeyStatus || null,
+    );
+  });
+  els.summonHotkeyInput.addEventListener('keydown', (e) => {
+    if (recordingHotkey) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (['Control', 'Alt', 'Shift', 'Meta'].includes(e.key)) return;
+      const parts = [];
+      if (e.ctrlKey) parts.push('Ctrl');
+      if (e.altKey) parts.push('Alt');
+      if (e.shiftKey) parts.push('Shift');
+      if (e.metaKey) parts.push('Win');
+      const k =
+        e.code === 'Space' || e.key === ' '
+          ? 'Space'
+          : e.key === 'Escape'
+            ? 'Esc'
+            : e.key.length === 1
+              ? e.key.toUpperCase()
+              : e.key;
+      parts.push(k);
+      els.summonHotkeyInput.value = parts.join('+');
+      recordingHotkey = false;
+      if (els.recordHotkeyBtn) els.recordHotkeyBtn.textContent = '⌨ Record';
+      renderShortcutStatus(
+        els.summonHotkeyInput.value,
+        currentState?.shortcutValidation || null,
+        currentState?.hotkeyStatus || null,
+      );
+      return;
+    }
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      runAction('set_summon_hotkey', { summonHotkey: els.summonHotkeyInput.value.trim() });
+    }
+  });
+}
+
+if (els.recordHotkeyBtn) {
+  els.recordHotkeyBtn.addEventListener('click', () => {
+    recordingHotkey = !recordingHotkey;
+    els.recordHotkeyBtn.textContent = recordingHotkey ? 'Press keys…' : '⌨ Record';
+    if (recordingHotkey && els.summonHotkeyInput) {
+      els.summonHotkeyInput.focus();
+    }
+  });
+}
+
+if (els.applyHotkeyBtn) {
+  els.applyHotkeyBtn.addEventListener('click', () => {
+    recordingHotkey = false;
+    if (els.recordHotkeyBtn) els.recordHotkeyBtn.textContent = '⌨ Record';
+    runAction('set_summon_hotkey', { summonHotkey: els.summonHotkeyInput?.value?.trim() || DEFAULT_SUMMON_HOTKEY });
+  });
+}
+
+if (els.resetHotkeyBtn) {
+  els.resetHotkeyBtn.addEventListener('click', () => {
+    recordingHotkey = false;
+    if (els.recordHotkeyBtn) els.recordHotkeyBtn.textContent = '⌨ Record';
+    if (els.summonHotkeyInput) els.summonHotkeyInput.value = DEFAULT_SUMMON_HOTKEY;
+    runAction('set_summon_hotkey', { summonHotkey: DEFAULT_SUMMON_HOTKEY });
+  });
+}
+
+if (els.resetMemoryBtn) {
+  els.resetMemoryBtn.addEventListener('click', () => {
+    runAction('reset_live_memory');
+  });
+}
+
+if (els.saveSafetyBtn) {
+  els.saveSafetyBtn.addEventListener('click', () => {
+    runAction('set_safety_prefs', {
+      highStakesConfirm: Boolean(els.highStakesCheck?.checked),
+      selfHealAutomations: Boolean(els.selfHealCheck?.checked),
+      allowedApps: parseCsvList(els.allowedAppsInput?.value || ''),
+      blockedApps: parseCsvList(els.blockedAppsInput?.value || ''),
+    });
+  });
+}
+
+if (els.saveInstructionsBtn) {
+  els.saveInstructionsBtn.addEventListener('click', () => {
+    runAction('set_custom_instructions', {
+      customInstructions: els.customInstructionsInput?.value || '',
+    });
+  });
+}
+
 els.liveStartStopBtn.addEventListener('click', () => {
   const isLive = Boolean(currentState?.live?.running);
   if (isLive) {
@@ -701,6 +1045,7 @@ els.liveStartStopBtn.addEventListener('click', () => {
       thinkingLevel: els.thinkingSelect.value,
       language: els.languageSelect?.value || 'auto',
       talkbackMode: els.talkbackSelect?.value || 'full',
+      interactionMode: els.interactionModeSelect?.value || 'action',
       listenMode: els.listenModeSelect?.value || 'always_on',
       wakeWord: els.wakeWordInput ? els.wakeWordInput.value.trim() : 'Nova',
       enableAudio: els.audioCheck.checked,
