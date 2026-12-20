@@ -10,7 +10,7 @@ export const ACTION_SPEED_DELAYS = {
   balanced: 80,
   fast: 0,
 };
-export const DEFAULT_SUMMON_HOTKEY = 'Ctrl+Alt+Space';
+export const DEFAULT_SUMMON_HOTKEY = 'Ctrl+Alt+Shift+Space';
 
 const MODIFIER_ALIASES = {
   ctrl: 'Ctrl',
@@ -96,6 +96,10 @@ const KNOWN_SHORTCUT_COLLISIONS = {
     severity: 'error',
     reason: 'Reserved by Windows Lock Screen.',
   },
+  'ctrl+alt+space': {
+    severity: 'warn',
+    reason: 'Frequently claimed by Windows launchers, PowerToys, or remote desktop utilities — check live OS status if it reports In Use.',
+  },
   'ctrl+space': {
     severity: 'warn',
     reason: 'Collides with OpenAI ChatGPT / Skydive launcher, VS Code IntelliSense, and Windows IME toggle.',
@@ -131,6 +135,8 @@ const KNOWN_SHORTCUT_COLLISIONS = {
 const COMMON_SINGLE_MOD_LETTERS = new Set([
   'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'k', 'l', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z',
 ]);
+
+const ALTGR_INTL_KEYS = new Set(['2', '3', '4', '5', '7', '8', '9', '0', 'e', 'm', 'q']);
 
 export function normalizeInteractionMode(mode) {
   const m = String(mode || 'action').trim().toLowerCase();
@@ -355,6 +361,13 @@ export function validateShortcut(rawShortcut) {
   if (modifiers.length === 1 && (modifiers[0] === 'Ctrl' || modifiers[0] === 'Alt') && COMMON_SINGLE_MOD_LETTERS.has(keyLow)) {
     warnings.push(
       `${normalized} uses a single modifier with a letter key, which commonly collides with shortcuts inside active apps (prefer a 2-modifier combo like Ctrl+Alt+Space or Ctrl+Alt+N).`,
+    );
+    severity = 'warn';
+  }
+
+  if (modifiers.length === 2 && modifiers[0] === 'Ctrl' && modifiers[1] === 'Alt' && ALTGR_INTL_KEYS.has(keyLow)) {
+    warnings.push(
+      `${normalized} collides with AltGr characters (@, €, {, [, ], }, µ) on European/Nordic keyboards. Prefer Ctrl+Alt+Shift+Space or Ctrl+Alt+Shift+<Key>.`,
     );
     severity = 'warn';
   }

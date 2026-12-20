@@ -3020,17 +3020,17 @@ test('v2.2.0 fixes TranscriptDeduplicator punctuation/short tokens, Unicode deic
 // 24. v2.3.0 PreferencesStore & Desktop Shortcut Collision Detection
 // =============================================================================
 test('v2.3.0 PreferencesStore persists cleanly and validateShortcut detects reserved/colliding shortcuts', () => {
-  // Default shortcut Ctrl+Alt+Space is clean & collision-free
+  // Default shortcut Ctrl+Alt+Shift+Space is clean & collision-free (avoids AltGr, PowerToys, Skydive, VS Code & Windows)
   const def = validateShortcut(DEFAULT_SUMMON_HOTKEY);
   assert.equal(def.ok, true);
-  assert.equal(def.normalized, 'Ctrl+Alt+Space');
+  assert.equal(def.normalized, 'Ctrl+Alt+Shift+Space');
   assert.deepEqual(def.errors, []);
   assert.deepEqual(def.warnings, []);
   assert.equal(def.vk, 0x20);
-  assert.equal(def.fsModifiers, 0x4003);
+  assert.equal(def.fsModifiers, 0x4007);
 
-  // Well-known colliding combos succeed (user-overridable) WITH explicit warnings
-  for (const combo of ['Ctrl+Space', 'Alt+Space', 'Win+Space', 'Ctrl+Shift+Space', 'Ctrl+Shift+P', 'Ctrl+K', 'Win+D']) {
+  // Well-known colliding & AltGr combos succeed (user-overridable) WITH explicit warnings
+  for (const combo of ['Ctrl+Alt+Space', 'Ctrl+Space', 'Alt+Space', 'Win+Space', 'Ctrl+Shift+Space', 'Ctrl+Shift+P', 'Ctrl+K', 'Ctrl+Alt+E', 'Win+D']) {
     const res = validateShortcut(combo);
     assert.equal(res.ok, true, `"${combo}" should be valid with warning`);
     assert.ok(res.warnings.length >= 1, `"${combo}" MUST emit at least one collision warning`);
@@ -3047,7 +3047,7 @@ test('v2.3.0 PreferencesStore persists cleanly and validateShortcut detects rese
   const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'cu-prefs-'));
   try {
     const store1 = new PreferencesStore({ dataDir: tmpData });
-    assert.equal(store1.get().summonHotkey, 'Ctrl+Alt+Space');
+    assert.equal(store1.get().summonHotkey, 'Ctrl+Alt+Shift+Space');
     assert.equal(store1.get().interactionMode, 'action');
     assert.equal(store1.get().actionSpeed, 'fast');
     assert.equal(store1.get().highStakesConfirm, true);

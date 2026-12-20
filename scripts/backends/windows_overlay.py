@@ -76,8 +76,8 @@ PILL_TEXT = "#F8FAFC"
 WM_APP_SET_HOTKEY = 0x8001
 
 DEFAULT_SUMMON_HOTKEY = {
-    "label": "Ctrl+Alt+Space",
-    "fsModifiers": 0x4003,  # MOD_CONTROL (0x2) | MOD_ALT (0x1) | MOD_NOREPEAT (0x4000)
+    "label": "Ctrl+Alt+Shift+Space",
+    "fsModifiers": 0x4007,  # MOD_CONTROL (0x2) | MOD_ALT (0x1) | MOD_SHIFT (0x4) | MOD_NOREPEAT (0x4000)
     "vk": 0x20,             # VK_SPACE
 }
 
@@ -402,15 +402,42 @@ class OverlayClient:
             "fsModifiers": int(fs_modifiers),
             "vk": int(vk),
         }
+        running = self.is_running()
+        probe_status = None
+        if not running and os.name == "nt" and cfg["fsModifiers"] and cfg["vk"]:
+            try:
+                u32 = ctypes.windll.user32
+                u32.RegisterHotKey.argtypes = [wt.HWND, ctypes.c_int, wt.UINT, wt.UINT]
+                u32.RegisterHotKey.restype = wt.BOOL
+                u32.UnregisterHotKey.argtypes = [wt.HWND, ctypes.c_int]
+                u32.UnregisterHotKey.restype = wt.BOOL
+                probe_ok = bool(u32.RegisterHotKey(None, 0x7A21, cfg["fsModifiers"], cfg["vk"]))
+                if probe_ok:
+                    u32.UnregisterHotKey(None, 0x7A21)
+                probe_status = {
+                    "label": cfg["label"],
+                    "registered": False,
+                    "conflict": not probe_ok,
+                    "error": None if probe_ok else "HOTKEY_IN_USE",
+                }
+            except Exception:
+                probe_status = None
+
         with self._lock:
             self._summon_hotkey = cfg
-            self._summon_hotkey_status = {
+            self._summon_hotkey_status = probe_status or {
                 "label": cfg["label"],
                 "registered": False,
                 "conflict": False,
                 "error": None,
             }
-        self._send({"cmd": "set_summon_hotkey", **cfg})
+        if running:
+            self._send({"cmd": "set_summon_hotkey", **cfg})
+        elif probe_status is not None and self._on_event is not None:
+            try:
+                self._on_event({"event": "hotkey_status", **probe_status})
+            except Exception:
+                pass
 
     def toggle_command_bar(self, show=None):
         if not self.enabled:

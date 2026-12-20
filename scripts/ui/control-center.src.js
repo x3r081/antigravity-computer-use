@@ -8,7 +8,7 @@ const app = new App({ name: 'Computer Use Control Center', version: '2.3.0' }, {
 
 const $ = (id) => document.getElementById(id);
 
-const DEFAULT_SUMMON_HOTKEY = 'Ctrl+Alt+Space';
+const DEFAULT_SUMMON_HOTKEY = 'Ctrl+Alt+Shift+Space';
 
 const CLIENT_RESERVED_SHORTCUTS = new Map([
   ['Ctrl+Alt+Esc', 'Reserved for Computer Use emergency stop.'],
@@ -20,6 +20,7 @@ const CLIENT_RESERVED_SHORTCUTS = new Map([
 ]);
 
 const CLIENT_COLLISION_WARNINGS = new Map([
+  ['Ctrl+Alt+Space', 'Frequently claimed by Windows launchers, PowerToys, or remote desktop utilities.'],
   ['Ctrl+Space', 'Collides with OpenAI Skydive, VS Code IntelliSense, and Windows CJK IME toggle.'],
   ['Alt+Space', 'Collides with Windows window menu and PowerToys Run / Raycast.'],
   ['Win+Space', 'Collides with Windows keyboard layout / input language switcher.'],
@@ -70,7 +71,9 @@ function previewShortcutClient(raw) {
   const known = CLIENT_COLLISION_WARNINGS.get(normalized);
   if (known) warnings.push(known);
   else if (orderedMods.length === 1 && (orderedMods[0] === 'Ctrl' || orderedMods[0] === 'Alt') && /^[A-Z0-9]$/.test(keys[0])) {
-    warnings.push(`Single-modifier "${normalized}" frequently collides with built-in app shortcuts. Prefer Ctrl+Alt+<Key> or Ctrl+Alt+Space.`);
+    warnings.push(`Single-modifier "${normalized}" frequently collides with built-in app shortcuts. Prefer Ctrl+Alt+Shift+Space or Ctrl+Alt+Shift+<Key>.`);
+  } else if (orderedMods.length === 2 && orderedMods[0] === 'Ctrl' && orderedMods[1] === 'Alt' && /^[23457890EMQ]$/.test(keys[0])) {
+    warnings.push(`"${normalized}" collides with AltGr characters (@, €, {, [, ], }, µ) on European/Nordic keyboards.`);
   } else if (orderedMods.includes('Win')) {
     warnings.push(`Win-key shortcuts like "${normalized}" may collide with Windows shell shortcuts.`);
   }

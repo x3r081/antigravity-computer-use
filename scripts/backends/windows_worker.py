@@ -2619,7 +2619,7 @@ def configure_worker(params: dict) -> dict:
     hk = params.get("summonHotkey")
     if isinstance(hk, dict) and hk.get("vk") and hk.get("fsModifiers"):
         OVERLAY.set_summon_hotkey(
-            str(hk.get("label") or "Ctrl+Alt+Space"),
+            str(hk.get("label") or "Ctrl+Alt+Shift+Space"),
             int(hk["fsModifiers"]),
             int(hk["vk"]),
         )
@@ -2654,7 +2654,7 @@ def handle_command(cmd: str, p: dict):
         return configure_worker(p)
     if cmd == "set_summon_hotkey":
         OVERLAY.set_summon_hotkey(
-            str(p.get("label") or "Ctrl+Alt+Space"),
+            str(p.get("label") or "Ctrl+Alt+Shift+Space"),
             int(p.get("fsModifiers") or 0),
             int(p.get("vk") or 0),
         )
